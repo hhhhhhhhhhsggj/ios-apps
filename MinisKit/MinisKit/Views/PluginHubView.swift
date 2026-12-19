@@ -44,6 +44,16 @@ struct PluginHubView: View {
                     label("puzzlepiece.extension.fill", .indigo,
                           "本地插件", "\(PluginStore.shared.plugins.count) 个")
                 }
+                if !PluginStore.shared.failures.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("有 \(PluginStore.shared.failures.count) 个插件加载失败", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.red)
+                        ForEach(PluginStore.shared.failures, id: \.self) { f in
+                            Text(f).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             } header: {
                 Text("Lumo 插件")
             }

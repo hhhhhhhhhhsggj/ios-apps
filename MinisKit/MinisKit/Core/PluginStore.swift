@@ -7,6 +7,8 @@ final class PluginStore: ObservableObject {
 
     @Published var plugins: [Plugin] = []
     @Published var lastError: String?
+    /// 加载失败的文件与原因（插件状态列表用）
+    @Published var failures: [String] = []
 
     let dir: URL = {
         let d = FileManager.default.urls(for: .documentDirectory,
@@ -26,6 +28,7 @@ final class PluginStore: ObservableObject {
     func load() {
         let fm = FileManager.default
         var list: [Plugin] = []
+        var bad: [String] = []
         guard let files = try? fm.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: nil) else {
             plugins = []; refreshRegistry(); return
@@ -38,9 +41,12 @@ final class PluginStore: ObservableObject {
                 if p.id.uuidString.isEmpty { p.id = UUID() }
                 list.append(p)
             } catch {
-                lastError = "\(f.lastPathComponent): \(error.localizedDescription)"
+                let m = "\(f.lastPathComponent): \(error.localizedDescription)"
+                lastError = m
+                bad.append(m)
             }
         }
+        failures = bad
         plugins = list.sorted { $0.name < $1.name }
         refreshRegistry()
     }
