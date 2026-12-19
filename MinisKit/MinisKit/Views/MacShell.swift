@@ -138,6 +138,17 @@ struct MacShell: View {
             Spacer()
 
             HStack(spacing: 12) {
+                Button {
+                    ThemeStore.shared.theme = .standard
+                } label: {
+                    Label("退出桌面", systemImage: "rectangle.portrait.and.arrow.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color.white.opacity(0.18), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
                 Image(systemName: "wifi")
                     .font(.system(size: 12))
                 Image(systemName: "battery.75")
@@ -158,56 +169,62 @@ struct MacShell: View {
     // MARK: 桌面图标
 
     private var desktopIcons: some View {
-        VStack(alignment: .trailing, spacing: max(8, screenH * 0.036)) {
-            ForEach(realApps, id: \.name) { a in
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        activeWindow = a.kind
-                        windowOpen = true
+        VStack(alignment: .trailing, spacing: 4) {
+            LazyVGrid(columns: [GridItem(.fixed(iconSize + 16)), GridItem(.fixed(iconSize + 16))], spacing: 4) {
+                ForEach(realApps, id: \.name) { a in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeWindow = a.kind
+                            windowOpen = true
+                        }
+                    } label: {
+                        VStack(spacing: 2) {
+                            iconImg(a.img)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: iconSize, height: iconSize)
+                                .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
+                            Text(a.name)
+                                .font(.system(size: 9))
+                                .foregroundStyle(.white.opacity(0.95))
+                                .shadow(color: .black.opacity(0.7), radius: 2)
+                                .lineLimit(1)
+                        }
                     }
-                } label: {
-                    VStack(spacing: 3) {
-                        iconImg(a.img)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: iconSize, height: iconSize)
-                            .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
-                        Text(a.name)
-                            .font(.system(size: 9))
-                            .foregroundStyle(.white.opacity(0.95))
-                            .shadow(color: .black.opacity(0.7), radius: 2)
-                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
-            Divider().frame(width: iconSize).overlay(Color.white.opacity(0.25))
-            ForEach(decorApps, id: \.name) { a in
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        decorName = a.name
-                        activeWindow = .decor
-                        windowOpen = true
+            Rectangle().fill(Color.white.opacity(0.2)).frame(height: 0.5)
+            LazyVGrid(columns: [GridItem(.fixed(iconSize + 16)), GridItem(.fixed(iconSize + 16))], spacing: 4) {
+                ForEach(decorApps, id: \.name) { a in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            decorName = a.name
+                            activeWindow = .decor
+                            windowOpen = true
+                        }
+                    } label: {
+                        VStack(spacing: 2) {
+                            iconImg(a.icon)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: iconSize, height: iconSize)
+                                .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
+                            Text(a.name)
+                                .font(.system(size: 9))
+                                .foregroundStyle(.white.opacity(0.95))
+                                .shadow(color: .black.opacity(0.7), radius: 2)
+                                .lineLimit(1)
+                        }
                     }
-                } label: {
-                    VStack(spacing: 3) {
-                        iconImg(a.icon)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: iconSize, height: iconSize)
-                            .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
-                        Text(a.name)
-                            .font(.system(size: 9))
-                            .foregroundStyle(.white.opacity(0.95))
-                            .shadow(color: .black.opacity(0.7), radius: 2)
-                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
     }
 
-    private var iconSize: CGFloat { max(36, min(64, screenH * 0.118)) }
-    private var dockSize: CGFloat { max(34, min(60, screenH * 0.108)) }
+    private var iconSize: CGFloat { max(32, min(54, screenH * 0.105)) }
+    private var dockSize: CGFloat { max(32, min(54, screenH * 0.1)) }
 
     private func iconImg(_ name: String) -> Image {
         if let p = Bundle.main.path(forResource: name, ofType: "png", inDirectory: "icons"),

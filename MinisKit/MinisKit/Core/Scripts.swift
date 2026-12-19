@@ -20,7 +20,9 @@ final class ScriptStore: ObservableObject {
         let samples: [(String, String)] = [
             ("hello.py", "print('你好，Lumo 脚本')\nimport sys\nprint('参数:', sys.argv)\n"),
             ("hello.js", "console.log('你好，Lumo JS 脚本');\n"),
-            ("hello.sh", "echo \"你好，Lumo bash 脚本\"\necho \"当前时间: $(date)\"\n")
+            ("hello.sh", "echo \"你好，Lumo bash 脚本\"\necho \"当前时间: $(date)\"\n"),
+            ("hello.html", "<!doctype html>\n<html><head><meta charset='utf-8'><link rel='stylesheet' href='style.css'></head>\n<body><h1>你好，Lumo 网页脚本</h1><p>运行即可打开预览</p></body></html>\n"),
+            ("style.css", "body { font-family: -apple-system, sans-serif; padding: 32px; background: linear-gradient(#eef, #fff); color: #223; }\nh1 { color: #5b4bff; }\n")
         ]
         for (name, body) in samples {
             let u = dir.appendingPathComponent(name)
@@ -32,7 +34,7 @@ final class ScriptStore: ObservableObject {
 
     func reload() {
         let all = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        scripts = all.filter { ["py", "js", "sh", "html"].contains(($0 as NSString).pathExtension.lowercased()) }.sorted()
+        scripts = all.filter { ["py", "js", "sh", "html", "css"].contains(($0 as NSString).pathExtension.lowercased()) }.sorted()
     }
 
     func url(_ name: String) -> URL { dir.appendingPathComponent(name) }

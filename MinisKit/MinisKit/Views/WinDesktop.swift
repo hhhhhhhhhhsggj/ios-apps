@@ -17,10 +17,10 @@ struct WinDesktop: View {
     @State private var screenH: CGFloat = 390
 
     private let apps: [(name: String, sf: String, img: String?, kind: AppWindow.Kind, real: Bool)] = [
-        ("Lumo", "bubble.left.and.bubble.right.fill", "chat", .chat, true),
+        ("Lumo", "bubble.left.and.bubble.right.fill", "lumo", .chat, true),
         ("设置", "gearshape.fill", "settings", .settings, true),
-        ("引擎", "cpu.fill", "monitor", .engine, true),
-        ("Python", "chevron.left.forwardslash.chevron.right", nil, .python, true),
+        ("引擎", "cpu.fill", "engine", .engine, true),
+        ("Python", "chevron.left.forwardslash.chevron.right", "python", .python, true),
         ("终端", "terminal.fill", "terminal", .decor, false),
         ("访达", "folder.fill", "finder", .decor, false),
         ("日历", "calendar", "calendar", .decor, false),
@@ -115,8 +115,12 @@ struct WinDesktop: View {
     }
 
     private func loadIcon(_ name: String) -> UIImage? {
-        if let p = Bundle.main.path(forResource: name, ofType: "png", inDirectory: "icons") {
-            return UIImage(contentsOfFile: p)
+        let pfx = xp ? "winxp_" : "win95_"
+        let cands = [pfx + name, name]
+        for c in cands {
+            if let p = Bundle.main.path(forResource: c, ofType: "png", inDirectory: "icons") {
+                return UIImage(contentsOfFile: p)
+            }
         }
         return nil
     }
@@ -160,6 +164,18 @@ struct WinDesktop: View {
             }
 
             Spacer()
+
+            Button {
+                ThemeStore.shared.theme = .standard
+            } label: {
+                Label("退出桌面", systemImage: "rectangle.portrait.and.arrow.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(xp ? .white : .black)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(xp ? Color.white.opacity(0.25) : Color(white: 0.86),
+                                in: RoundedRectangle(cornerRadius: xp ? 4 : 0))
+            }
+            .buttonStyle(.plain)
 
             Text(Date(), style: .time)
                 .font(.system(size: 11, design: .monospaced))

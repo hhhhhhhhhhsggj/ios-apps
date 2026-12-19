@@ -83,6 +83,7 @@ struct ScriptsView: View {
         switch (n as NSString).pathExtension.lowercased() {
         case "py": return "chevron.left.forwardslash.chevron.right"
         case "js": return "curlybraces"
+        case "css": return "paintbrush"
         case "sh": return "terminal"
         default: return "globe"
         }
