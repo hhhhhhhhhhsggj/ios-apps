@@ -392,3 +392,74 @@ struct WebSheet: View {
 extension String {
     var nonEmpty: String? { isEmpty ? nil : self }
 }
+
+/// 浮动浏览器小窗：可拖动、缩放、最小化；× 只关闭窗口不停止 AI 操作
+@MainActor
+struct FloatingBrowser: View {
+    @ObservedObject private var bus = BrowserBus.shared
+    @State private var offset: CGSize = .zero
+    @State private var base: CGSize?
+    @State private var size: CGSize = .zero
+    @State private var sizeBase: CGSize?
+    @State private var minimized = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let defW = min(geo.size.width - 24, 520)
+            let defH = min(geo.size.height - 24, 360)
+            let w = size.width > 0 ? min(size.width, geo.size.width - 16) : defW
+            let h = minimized ? 42 : (size.height > 0 ? min(size.height, geo.size.height - 16) : defH)
+            let cx = geo.size.width / 2 + offset.width
+            let cy = geo.size.height / 2 + offset.height
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "safari.fill").font(.system(size: 12)).foregroundStyle(.tint)
+                    Text(bus.pageTitle).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    if bus.loading { ProgressView().scaleEffect(0.6) }
+                    Spacer()
+                    Button { withAnimation(.easeInOut(duration: 0.18)) { minimized.toggle() } } label: {
+                        Image(systemName: minimized ? "plus.rectangle" : "minus.circle").font(.system(size: 14))
+                    }
+                    Button { bus.isOpen = false } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(.ultraThinMaterial)
+                .contentShape(Rectangle())
+                .gesture(DragGesture().onChanged { v in
+                    if base == nil { base = offset }
+                    let b = base ?? .zero
+                    offset = CGSize(width: b.width + v.translation.width, height: b.height + v.translation.height)
+                }.onEnded { _ in base = nil })
+                .simultaneousGesture(TapGesture(count: 2).onEnded { minimized.toggle() })
+
+                if !minimized {
+                    Divider()
+                    WebSheet()
+                }
+            }
+            .frame(width: w, height: h)
+            .background(Color(.systemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+            .shadow(color: .black.opacity(0.4), radius: 24, y: 10)
+            .overlay(alignment: .bottomTrailing) {
+                if !minimized {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                        .frame(width: 26, height: 22).contentShape(Rectangle())
+                        .gesture(DragGesture().onChanged { v in
+                            if sizeBase == nil { sizeBase = CGSize(width: w, height: h) }
+                            let b = sizeBase ?? CGSize(width: w, height: h)
+                            size = CGSize(width: max(280, b.width + v.translation.width),
+                                          height: max(200, b.height + v.translation.height))
+                        }.onEnded { _ in sizeBase = nil })
+                }
+            }
+            .position(x: cx, y: cy)
+        }
+        .ignoresSafeArea(.keyboard)
+    }
+}

@@ -186,7 +186,6 @@ struct RootTabView: View {
             get: {
                 if let q = ask.pending { return .ask(q) }
                 if let s = share.item { return .share(s.url) }
-                if browser.isOpen { return .browser }
                 return nil
             },
             set: { v in
@@ -213,6 +212,9 @@ struct RootTabView: View {
             } else {
                 phoneTabs
             }
+        }
+        .overlay {
+            if browser.isOpen { FloatingBrowser() }
         }
         .sheet(item: activeSheet) { item in
             switch item {
