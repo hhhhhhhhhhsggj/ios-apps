@@ -9,6 +9,8 @@ final class NodeRunner: ObservableObject {
     @Published var running = false
     @Published var lastError: String?
     @Published var log: [String] = []
+    /// node_start 全进程只能调用一次，否则 Node 内部状态重复初始化会直接闪退
+    private static var didStart = false
 
     var dir: URL {
         let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -60,6 +62,8 @@ final class NodeRunner: ObservableObject {
     /// 异步启动（照 nodejs-mobile 官方做法：独立线程 + 2MB 栈 + 连续内存 argv + chdir）
     func start() {
         guard !running else { return }
+        guard !Self.didStart else { lastError = "Node 已启动过一次，重启 App 后再试"; return }
+        Self.didStart = true
         running = true
         lastError = nil
 
@@ -67,6 +71,7 @@ final class NodeRunner: ObservableObject {
         let d = dir.path
         try? "".write(to: logURL, atomically: true, encoding: .utf8)
         note("start entry=\(p) cwd=\(d)")
+        note("argv ready: \(args)")
 
         let args = ["node", p]
         // argv 要让 Node 长期持有：用 strdup + 堆分配的指针数组，不能是临时 Swift 数组
