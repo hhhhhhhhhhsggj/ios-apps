@@ -81,7 +81,7 @@ extension Array where Element == DesktopWindow {
 
     mutating func desktopFont(_ id: UUID, scale: CGFloat) {
         guard let i = firstIndex(where: { $0.id == id }) else { return }
-        self[i].fontScale = min(1.3, max(0.9, scale))
+        self[i].fontScale = Swift.min(1.3, Swift.max(0.9, scale))
     }
 
     func desktopZIndex(_ id: UUID) -> Double {
