@@ -121,7 +121,7 @@ extension ToolRunner {
                  description: "把网络文件下载到工作区（work/ 或指定路径），返回大小和保存位置。下载图片、压缩包、数据文件时用。",
                  parameters: ["url": ["type": "string"],
                               "path": ["type": "string", "description": "保存路径，默认按 URL 文件名存到 work/"]],
-                 required: ["url"])
+                 required: ["url"]),
 
         ToolSpec(name: "hash_text",
                  description: "计算文本的 MD5 / SHA256 摘要，校验文件内容、生成短 ID 用。",
