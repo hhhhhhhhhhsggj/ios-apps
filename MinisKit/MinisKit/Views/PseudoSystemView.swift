@@ -104,7 +104,7 @@ struct PseudoSystemView: View {
         }
         .background { wallpaper.ignoresSafeArea() }
         // 不再在 onAppear 里重置 launched：横竖切换、前后台回来都保留已打开的应用
-        .animation(DesktopMotion.layout(reduceMotion), value: portrait)
+        .animation(DesktopMotion.layout(reduceMotion), value: DesktopLayoutMode.portrait(verticalSizeClass))
     }
 
     private var wallpaper: some View {
