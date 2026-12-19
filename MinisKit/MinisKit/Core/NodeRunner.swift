@@ -71,9 +71,9 @@ final class NodeRunner: ObservableObject {
         let d = dir.path
         try? "".write(to: logURL, atomically: true, encoding: .utf8)
         note("start entry=\(p) cwd=\(d)")
-        note("argv ready: \(args)")
 
         let args = ["node", p]
+        note("argv ready: \(args)")
         // argv 要让 Node 长期持有：用 strdup + 堆分配的指针数组，不能是临时 Swift 数组
         let cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         let argv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: args.count + 1)
