@@ -796,18 +796,24 @@ struct ChatView: View {
             }
             if let q = quoted {
                 HStack(alignment: .top, spacing: 8) {
-                    RoundedRectangle(cornerRadius: 1.5)
+                    RoundedRectangle(cornerRadius: 2)
                         .fill(Color.accentColor)
-                        .frame(width: 3)
+                        .frame(width: 4)
+                        .padding(.vertical, 1)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(q.role == .user ? "引用你的话" : "引用回复")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 4) {
+                            Image(systemName: q.role == .user ? "person.fill" : "sparkles")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(q.role == .user ? "引用你的话" : "引用回复")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.accentColor)
                         Text(q.text)
-                            .font(.system(size: 12))
+                            .font(.system(size: 12.5))
                             .foregroundStyle(.primary)
-                            .lineLimit(2)
+                            .lineSpacing(1.5)
+                            .lineLimit(3)
                     }
 
                     Spacer(minLength: 0)
@@ -821,12 +827,15 @@ struct ChatView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(8)
-                .background(Color(.secondarySystemBackground),
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .padding(.vertical, 9)
+                .padding(.horizontal, 10)
+                .background(
+                    LinearGradient(colors: [Color.accentColor.opacity(0.12), Color.accentColor.opacity(0.05)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.3), lineWidth: 1)
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
