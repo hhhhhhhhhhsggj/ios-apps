@@ -83,6 +83,13 @@ workflows:
           rm -rf "$CM_BUILD_DIR/out"
           mkdir -p "$CM_BUILD_DIR/out/Payload"
           cp -R "$APP" "$CM_BUILD_DIR/out/Payload/"
+          # 给 App 与内嵌 framework 打 ad-hoc 签名：否则安装后 dyld 会报
+          # "Library not loaded: @rpath/NodeMobile.framework/NodeMobile" 启动即崩
+          find "$CM_BUILD_DIR/out/Payload/MinisKit.app/Frameworks" -maxdepth 1 -name "*.framework" 2>/dev/null | while read fw; do
+            echo "Signing $fw"
+            codesign --force --sign - --timestamp=none "$fw" || true
+          done
+          codesign --force --sign - --timestamp=none "$CM_BUILD_DIR/out/Payload/MinisKit.app" || true
           cd "$CM_BUILD_DIR/out"
           zip -qry MinisKit-unsigned.ipa Payload
           ls -lh MinisKit-unsigned.ipa
