@@ -45,6 +45,8 @@ struct ModelPickerSheet: View {
             }
             .navigationTitle("选择模型")
             .navigationBarTitleDisplayMode(.inline)
+            .scrollContentBackground(.hidden)
+            .background { LumoAuraBackground().ignoresSafeArea() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
@@ -100,11 +102,7 @@ struct ModelPickerSheet: View {
             HStack(spacing: 6) {
                 Text(p.name)
                 if p.id == st.current?.id {
-                    Text("当前")
-                        .font(.system(size: 9, weight: .semibold))
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.15), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
+                    LumoPill(text: "当前", icon: "checkmark", tint: LumoTheme.violet)
                 }
                 Spacer()
                 Menu {
@@ -147,21 +145,39 @@ struct ModelPickerSheet: View {
             dismiss()
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 11))
-                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+                Image(systemName: selected ? "sparkles" : "cpu")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(selected
+                                     ? AnyShapeStyle(LumoTheme.gradient)
+                                     : AnyShapeStyle(Color.secondary))
                     .frame(width: 16)
 
                 Text(m)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(.system(size: 13, weight: selected ? .semibold : .regular,
+                                  design: .monospaced))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                Spacer()
+                Spacer(minLength: 0)
 
                 if selected {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.tint)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(LumoTheme.gradient)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LinearGradient(colors: [LumoTheme.violet.opacity(0.13),
+                                                      LumoTheme.blue.opacity(0.06)],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(LumoTheme.violet.opacity(0.20), lineWidth: 0.6)
+                        }
                 }
             }
             .contentShape(Rectangle())

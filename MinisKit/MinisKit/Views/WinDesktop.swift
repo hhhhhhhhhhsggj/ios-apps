@@ -1,124 +1,177 @@
 import SwiftUI
 
-/// Windows 桌面（95 / XP）：左侧竖排图标 + 底部任务栏
+/// Windows 桌面（95 / XP）：左侧图标 + 底部任务栏 + 可拖动/缩放的多窗口。
+/// 每个窗口独立大小 / 位置 / 字体；窗口始终限制在任务栏之上、安全区内。
 @MainActor
 struct WinDesktop: View {
     let xp: Bool
     @EnvironmentObject private var st: AppState
 
-    struct Win: Identifiable {
-        let id = UUID()
-        var kind: AppWindow.Kind
-        var decor: String = ""
-        var pos: CGPoint = .zero
-    }
-    @State private var wins: [Win] = []
-    @State private var dragBase: CGPoint?
-    @State private var winSize: CGSize = .zero
-    @State private var winSizeBase: CGSize?
-    @State private var screenH: CGFloat = 390
-    @State private var screenW: CGFloat = 844
+    @State private var wins: [DesktopWindow] = []
+    @State private var now = Date()
+    @State private var iconOffsets: [String: CGSize] = [:]
+    @State private var dragIcon: String?
+    @State private var dragIconBase: CGSize?
+    @State private var dragIconStart: CGPoint?
 
-    private let apps: [(name: String, sf: String, img: String?, kind: AppWindow.Kind, real: Bool)] = [
-        ("Lumo", "bubble.left.and.bubble.right.fill", "lumo", .chat, true),
-        ("设置", "gearshape.fill", "settings", .settings, true),
-        ("引擎", "cpu.fill", "engine", .engine, true),
-        ("Python", "chevron.left.forwardslash.chevron.right", "python", .python, true),
-        ("终端", "terminal.fill", "terminal", .decor, false),
-        ("访达", "folder.fill", "finder", .decor, false),
-        ("日历", "calendar", "calendar", .decor, false),
-        ("照片", "photo.fill", "photos", .decor, false)
+    private struct WinApp: Identifiable {
+        var id: String { name }
+        let name: String
+        let sf: String
+        let img: String?
+        let kind: AppWindow.Kind
+        let real: Bool
+    }
+
+    private let apps: [WinApp] = [
+        WinApp(name: "Lumo", sf: "bubble.left.and.bubble.right.fill", img: "lumo", kind: .chat, real: true),
+        WinApp(name: "设置", sf: "gearshape.fill", img: "settings", kind: .settings, real: true),
+        WinApp(name: "引擎", sf: "cpu.fill", img: "engine", kind: .engine, real: true),
+        WinApp(name: "Python", sf: "chevron.left.forwardslash.chevron.right", img: "python", kind: .python, real: true),
+        WinApp(name: "插件", sf: "puzzlepiece.extension.fill", img: "todo", kind: .plugins, real: true),
+        WinApp(name: "终端", sf: "terminal.fill", img: "terminal", kind: .decor, real: false),
+        WinApp(name: "访达", sf: "folder.fill", img: "finder", kind: .decor, real: false),
+        WinApp(name: "日历", sf: "calendar", img: "calendar", kind: .decor, real: false),
+        WinApp(name: "照片", sf: "photo.fill", img: "photos", kind: .decor, real: false),
+        WinApp(name: "计算器", sf: "plus.forwardslash.minus", img: "calc", kind: .decor, real: false)
     ]
+
+    private var winStyle: DesktopWindowStyle { xp ? .winxp : .win95 }
+    private var theme: AppTheme { xp ? .winxp : .win95 }
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                background
+            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
+            let side = iconSide(m)
+            let railW = (side + m.s(26)) * 2 + m.s(10)
+            let work = CGRect(x: railW,
+                              y: m.s(4),
+                              width: max(180, geo.size.width - railW - m.s(4)),
+                              height: max(120, geo.size.height - m.taskbarH - m.s(10)))
+            let iconBounds = CGRect(x: m.s(6) + side / 2,
+                                    y: m.s(6) + side / 2,
+                                    width: max(20, geo.size.width - m.s(12) - side),
+                                    height: max(20, geo.size.height - m.taskbarH - m.s(14) - side))
 
-                // 左侧图标（2 列网格，按屏高缩放）
-                VStack(alignment: .leading, spacing: 4) {
-                    LazyVGrid(columns: [GridItem(.fixed(iconSide + m.s(26))), GridItem(.fixed(iconSide + m.s(26)))], spacing: 4) {
-                        ForEach(apps, id: \.name) { a in
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.15)) {
-                                    openWin(a)
-                                }
-                            } label: {
-                                iconCell(a)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.leading, m.s(10))
-                .padding(.top, m.s(10))
+            ZStack(alignment: .topLeading) {
+                iconGrid(m: m, side: side, bounds: iconBounds)
 
-                // 任务栏
-                VStack {
-                    Spacer()
-                    taskbar
-                }
-
-                // 窗口
                 ForEach(wins) { w in
-                    windowView(w, screen: geo.size)
+                    DesktopWindowFrame(
+                        window: w,
+                        style: winStyle,
+                        title: titleOf(w),
+                        m: m,
+                        workArea: work,
+                        active: wins.desktopIsActive(w.id),
+                        cascade: wins.firstIndex(where: { $0.id == w.id }) ?? 0,
+                        onFocus: { wins.desktopFocus(w.id) },
+                        onClose: { withAnimation(.easeInOut(duration: 0.15)) { wins.desktopClose(w.id) } },
+                        onMove: { c in wins.desktopMove(w.id, to: c) },
+                        onResize: { sz, c in wins.desktopResize(w.id, to: sz, center: c) },
+                        onZoom: { wins.desktopZoom(w.id) },
+                        onFont: { s in wins.desktopFont(w.id, scale: s) }
+                    ) {
+                        appContent(w)
+                    }
+                    .zIndex(wins.desktopZIndex(w.id) + 1)
+                    .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
+
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    taskbar(m: m, width: geo.size.width)
+                }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
+                .zIndex(600)
             }
-            .onAppear { screenH = geo.size.height; screenW = geo.size.width }
-            .onChange(of: geo.size.height) { _, v in screenH = v }
-            .onChange(of: geo.size.width) { _, v in screenW = v }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .coordinateSpace(name: "desktop")
+        }
+        .background { wallpaper.ignoresSafeArea() }
+        .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
+            now = Date()
         }
     }
 
     // MARK: 背景
 
-    private var background: some View {
-        Group {
-            if xp {
-                // XP 蓝天 + 草地
-                ZStack {
+    private var wallpaper: some View {
+        GeometryReader { g in
+            ZStack {
+                if xp {
                     LinearGradient(colors: [Color(red: 0.30, green: 0.55, blue: 0.95),
                                             Color(red: 0.62, green: 0.80, blue: 0.98)],
                                    startPoint: .top, endPoint: .bottom)
                     Ellipse()
                         .fill(LinearGradient(colors: [Color(red: 0.35, green: 0.70, blue: 0.25),
-                                                       Color(red: 0.15, green: 0.50, blue: 0.15)],
+                                                      Color(red: 0.15, green: 0.50, blue: 0.15)],
                                              startPoint: .top, endPoint: .bottom))
-                        .frame(width: 1200, height: 420)
-                        .offset(y: 360)
+                        .frame(width: g.size.width * 1.6, height: g.size.height * 0.95)
+                        .position(x: g.size.width / 2, y: g.size.height * 0.98)
+                } else {
+                    Color(red: 0.0, green: 0.50, blue: 0.50)   // 95 经典 teal
                 }
-            } else {
-                Color(red: 0.0, green: 0.50, blue: 0.50)   // 95 经典 teal
             }
+            .frame(width: g.size.width, height: g.size.height)
         }
-        .ignoresSafeArea()
     }
 
     // MARK: 图标
 
-    private var m: DesktopMetrics { DesktopMetrics(w: screenW, h: screenH) }
-    private var iconSide: CGFloat { m.iconFit(rows: 4) }
+    private func iconSide(_ m: DesktopMetrics) -> CGFloat {
+        let avail = max(120, m.h - m.taskbarH - m.s(16))
+        let rows = Int((Double(apps.count) / 2.0).rounded(.up))
+        return m.iconFit(height: avail, rows: max(rows, 1))
+    }
 
-    private func iconCell(_ a: (name: String, sf: String, img: String?, kind: AppWindow.Kind, real: Bool)) -> some View {
+    private func iconGrid(m: DesktopMetrics, side: CGFloat, bounds: CGRect) -> some View {
+        let cell = side + m.s(26)
+        let columns = [GridItem(.fixed(cell), spacing: m.s(2)),
+                       GridItem(.fixed(cell), spacing: m.s(2))]
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: m.s(4)) {
+            ForEach(apps) { a in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        open(a)
+                    }
+                } label: {
+                    iconCell(a, m: m, side: side)
+                }
+                .buttonStyle(.plain)
+                .offset(iconOffsets[a.name] ?? .zero)
+                .highPriorityGesture(iconDrag(a.name, bounds: bounds))
+                .zIndex(dragIcon == a.name ? 2 : 0)
+            }
+        }
+        .frame(width: cell * 2 + m.s(2), alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.top, m.s(6))
+        .padding(.leading, m.s(6))
+    }
+
+    private func iconCell(_ a: WinApp, m: DesktopMetrics, side: CGFloat) -> some View {
         VStack(spacing: 3) {
             if let img = a.img, let ui = loadIcon(img) {
-                Image(uiImage: ui).resizable().scaledToFit().frame(width: iconSide, height: iconSide)
+                Image(uiImage: ui).resizable().scaledToFit()
+                    .frame(width: side, height: side)
             } else {
                 Image(systemName: a.sf)
-                    .font(.system(size: iconSide * 0.45))
+                    .font(.system(size: side * 0.45))
                     .foregroundStyle(.white)
-                    .frame(width: iconSide, height: iconSide)
+                    .frame(width: side, height: side)
                     .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
             }
             Text(a.name)
-                .font(.system(size: m.tinyFont))
+                .font(ThemeFonts.font(theme, size: max(8, m.tinyFont)))
                 .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.8), radius: 2)
+                .shadow(color: .black.opacity(0.85), radius: 2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
-        .frame(width: iconSide + 18)
+        .frame(width: side + m.s(22))
         .padding(.vertical, 3)
+        .contentShape(Rectangle())
     }
 
     private func loadIcon(_ name: String) -> UIImage? {
@@ -132,94 +185,148 @@ struct WinDesktop: View {
         return nil
     }
 
+    private func iconDrag(_ name: String, bounds: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 8, coordinateSpace: CoordinateSpace.named("desktop"))
+            .onChanged { v in
+                if dragIcon != name {
+                    dragIcon = name
+                    dragIconBase = iconOffsets[name] ?? .zero
+                    dragIconStart = v.startLocation
+                }
+                let base = dragIconBase ?? .zero
+                let start = dragIconStart ?? v.startLocation
+                iconOffsets[name] = desktopIconOffset(base: base,
+                                                      start: start,
+                                                      location: v.location,
+                                                      bounds: bounds)
+            }
+            .onEnded { _ in
+                dragIcon = nil
+                dragIconBase = nil
+                dragIconStart = nil
+            }
+    }
+
     // MARK: 任务栏
 
-    private var taskbar: some View {
-        HStack(spacing: 6) {
+    private func taskbar(m: DesktopMetrics, width: CGFloat) -> some View {
+        HStack(spacing: m.s(5)) {
             // 开始
             HStack(spacing: 4) {
-                Image(systemName: "square.grid.2x2.fill").font(.system(size: 10))
-                Text("开始").font(.system(size: 12, weight: .bold))
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.system(size: max(9, m.smallFont)))
+                Text("开始")
+                    .font(ThemeFonts.font(theme, size: m.smallFont, weight: .bold))
+                    .lineLimit(1)
             }
-            .foregroundStyle(xp ? .white : .black)
-            .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(
-                xp
-                ? AnyShapeStyle(LinearGradient(colors: [Color(red: 0.45, green: 0.80, blue: 0.35),
-                                                         Color(red: 0.25, green: 0.65, blue: 0.20)],
-                                               startPoint: .top, endPoint: .bottom))
-                : AnyShapeStyle(Color(white: 0.78)),
-                in: RoundedRectangle(cornerRadius: xp ? 6 : 0))
+            .foregroundStyle(xp ? Color.white : Color.black)
+            .padding(.horizontal, m.s(8))
+            .frame(height: max(22, m.taskbarH - m.s(8)))
+            .background(startBG, in: RoundedRectangle(cornerRadius: xp ? 6 : 0, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: xp ? 6 : 0, style: .continuous)
+                    .stroke(xp ? Color.white.opacity(0.55) : Color.white, lineWidth: 1)
+            }
 
-            // 任务按钮
-            ForEach(wins) { w in
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        wins.removeAll { $0.id == w.id }
-                        wins.append(w)
+            // 任务按钮（横向可滚动，窗口多了不会把退出按钮挤掉）
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: m.s(3)) {
+                    ForEach(wins) { w in
+                        taskButton(w, m: m)
                     }
-                } label: {
-                    Text(titleOf(w))
-                        .font(.system(size: 10))
-                        .foregroundStyle(xp ? .white : .black)
-                        .lineLimit(1)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(xp ? Color.white.opacity(0.25) : Color(white: 0.78),
-                                    in: RoundedRectangle(cornerRadius: xp ? 4 : 0))
                 }
-                .buttonStyle(.plain)
+                .padding(.vertical, 1)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
-                ThemeStore.shared.theme = .standard
+                DesktopExit.leave()
             } label: {
-                Label("退出桌面", systemImage: "rectangle.portrait.and.arrow.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(xp ? .white : .black)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(xp ? Color.white.opacity(0.25) : Color(white: 0.86),
-                                in: RoundedRectangle(cornerRadius: xp ? 4 : 0))
+                HStack(spacing: 3) {
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                        .font(.system(size: max(9, m.smallFont)))
+                    Text("退出桌面")
+                        .font(ThemeFonts.font(theme, size: max(9, m.smallFont), weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(xp ? Color.white : Color.black)
+                .padding(.horizontal, m.s(6))
+                .frame(height: max(22, m.taskbarH - m.s(10)))
+                .background(xp ? Color.white.opacity(0.24) : Color(white: 0.87),
+                            in: RoundedRectangle(cornerRadius: xp ? 4 : 0, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: xp ? 4 : 0, style: .continuous)
+                        .stroke(Color.white.opacity(0.45), lineWidth: 0.6)
+                }
             }
             .buttonStyle(.plain)
 
-            Text(Date(), style: .time)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(xp ? .white : .black)
-                .padding(.horizontal, 8)
+            Text(now, format: .dateTime.hour().minute())
+                .font(ThemeFonts.font(theme, size: max(9, m.smallFont), weight: .medium))
+                .foregroundStyle(xp ? Color.white : Color.black)
+                .lineLimit(1)
+                .padding(.horizontal, m.s(5))
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(
-            xp
-            ? AnyShapeStyle(LinearGradient(colors: [Color(red: 0.16, green: 0.40, blue: 0.85),
-                                                     Color(red: 0.08, green: 0.25, blue: 0.65)],
-                                           startPoint: .top, endPoint: .bottom))
-            : AnyShapeStyle(Color(white: 0.78)),
-            in: Rectangle())
-        .padding(.bottom, 20)
+        .padding(.horizontal, m.s(5))
+        .frame(width: width, height: m.taskbarH)
+        .background(taskbarBG)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.white.opacity(0.35)).frame(height: 1)
+        }
+    }
+
+    private func taskButton(_ w: DesktopWindow, m: DesktopMetrics) -> some View {
+        let active = wins.desktopIsActive(w.id)
+        let r: CGFloat = xp ? 4 : 0
+        return Button {
+            withAnimation(.easeInOut(duration: 0.12)) { wins.desktopFocus(w.id) }
+        } label: {
+            Text(titleOf(w))
+                .font(ThemeFonts.font(theme, size: max(9, m.tinyFont), weight: active ? .bold : .regular))
+                .foregroundStyle(xp ? Color.white : Color.black)
+                .lineLimit(1)
+                .padding(.horizontal, m.s(7))
+                .frame(maxWidth: max(64, m.s(84)), minHeight: max(20, m.taskbarH - m.s(10)) - 2, alignment: .leading)
+                .background(fillColor(active: active),
+                            in: RoundedRectangle(cornerRadius: r, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .stroke(Color.white.opacity(0.35), lineWidth: 0.6)
+                }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var startBG: AnyShapeStyle {
+        if xp {
+            return AnyShapeStyle(LinearGradient(colors: [Color(red: 0.45, green: 0.80, blue: 0.35),
+                                                          Color(red: 0.25, green: 0.65, blue: 0.20)],
+                                                startPoint: .top, endPoint: .bottom))
+        }
+        return AnyShapeStyle(Color(white: 0.80))
+    }
+
+    private var taskbarBG: AnyShapeStyle {
+        if xp {
+            return AnyShapeStyle(LinearGradient(colors: [Color(red: 0.16, green: 0.40, blue: 0.85),
+                                                          Color(red: 0.08, green: 0.25, blue: 0.65)],
+                                                startPoint: .top, endPoint: .bottom))
+        }
+        return AnyShapeStyle(Color(white: 0.78))
+    }
+
+    private func fillColor(active: Bool) -> Color {
+        if xp { return Color.white.opacity(active ? 0.42 : 0.22) }
+        return Color(white: active ? 0.88 : 0.78)
     }
 
     // MARK: 窗口
 
-    private func openWin(_ a: (name: String, sf: String, img: String?, kind: AppWindow.Kind, real: Bool)) {
-        if a.real {
-            if let i = wins.firstIndex(where: { $0.kind == a.kind }) {
-                let w = wins.remove(at: i); wins.append(w)
-            } else {
-                wins.append(Win(kind: a.kind))
-            }
-        } else {
-            if let i = wins.firstIndex(where: { $0.kind == .decor && $0.decor == a.name }) {
-                let w = wins.remove(at: i); wins.append(w)
-            } else {
-                wins.append(Win(kind: .decor, decor: a.name))
-            }
-        }
+    private func open(_ a: WinApp) {
+        wins.desktopOpen(a.real ? a.kind : .decor, decor: a.real ? "" : a.name)
     }
 
-    private func titleOf(_ w: Win) -> String {
+    private func titleOf(_ w: DesktopWindow) -> String {
         switch w.kind {
         case .chat: return st.conversations.first { $0.id == st.currentID }?.title ?? "对话"
         case .engine: return "本机引擎"
@@ -231,84 +338,8 @@ struct WinDesktop: View {
         }
     }
 
-    private func windowView(_ w: Win, screen: CGSize) -> some View {
-        let m = DesktopMetrics(w: screen.width, h: screen.height)
-        let width = winSize.width > 0 ? min(winSize.width, screen.width - m.s(24)) : min(screen.width - 40, 600)
-        let height = winSize.height > 0 ? min(winSize.height, screen.height - m.s(40)) : screen.height - 120
-        let cx = screen.width / 2 + w.pos.x
-        let cy = screen.height / 2 + w.pos.y
-
-        return VStack(spacing: 0) {
-            // 标题栏
-            HStack(spacing: 6) {
-                Text(titleOf(w))
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        wins.removeAll { $0.id == w.id }
-                    }
-                } label: {
-                    Text("×")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 20, height: 18)
-                        .background(Color(white: 0.78))
-                        .overlay(Rectangle().stroke(Color.gray.opacity(0.6), lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                AnyShapeStyle(xp
-                    ? LinearGradient(colors: [Color(red: 0.12, green: 0.35, blue: 0.85),
-                                              Color(red: 0.35, green: 0.60, blue: 0.98)],
-                                     startPoint: .leading, endPoint: .trailing)
-                    : LinearGradient(colors: [Color(red: 0.0, green: 0.0, blue: 0.65),
-                                              Color(red: 0.0, green: 0.0, blue: 0.85)],
-                                     startPoint: .leading, endPoint: .trailing)))
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture()
-                    .onChanged { v in
-                        if dragBase == nil { dragBase = w.pos }
-                        let base = dragBase ?? .zero
-                        if let i = wins.firstIndex(where: { $0.id == w.id }) {
-                            wins[i].pos = CGPoint(x: base.x + v.translation.width,
-                                                  y: base.y + v.translation.height)
-                        }
-                    }
-                    .onEnded { _ in dragBase = nil }
-            )
-
-            content(w)
-        }
-        .frame(width: width, height: height)
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: xp ? 6 : 0, style: .continuous))
-        .overlay(alignment: .bottomTrailing) {
-            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(xp ? .white : .black)
-                .frame(width: 26, height: 22)
-                .contentShape(Rectangle())
-                .gesture(DragGesture().onChanged { v in
-                    if winSizeBase == nil { winSizeBase = CGSize(width: width, height: height) }
-                    let b = winSizeBase ?? CGSize(width: width, height: height)
-                    winSize = CGSize(width: max(m.s(260), b.width + v.translation.width),
-                                     height: max(m.s(200), b.height + v.translation.height))
-                }.onEnded { _ in winSizeBase = nil })
-        }
-        .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
-        .position(x: cx, y: cy)
-        .zIndex(Double(wins.firstIndex { $0.id == w.id } ?? 0))
-    }
-
     @ViewBuilder
-    private func content(_ w: Win) -> some View {
+    private func appContent(_ w: DesktopWindow) -> some View {
         switch w.kind {
         case .chat: NavigationStack { ChatView() }
         case .engine: NavigationStack { EngineView() }

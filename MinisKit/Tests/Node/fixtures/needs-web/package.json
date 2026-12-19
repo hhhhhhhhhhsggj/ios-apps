@@ -1,0 +1,7 @@
+{
+  "name": "dsh-timekeeper",
+  "version": "0.3.0",
+  "type": "module",
+  "exports": { ".": { "default": "./lib/index.js" }, "./package.json": "./package.json" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

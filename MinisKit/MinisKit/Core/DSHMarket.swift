@@ -15,7 +15,8 @@ struct DSHPlugin: Identifiable, Codable, Hashable {
     /// 是否发布在 npm（可用 dsh plugin add 装）
     var onNpm: Bool
 
-    var installCommand: String { "dsh plugin add \(name)" }
+    /// 真实 dsh CLI 的装法（dsh-Go docs/plugins/hosts.md：`dsh plugin --profile web add <包名>`）
+    var installCommand: String { "dsh plugin --profile web add \(name)" }
 }
 
 /// DeepSeek Harness 插件市场（format-1 index）

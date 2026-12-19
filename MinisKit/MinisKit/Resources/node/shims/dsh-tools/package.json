@@ -1,0 +1,12 @@
+{
+  "name": "@deepseek-ai/dsh-tools",
+  "version": "0.3.0-lumo-shim",
+  "description": "Lumo 只读适配层：在 NodeMobile 里满足 DSH 插件对 @deepseek-ai/dsh-tools 的 import（defineTool / schema 校验），不是官方包。",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,1 @@
+{ "name": "dsh-model", "version": "0.39.8", "type": "module", "exports": { ".": "./lib/index.js" } }

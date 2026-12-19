@@ -1,9 +1,12 @@
 import SwiftUI
 
-/// 插件总入口：市场 / 页面 / Node 宿主 / 本地插件 全在一页
+/// 插件总入口：市场 / Node 宿主 / DSH 宿主状态 / 本地插件
 @MainActor
 struct PluginHubView: View {
     @EnvironmentObject private var st: AppState
+    @ObservedObject private var dsh = DSHBridge.shared
+    @ObservedObject private var node = NodeRunner.shared
+
     @State private var installed: [String] = []
     @State private var disabled: Set<String> = []
 
@@ -18,11 +21,18 @@ struct PluginHubView: View {
                 }
 
                 NavigationLink {
+                    DSHStatusView()
+                } label: {
+                    label("puzzlepiece.extension.fill", .blue, "DSH 宿主",
+                          dshSummary)
+                }
+
+                NavigationLink {
                     NodeView()
                 } label: {
                     label("Node 运行时", .teal,
-                          "跑插件宿主 / 自定义脚本",
-                          NodeRunner.shared.running ? "运行中" : "空闲")
+                          "main.js / Node 宿主",
+                          node.running ? "运行中" : "空闲")
                 }
 
                 NavigationLink {
@@ -34,7 +44,7 @@ struct PluginHubView: View {
             } header: {
                 Text("DSH 插件")
             } footer: {
-                Text("装插件 → 市场里点「安装到 Lumo」→ 回这里启动 Node 宿主 → 工具会出现在对话里（dsh_ 前缀）")
+                Text("同一个常驻 Node 进程同时跑 main.js 和 DSH 插件宿主。点「DSH 宿主」启动或刷新，就会看到每个插件真实载入了什么、跑不了的原因是什么；能用的工具以 dsh_ 前缀出现在对话里。")
             }
 
             Section {
@@ -65,44 +75,69 @@ struct PluginHubView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(installed, id: \.self) { name in
-                    Toggle(name, isOn: Binding(
-                        get: { !disabled.contains(name) },
-                        set: { on in
-                            if on { disabled.remove(name) } else { disabled.insert(name) }
-                            saveDisabled()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle(name, isOn: Binding(
+                            get: { !disabled.contains(name) },
+                            set: { on in
+                                if on { disabled.remove(name) } else { disabled.insert(name) }
+                                saveDisabled()
+                                Task { await DSHBridge.shared.refreshIfRunning() }
+                            }
+                        ))
+                        if let st = status(for: name) {
+                            Text(statusLine(st))
+                                .font(.system(size: 11))
+                                .foregroundStyle(st.isProblem ? .orange : .secondary)
+                            if !st.tools.isEmpty {
+                                Text("工具：" + st.tools.map { "dsh_" + $0 }.joined(separator: "、"))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                    ))
+                    }
                 }
             } header: {
                 Text("已装 DSH 插件 (\(installed.count))")
             } footer: {
-                Text("关闭后重启 Node 宿主即不再加载该插件。")
+                Text("开关写在 Documents/dsh/disabled.json；宿主在跑的话切换后会自动重新载入插件。")
             }
         }
         .onAppear { refresh() }
+        .task { await DSHBridge.shared.fetchStatus() }
         .navigationTitle("插件")
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    private var dshSummary: String {
+        if !node.running { return "未启动" }
+        switch dsh.state {
+        case "running": return "运行中 · \(dsh.tools.count) 个工具"
+        case "starting": return "载入中…"
+        case "failed": return "失败，看原因"
+        default: return "未载入插件"
+        }
+    }
+
+    private func status(for dirName: String) -> DSHPluginStatus? {
+        dsh.plugins.first { $0.name == dirName || $0.packageName == dirName }
+    }
+
+    private func statusLine(_ st: DSHPluginStatus) -> String {
+        if st.reason.isEmpty { return st.stateLabel }
+        return "\(st.stateLabel)：\(st.reason)"
+    }
+
     private var pluginsDir: URL {
-        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("dsh/plugins", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d
+        NodeHost.shared.pluginsDir
     }
 
     private var disabledFile: URL {
-        dshRoot.appendingPathComponent("disabled.json")
-    }
-
-    private var dshRoot: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("dsh", isDirectory: true)
+        NodeHost.shared.dshRoot.appendingPathComponent("disabled.json")
     }
 
     private func refresh() {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: pluginsDir.path)) ?? []
-        installed = names.sorted()
+        installed = names.filter { !$0.hasPrefix(".") }.sorted()
         if let d = try? Data(contentsOf: disabledFile),
            let arr = try? JSONSerialization.jsonObject(with: d) as? [String] {
             disabled = Set(arr)

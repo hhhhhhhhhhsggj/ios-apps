@@ -34,7 +34,7 @@ struct DSHMarketView: View {
         List {
             if !market.plugins.isEmpty {
                 Section {
-                    Text("DSH 插件是 Node 模块，Lumo 里跑不了。这里用来发现插件、看说明、复制安装命令到你电脑上的 dsh。")
+                    Text("DSH 插件是 Node 模块，宿主半侧在 Lumo 的 NodeMobile 里跑（同一个常驻 Node 进程）。只有用 ctx.tools.register 注册工具的插件才能在对话里用；需要 webServer、commands 或子进程的插件会在「DSH 宿主」页写明原因。也可以在电脑上的 dsh 里装。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -151,11 +151,13 @@ struct DSHPluginDetail: View {
             List {
                 Section {
                     Button {
-                        Task {
+                        Task { @MainActor in
                             installing = true
                             installMsg = "下载中…"
                             installMsg = await PluginInstaller.install(plugin.name)
                             installing = false
+                            // 宿主在跑的话立刻重扫一遍，新插件的状态/工具马上能看到
+                            await DSHBridge.shared.refreshIfRunning()
                         }
                     } label: {
                         HStack {
@@ -174,7 +176,7 @@ struct DSHPluginDetail: View {
                 } header: {
                     Text("装进 Lumo")
                 } footer: {
-                    Text("安装后去「设置 → 插件 → Node 运行时」点「启动 DSH 插件宿主」，工具会出现在对话里。")
+                    Text("装好去「设置 → 插件 → DSH 宿主」点启动/刷新。工具会以 dsh_ 前缀出现在对话里；跑不了的插件会在那一页写明原因（缺 webServer、缺 npm 依赖、只带网页界面等）。")
                 }
 
                 Section {
@@ -205,7 +207,7 @@ struct DSHPluginDetail: View {
                 } header: {
                     Text("在你电脑的 dsh 里装")
                 } footer: {
-                    Text("DSH 插件依赖 Node 运行时，Lumo 不能直接加载。要使用它，需要电脑上跑 dsh。")
+                    Text("真实命令是按 profile 装：dsh plugin --profile web add <包名>。Lumo 没有 dsh 本体，装进 Lumo 走的是「Lumo 的 Node 宿主」（Documents/dsh/plugins），能跑的范围见「DSH 宿主」页。")
                 }
 
                 Section {

@@ -388,6 +388,7 @@ struct ChatView: View {
     @State private var showConversations = false
     @State private var editingMsg: ChatMessage?
     @State private var editText = ""
+    @State private var showToolCatalog = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -457,11 +458,29 @@ struct ChatView: View {
                     }
                     if st.busy {
                         HStack(spacing: 8) {
-                            ProgressView()
+                            if themeStore.theme == .standard {
+                                LumoThinkingDots()
+                            } else {
+                                ProgressView()
+                            }
                             Text(st.statusText.isEmpty ? "处理中…" : st.statusText)
-                                .font(.footnote).foregroundStyle(.secondary)
+                                .font(.footnote).foregroundStyle(secondaryText)
                         }
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background {
+                            if themeStore.theme == .standard {
+                                Capsule()
+                                    .fill(onDark ? AnyShapeStyle(Color.black.opacity(0.32))
+                                                 : AnyShapeStyle(Material.ultraThinMaterial))
+                                    .overlay {
+                                        Capsule().strokeBorder(LumoTheme.violet.opacity(0.22),
+                                                               lineWidth: 0.7)
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                        .transition(.opacity)
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -492,6 +511,8 @@ struct ChatView: View {
                             .opacity(wallpaper.dim)
                             .ignoresSafeArea()
                     }
+                } else if themeStore.theme == .standard {
+                    LumoAuraBackground(onDark: onDark).ignoresSafeArea()
                 } else {
                     Color(.systemBackground).ignoresSafeArea()
                 }
@@ -520,7 +541,8 @@ struct ChatView: View {
                     showConversations = true
                 } label: {
                     Image(systemName: "list.bullet")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 15, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
                 }
             }
             ToolbarItem(placement: .topBarLeading) {
@@ -528,6 +550,8 @@ struct ChatView: View {
                     SettingsHubView()
                 } label: {
                     Image(systemName: "gearshape")
+                        .font(.system(size: 15, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -539,14 +563,16 @@ struct ChatView: View {
                         Label("标准 · 可读写文件、跑命令", systemImage: permLevel == 1 ? "checkmark" : "shield")
                     }
                     Button { permLevel = 2 } label: {
-                        Label("完全 · 可安装应用", systemImage: permLevel == 2 ? "checkmark" : "shield.fill")
+                        Label("完全 · 管理脚本与创造页、分享安装包", systemImage: permLevel == 2 ? "checkmark" : "shield.fill")
                     }
+                    Divider()
+                    Text(permLevel == 0 ? "只读：只能查看，不能写入和执行"
+                                        : permLevel == 1 ? "标准：可读写文件、跑命令"
+                                                         : "完全：管理脚本与创造页、分享安装包")
                 } label: {
-                    Circle()
-                        .fill(permLevel == 0 ? Color.red : permLevel == 1 ? Color.green : Color.blue)
-                        .frame(width: 14, height: 14)
-                        .overlay(Circle().stroke(Color.white.opacity(0.5), lineWidth: 1))
+                    PermissionOrb(level: permLevel)
                 }
+                .sensoryFeedback(.selection, trigger: permLevel)
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -586,6 +612,11 @@ struct ChatView: View {
                         Label("清空对话", systemImage: "trash")
                     }
                     Button {
+                        showToolCatalog = true
+                    } label: {
+                        Label("工具箱", systemImage: "square.grid.2x2.fill")
+                    }
+                    Button {
                         showTools = true
                     } label: {
                         Label("工具清单", systemImage: "wrench.and.screwdriver")
@@ -596,11 +627,18 @@ struct ChatView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 16, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
                 }
             }
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
                 Button("完成") { focused = false }
+            }
+        }
+        .sheet(isPresented: $showToolCatalog) {
+            NavigationStack {
+                ToolCatalogView()
             }
         }
         .sheet(isPresented: $showConversations) {
@@ -686,34 +724,18 @@ struct ChatView: View {
     // MARK: 空状态
 
     private var emptyState: some View {
-        VStack(spacing: 18) {
-            ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.accentColor.opacity(0.22),
-                                     Color.accentColor.opacity(0.04)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing)
-                    )
-                    .frame(width: 96, height: 96)
-
-                Image(systemName: "sparkles")
-                    .font(.system(size: 38, weight: .medium))
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color.accentColor, Color.accentColor.opacity(0.65)],
-                            startPoint: .top,
-                            endPoint: .bottom)
-                    )
-            }
+        VStack(spacing: 20) {
+            LumoHeroOrb()
 
             VStack(spacing: 6) {
                 Text("Lumo")
-                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
+                    .foregroundStyle(LinearGradient(colors: [onDark ? Color(white: 0.96) : LumoTheme.blue,
+                                                             LumoTheme.violet],
+                                                    startPoint: .leading, endPoint: .trailing))
                 Text("写网页 · 跑 Python · 管子 agent · 装 IPA")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryText)
             }
 
             if !hasKey {
@@ -721,7 +743,7 @@ struct ChatView: View {
                     SettingsHubView()
                 } label: {
                     Label("先去配置模型", systemImage: "gearshape.fill")
-                        .font(.footnote.weight(.medium))
+                        .font(.footnote.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
@@ -735,17 +757,26 @@ struct ChatView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 52)
+        .padding(.vertical, 46)
     }
 
     private func chip(_ icon: String, _ label: String) -> some View {
         HStack(spacing: 5) {
-            Image(systemName: icon).font(.system(size: 10))
-            Text(label).font(.system(size: 11))
+            Image(systemName: icon).font(.system(size: 10, weight: .semibold))
+            Text(label).font(.system(size: 11, weight: .medium))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(Color(.secondarySystemBackground), in: Capsule())
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .background {
+            if themeStore.theme == .standard {
+                Capsule().fill(Color.primary.opacity(0.055))
+                    .overlay {
+                        Capsule().strokeBorder(LumoTheme.violet.opacity(0.16), lineWidth: 0.6)
+                    }
+            } else {
+                Capsule().fill(Color(.secondarySystemBackground))
+            }
+        }
         .foregroundStyle(.secondary)
     }
 
@@ -781,10 +812,19 @@ struct ChatView: View {
                             } label: {
                                 Text(p.title)
                                     .font(.system(size: 11.5, weight: .medium))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Color(.secondarySystemBackground),
-                                                in: Capsule())
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background {
+                                        if themeStore.theme == .standard {
+                                            Capsule().fill(Color.primary.opacity(0.055))
+                                                .overlay {
+                                                    Capsule().strokeBorder(LumoTheme.violet.opacity(0.15),
+                                                                           lineWidth: 0.6)
+                                                }
+                                        } else {
+                                            Capsule().fill(Color(.secondarySystemBackground))
+                                        }
+                                    }
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
@@ -795,10 +835,10 @@ struct ChatView: View {
                 .padding(.top, 6)
             }
             if let q = quoted {
-                HStack(alignment: .top, spacing: 8) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.accentColor)
-                        .frame(width: 4)
+                HStack(alignment: .top, spacing: 9) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(LumoTheme.gradient)
+                        .frame(width: 3.5)
                         .padding(.vertical, 1)
 
                     VStack(alignment: .leading, spacing: 3) {
@@ -808,7 +848,7 @@ struct ChatView: View {
                             Text(q.role == .user ? "引用你的话" : "引用回复")
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(LumoTheme.violet)
                         Text(q.text)
                             .font(.system(size: 12.5))
                             .foregroundStyle(.primary)
@@ -819,26 +859,50 @@ struct ChatView: View {
                     Spacer(minLength: 0)
 
                     Button {
-                        quoted = nil
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                            quoted = nil
+                        }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 16))
+                            .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("取消引用")
                 }
-                .padding(.vertical, 9)
-                .padding(.horizontal, 10)
-                .background(
-                    LinearGradient(colors: [Color.accentColor.opacity(0.12), Color.accentColor.opacity(0.05)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.vertical, 10)
+                .padding(.horizontal, 11)
+                .background {
+                    if themeStore.theme == .standard {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(.ultraThinMaterial)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(LinearGradient(
+                                        colors: [LumoTheme.violet.opacity(0.15),
+                                                 LumoTheme.blue.opacity(0.06)],
+                                        startPoint: .topLeading, endPoint: .bottomTrailing))
+                            }
+                    } else {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(LinearGradient(colors: [Color.accentColor.opacity(0.12),
+                                                          Color.accentColor.opacity(0.05)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+                    }
+                }
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.accentColor.opacity(0.3), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: themeStore.theme == .standard ? 16 : 12,
+                                     style: .continuous)
+                        .strokeBorder(LinearGradient(colors: [LumoTheme.violet.opacity(0.38),
+                                                              LumoTheme.blue.opacity(0.20)],
+                                                     startPoint: .topLeading,
+                                                     endPoint: .bottomTrailing),
+                                      lineWidth: 0.8)
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
             if pendingImage != nil || pendingFileText != nil {
@@ -873,10 +937,25 @@ struct ChatView: View {
                         Label("工作区文件", systemImage: "internaldrive")
                     }
                 } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 23))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.bottom, 6)
+                    if themeStore.theme == .standard {
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background {
+                                Circle().fill(LumoTheme.solidGradient)
+                            }
+                            .overlay {
+                                Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.7)
+                            }
+                            .shadow(color: LumoTheme.violet.opacity(0.32), radius: 6, x: 0, y: 3)
+                            .padding(.bottom, 2)
+                    } else {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 23))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.bottom, 6)
+                    }
                 }
 
             TextField("问点什么…", text: $engine.draft, axis: .vertical)
@@ -886,11 +965,27 @@ struct ChatView: View {
                                  : .system(size: 15))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(Color(.secondarySystemBackground),
-                            in: RoundedRectangle(cornerRadius: theme.inputRadius,
-                                                 style: .continuous))
+                .background {
+                    if themeStore.theme == .standard {
+                        RoundedRectangle(cornerRadius: 19, style: .continuous)
+                            .fill(onDark ? AnyShapeStyle(Color.white.opacity(0.10))
+                                         : AnyShapeStyle(Material.ultraThinMaterial))
+                    } else {
+                        RoundedRectangle(cornerRadius: theme.inputRadius, style: .continuous)
+                            .fill(Color(.secondarySystemBackground))
+                    }
+                }
                 .overlay {
-                    if theme.borderWidth > 0 {
+                    if themeStore.theme == .standard {
+                        RoundedRectangle(cornerRadius: 19, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [LumoTheme.blue.opacity(focused ? 0.60 : 0.22),
+                                             LumoTheme.violet.opacity(focused ? 0.60 : 0.20)],
+                                    startPoint: .leading, endPoint: .trailing),
+                                lineWidth: focused ? 1.2 : 0.7)
+                            .animation(.easeInOut(duration: 0.2), value: focused)
+                    } else if theme.borderWidth > 0 {
                         RoundedRectangle(cornerRadius: theme.inputRadius,
                                          style: .continuous)
                             .strokeBorder(Color.secondary.opacity(0.4),
@@ -908,11 +1003,29 @@ struct ChatView: View {
                     }
                 }
             } label: {
-                Image(systemName: voice.recording ? "waveform.circle.fill" : "mic.circle.fill")
-                    .font(.system(size: 23))
-                    .foregroundStyle(voice.recording ? Color.red : Color(.tertiaryLabel))
-                    .padding(.bottom, 6)
-                    .symbolEffect(.pulse, isActive: voice.recording)
+                if themeStore.theme == .standard {
+                    Image(systemName: voice.recording ? "waveform" : "mic.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(voice.recording ? Color.white : Color.secondary)
+                        .frame(width: 34, height: 34)
+                        .background {
+                            Circle().fill(voice.recording
+                                          ? AnyShapeStyle(Color.red)
+                                          : AnyShapeStyle(Color.primary.opacity(0.06)))
+                        }
+                        .overlay {
+                            Circle().strokeBorder(Color.primary.opacity(voice.recording ? 0 : 0.08),
+                                                  lineWidth: 0.6)
+                        }
+                        .symbolEffect(.pulse, isActive: voice.recording)
+                        .padding(.bottom, 2)
+                } else {
+                    Image(systemName: voice.recording ? "waveform.circle.fill" : "mic.circle.fill")
+                        .font(.system(size: 23))
+                        .foregroundStyle(voice.recording ? Color.red : Color(.tertiaryLabel))
+                        .padding(.bottom, 6)
+                        .symbolEffect(.pulse, isActive: voice.recording)
+                }
             }
             .buttonStyle(.plain)
 
@@ -939,7 +1052,23 @@ struct ChatView: View {
                 pendingFileName = nil
             } label: {
                 Group {
-                    if theme.bevel || theme.mono {
+                    if themeStore.theme == .standard {
+                        Image(systemName: st.busy ? "stop.fill" : "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background {
+                                Circle().fill(sendFill)
+                            }
+                            .overlay {
+                                Circle().strokeBorder(Color.white.opacity(canSend || st.busy ? 0.30 : 0),
+                                                      lineWidth: 0.7)
+                            }
+                            .shadow(color: canSend || st.busy ? LumoTheme.violet.opacity(0.38) : .clear,
+                                    radius: 8, x: 0, y: 4)
+                            .animation(.spring(response: 0.30, dampingFraction: 0.72), value: canSend)
+                            .padding(.bottom, 1)
+                    } else if theme.bevel || theme.mono {
                         // 方正主题用方块按钮
                         Image(systemName: st.busy ? "stop.fill" : "arrow.up")
                             .font(.system(size: 15, weight: .bold))
@@ -968,7 +1097,16 @@ struct ChatView: View {
             .padding(.vertical, 8)
             .background(.ultraThinMaterial)
             .overlay(alignment: .top) {
-                Divider()
+                if themeStore.theme == .standard {
+                    Rectangle()
+                        .fill(LinearGradient(colors: [LumoTheme.blue.opacity(0.40),
+                                                      LumoTheme.violet.opacity(0.40),
+                                                      LumoTheme.violet.opacity(0.0)],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .frame(height: 0.8)
+                } else {
+                    Divider()
+                }
             }
         }
     }
@@ -1101,9 +1239,9 @@ struct ChatView: View {
             Divider()
             Button("管理配置…") { showModels = true }
         } label: {
-            HStack(spacing: 2) {
+            HStack(spacing: 3) {
                 Text(conversationTitle)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
                 Image(systemName: "chevron.down")
                     .font(.system(size: 7, weight: .bold))
                     .offset(y: -0.5)
@@ -1133,13 +1271,29 @@ struct ChatView: View {
             Button("从云端拉取…") { showModels = true }
             Button("管理配置…") { showModels = true }
         } label: {
-            HStack(spacing: 2) {
+            HStack(spacing: 3) {
+                if themeStore.theme == .standard {
+                    Image(systemName: "sparkle")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundStyle(LumoTheme.violet)
+                }
                 Text(shortModel)
-                    .font(.system(size: 10))
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 6, weight: .bold))
                     .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, themeStore.theme == .standard ? 7 : 0)
+            .padding(.vertical, themeStore.theme == .standard ? 1.5 : 0)
+            .background {
+                if themeStore.theme == .standard {
+                    Capsule().fill(LumoTheme.violet.opacity(0.11))
+                        .overlay {
+                            Capsule().strokeBorder(LumoTheme.violet.opacity(0.16),
+                                                   lineWidth: 0.5)
+                        }
+                }
             }
         }
         .menuStyle(.button)
@@ -1226,10 +1380,10 @@ struct ChatView: View {
             Text(effortLabel)
                 .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(effortTint)
-                .frame(width: 26, height: 26)
+                .frame(width: 28, height: 28)
                 .background(effortTint.opacity(0.14), in: Circle())
                 .overlay {
-                    Circle().stroke(effortTint.opacity(0.25), lineWidth: 0.5)
+                    Circle().stroke(effortTint.opacity(0.28), lineWidth: 0.6)
                 }
         }
         .menuStyle(.button)
@@ -1248,6 +1402,18 @@ struct ChatView: View {
         guard !st.busy else { return false }
         let hasText = !engine.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return hasText || pendingImage != nil || pendingFileText != nil
+    }
+
+    /// 发送键底色：可发送 = 蓝紫渐变，运行中 = 红粉渐变，禁用 = 淡灰
+    private var sendFill: AnyShapeStyle {
+        if st.busy {
+            return AnyShapeStyle(LinearGradient(
+                colors: [Color(red: 0.96, green: 0.36, blue: 0.40),
+                         Color(red: 0.88, green: 0.22, blue: 0.44)],
+                startPoint: .topLeading, endPoint: .bottomTrailing))
+        }
+        if canSend { return AnyShapeStyle(LumoTheme.solidGradient) }
+        return AnyShapeStyle(Color.primary.opacity(0.10))
     }
 }
 
@@ -1287,6 +1453,9 @@ struct MessageRow: View {
     @State private var expanded = false
     @State private var speaking = false
 
+    /// 只有「iOS 默认」主题走新的蓝紫光感样式，其它主题保持原样
+    private var plain: Bool { themeStore.theme == .standard }
+
     var body: some View {
         switch msg.role {
         case .user:
@@ -1313,10 +1482,23 @@ struct MessageRow: View {
                              textColor: .white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(
-                        theme.userBG,
-                        in: RoundedRectangle(cornerRadius: bubbleR,
-                                             style: .continuous))
+                    .background {
+                        if plain {
+                            RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
+                                .fill(LumoTheme.solidGradient)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
+                                        .fill(LinearGradient(colors: [Color.white.opacity(0.20),
+                                                                      Color.white.opacity(0.0)],
+                                                             startPoint: .top, endPoint: .center))
+                                }
+                                .shadow(color: LumoTheme.violet.opacity(0.26),
+                                        radius: 9, x: 0, y: 4)
+                        } else {
+                            RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
+                                .fill(theme.userBG)
+                        }
+                    }
                     .overlay {
                         if theme.bevel {
                             RoundedRectangle(cornerRadius: theme.bubbleRadius)
@@ -1329,7 +1511,8 @@ struct MessageRow: View {
         case .assistant:
             HStack(alignment: .top, spacing: 9) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.45))
+                    .fill(plain ? AnyShapeStyle(LumoTheme.gradient)
+                                : AnyShapeStyle(Color.accentColor.opacity(0.45)))
                     .frame(width: 3)
                     .padding(.vertical, 2)
 
@@ -1428,14 +1611,46 @@ struct MessageRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(theme.bubbleBG,
-                        in: RoundedRectangle(cornerRadius: bubbleR,
-                                             style: .continuous))
+            .background {
+                if plain {
+                    RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
+                        .fill(onDark
+                              ? AnyShapeStyle(Color(red: 0.09, green: 0.09, blue: 0.14).opacity(0.62))
+                              : AnyShapeStyle(Material.ultraThinMaterial))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
+                                .fill(LinearGradient(
+                                    colors: [LumoTheme.blue.opacity(onDark ? 0.10 : 0.055),
+                                             LumoTheme.violet.opacity(onDark ? 0.10 : 0.04),
+                                             Color.clear],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                        }
+                        .overlay {
+                            RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
+                                .strokeBorder(LinearGradient(
+                                    colors: [LumoTheme.blue.opacity(0.30),
+                                             LumoTheme.violet.opacity(0.22),
+                                             Color.white.opacity(onDark ? 0.10 : 0.28)],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing),
+                                    lineWidth: 0.8)
+                        }
+                        .shadow(color: Color.black.opacity(onDark ? 0.22 : 0.05),
+                                radius: 8, x: 0, y: 3)
+                } else {
+                    RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
+                        .fill(theme.bubbleBG)
+                }
+            }
 
         case .tool:
             HStack(alignment: .top, spacing: 8) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Color.orange.opacity(0.4))
+                    .fill(plain
+                          ? AnyShapeStyle(LinearGradient(
+                                colors: [Color(red: 0.99, green: 0.62, blue: 0.28),
+                                         LumoTheme.violet.opacity(0.7)],
+                                startPoint: .top, endPoint: .bottom))
+                          : AnyShapeStyle(Color.orange.opacity(0.4)))
                     .frame(width: 2)
                     .padding(.vertical, 4)
 
@@ -1464,7 +1679,25 @@ struct MessageRow: View {
             }
 
         case .system:
-            Text(msg.text).font(.caption2).foregroundStyle(.tertiary)
+            if plain {
+                HStack {
+                    Spacer(minLength: 0)
+                    Text(msg.text)
+                        .font(.caption2)
+                        .foregroundStyle(rowSubColor.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(LumoTheme.violet.opacity(0.16),
+                                                   lineWidth: 0.6)
+                        }
+                    Spacer(minLength: 0)
+                }
+            } else {
+                Text(msg.text).font(.caption2).foregroundStyle(.tertiary)
+            }
         }
     }
 
@@ -1472,16 +1705,28 @@ struct MessageRow: View {
     private func actionChip(_ label: String, _ icon: String,
                             _ tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
-            HStack(spacing: 3) {
+            HStack(spacing: 3.5) {
                 Image(systemName: icon)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: plain ? 11.5 : 13, weight: .semibold))
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium))
             }
             .foregroundStyle(rowSubColor)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.vertical, 4)
+            .padding(.horizontal, plain ? 8 : 0)
+            .padding(.vertical, plain ? 5 : 4)
+            .background {
+                if plain {
+                    Capsule()
+                        .fill(onDark ? AnyShapeStyle(Color.white.opacity(0.10))
+                                     : AnyShapeStyle(Color.primary.opacity(0.05)))
+                        .overlay {
+                            Capsule().strokeBorder(LumoTheme.violet.opacity(onDark ? 0.16 : 0.12),
+                                                   lineWidth: 0.5)
+                        }
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1502,13 +1747,17 @@ struct ReasoningBubble: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "brain")
-                        .font(.system(size: 10))
+                        .font(.system(size: 10, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(LinearGradient(colors: [LumoTheme.blue, LumoTheme.violet],
+                                                        startPoint: .top, endPoint: .bottom))
                     Text(open ? "收起思考" : "思考过程 · \(text.count) 字")
-                        .font(.system(size: 11))
+                        .font(.system(size: 11, weight: .medium))
                     Image(systemName: open ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8))
+                        .font(.system(size: 8, weight: .bold))
                 }
                 .foregroundStyle(textColor)
+                .padding(.vertical, 2)
             }
             .buttonStyle(.plain)
 
@@ -1521,13 +1770,17 @@ struct ReasoningBubble: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.tertiarySystemBackground),
-                                in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(.ultraThinMaterial,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 1.5)
-                            .fill(Color.purple.opacity(0.35))
+                            .fill(LumoTheme.gradient)
                             .frame(width: 2)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 7)
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(LumoTheme.violet.opacity(0.18), lineWidth: 0.6)
                     }
             }
         }

@@ -29,12 +29,13 @@ struct NodeView: View {
                 Button {
                     node.start()
                 } label: {
-                    Label(node.running ? "运行中…" : "运行 main.js",
+                    Label(node.executing ? "运行中…" : "运行 main.js",
                           systemImage: "play.fill")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(node.running)
+                .disabled(node.executing)
+                Text("脚本状态：\(node.mainState)").font(.caption).foregroundStyle(.secondary)
 
                 Button {
                     out = node.outputText()

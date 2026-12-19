@@ -64,6 +64,8 @@ function boot() {
     return false;
   }
   deps.react = window.React;
+  const jsx = (type, props, key) => React.createElement(type, key == null ? props : {...props,key});
+  deps['react/jsx-runtime'] = { jsx, jsxs: jsx, Fragment: React.Fragment };
   deps['react-dom'] = window.ReactDOM;
   deps['react-dom/client'] = window.ReactDOM;
   deps['@deepseek-ai/dsh-client-ui-primitives'] = window.DSHPrimitives || {};
@@ -85,6 +87,8 @@ window.DSH = {
   },
 
   load(id, src) {
+    if (this.root) { this.root.unmount(); this.root = null; }
+    stage.replaceChildren();
     reg = null;
     try {
       (0, eval)(src);
@@ -105,6 +109,18 @@ window.DSH = {
     try {
       const out = reg.factory(requireShim) || {};
       const keys = Object.keys(out);
+      const Page = out.Page || out.App || out.default;
+      if (typeof Page !== 'function') {
+        return JSON.stringify({ok:false, error:'模块没有可独立渲染的 React 页面，可能需要完整 DSH 客户端', exports:keys});
+      }
+      class Boundary extends React.Component {
+        constructor(props) { super(props); this.state = { error: null }; }
+        static getDerivedStateFromError(error) { return { error }; }
+        componentDidCatch(e) { post({type:'error', text: e.message}); }
+        render() { return this.state.error ? React.createElement('pre', null, String(this.state.error)) : this.props.children; }
+      }
+      this.root = ReactDOM.createRoot(stage);
+      this.root.render(React.createElement(Boundary, null, React.createElement(Page)));
       log('✓ ' + (reg.id || id) + ' 已加载 · 导出 ' + keys.join(', '), 'ok');
       stateEl.textContent = reg.id || id;
       return JSON.stringify({ ok: true, id: reg.id || id, exports: keys });

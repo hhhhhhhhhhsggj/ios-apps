@@ -96,6 +96,8 @@ struct ConversationListView: View {
             .searchable(text: $query, prompt: "搜对话内容")
             .navigationTitle(selecting ? "已选 \(picked.count)" : "对话")
             .navigationBarTitleDisplayMode(.inline)
+            .scrollContentBackground(.hidden)
+            .background { LumoAuraBackground().ignoresSafeArea() }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if selecting {
@@ -183,7 +185,14 @@ struct ConversationListView: View {
     // MARK: 行内容
 
     private func content(_ c: Conversation) -> some View {
-        HStack(spacing: 10) {
+        let current = c.id == st.currentID
+        return HStack(spacing: 11) {
+            LumoIconTile(symbol: c.isPinned ? "pin.fill" : "bubble.left.fill",
+                         gradient: current
+                            ? [LumoTheme.blue, LumoTheme.violet]
+                            : [Color(white: 0.66), Color(white: 0.50)],
+                         size: 30)
+
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     if c.isPinned {
@@ -210,12 +219,20 @@ struct ConversationListView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.quaternary)
             }
-            Spacer()
+            Spacer(minLength: 0)
+
             Text("\(c.messages.count)")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(current ? LumoTheme.violet : Color.secondary.opacity(0.6))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background {
+                    Capsule().fill(current
+                                   ? AnyShapeStyle(LumoTheme.violet.opacity(0.13))
+                                   : AnyShapeStyle(Color.primary.opacity(0.05)))
+                }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 4)
     }
 
     @ViewBuilder

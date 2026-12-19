@@ -5,9 +5,13 @@
 <p>
 <img alt="platform" src="https://img.shields.io/badge/platform-iOS%2017%2B-black">
 <img alt="lang" src="https://img.shields.io/badge/Swift-5.9-orange">
-<img alt="size" src="https://img.shields.io/badge/IPA-9.0%20MB-blue">
-<img alt="deps" src="https://img.shields.io/badge/dependencies-none-green">
 </p>
+
+## 下载 Lumo
+
+[**下载最新版 IPA**](https://github.com/hhhhhhhhhhsggj/ios-apps/releases/latest/download/Lumo-unsigned.ipa) · [版本说明与校验值](https://github.com/hhhhhhhhhhsggj/ios-apps/releases/latest) · [历史版本](https://github.com/hhhhhhhhhhsggj/ios-apps/releases)
+
+适用于 iOS 17 及以上。请先备份数据，然后使用自己的有效证书重新签名（包括内嵌框架），再通过 SideStore、AltStore 或兼容签名工具安装。源码分支的更新不会自动进入已发布的 IPA，具体功能以发布页所列提交为准。
 
 ---
 

@@ -1,0 +1,12 @@
+{
+  "name": "dsh-plan-note",
+  "version": "0.1.2",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": { "client": { "platform": "web", "inject": [] } }
+}

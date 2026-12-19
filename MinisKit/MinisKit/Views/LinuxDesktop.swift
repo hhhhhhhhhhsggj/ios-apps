@@ -1,20 +1,11 @@
 import SwiftUI
 
-/// Linux 终端桌面：黑底绿字，用命令打开窗口
+/// Linux 终端桌面：黑底绿字，用命令打开窗口；每个窗口独立大小 / 位置 / 字体。
 @MainActor
 struct LinuxDesktop: View {
     @EnvironmentObject private var st: AppState
 
-    struct Win: Identifiable {
-        let id = UUID()
-        var kind: AppWindow.Kind
-        var decor: String = ""
-        var pos: CGPoint = .zero
-    }
-    @State private var wins: [Win] = []
-    @State private var dragBase: CGPoint?
-    @State private var winSize: CGSize = .zero
-    @State private var winSizeBase: CGSize?
+    @State private var wins: [DesktopWindow] = []
     @State private var input = ""
     @State private var log: [String] = [
         "Welcome to Lumo Linux 1.0 (tty1)",
@@ -27,7 +18,7 @@ struct LinuxDesktop: View {
         "  clock      时钟          calc       计算器",
         "  notes      备忘录        terminal   终端",
         "",
-        "内置命令：help / ls / date / whoami / echo / uname / clear"
+        "内置命令：help / ls / date / whoami / echo / uname / clear / exit"
     ]
 
     private let bg = Color(red: 0.03, green: 0.035, blue: 0.04)
@@ -51,45 +42,120 @@ struct LinuxDesktop: View {
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                bg.ignoresSafeArea()
+            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
+            let inset = m.s(6)
+            let work = CGRect(x: inset,
+                              y: inset,
+                              width: max(180, geo.size.width - inset * 2),
+                              height: max(120, geo.size.height - inset * 2))
 
-                VStack(spacing: 0) {
-                    // 终端内容
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(0..<log.count, id: \.self) { i in
-                                Text(log[i])
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(i < 2 ? .white : fg)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            HStack(spacing: 4) {
-                                Text("lumo@iphone").foregroundStyle(green)
-                                Text(":").foregroundStyle(fg)
-                                Text("~").foregroundStyle(Color(red: 0.4, green: 0.6, blue: 0.95))
-                                Text("$").foregroundStyle(fg)
-                                TextField("", text: $input)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(fg)
-                                    .tint(green)
-                                    .autocorrectionDisabled()
-                                    .textInputAutocapitalization(.never)
-                                    .onSubmit { run(input) }
-                            }
-                            .font(.system(size: 12, design: .monospaced))
-                        }
-                        .padding(12)
-                    }
-                    .background(bg)
-                }
+            ZStack(alignment: .topLeading) {
+                terminal(m: m, size: geo.size)
 
                 ForEach(wins) { w in
-                    windowView(w, screen: geo.size)
+                    DesktopWindowFrame(
+                        window: w,
+                        style: .linux,
+                        title: titleOf(w),
+                        m: m,
+                        workArea: work,
+                        active: wins.desktopIsActive(w.id),
+                        cascade: wins.firstIndex(where: { $0.id == w.id }) ?? 0,
+                        onFocus: { wins.desktopFocus(w.id) },
+                        onClose: { withAnimation(.easeInOut(duration: 0.15)) { wins.desktopClose(w.id) } },
+                        onMove: { c in wins.desktopMove(w.id, to: c) },
+                        onResize: { sz, c in wins.desktopResize(w.id, to: sz, center: c) },
+                        onZoom: { withAnimation(.easeInOut(duration: 0.15)) { wins.desktopZoom(w.id) } },
+                        onFont: { s in wins.desktopFont(w.id, scale: s) }
+                    ) {
+                        appContent(w)
+                    }
+                    .zIndex(wins.desktopZIndex(w.id) + 1)
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
                 }
+
+                exitButton(m: m)
+                    .zIndex(700)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            .coordinateSpace(name: "desktop")
+        }
+        .background { bg.ignoresSafeArea() }
+        .preferredColorScheme(.dark)
+        .tint(green)
+    }
+
+    // MARK: 终端
+
+    private func terminal(m: DesktopMetrics, size: CGSize) -> some View {
+        let fs = max(10, m.smallFont)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(0..<log.count, id: \.self) { i in
+                        Text(log[i])
+                            .font(ThemeFonts.mono(fs))
+                            .foregroundStyle(i < 2 ? Color.white : fg)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    promptRow(fs: fs)
+                        .id("end")
+                }
+                .padding(m.s(12))
+            }
+            .onChange(of: log.count) { _, _ in
+                withAnimation { proxy.scrollTo("end", anchor: .bottom) }
             }
         }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
+
+    private func promptRow(fs: CGFloat) -> some View {
+        HStack(spacing: 4) {
+            Text("lumo@iphone").foregroundStyle(green)
+            Text(":").foregroundStyle(fg)
+            Text("~").foregroundStyle(Color(red: 0.4, green: 0.6, blue: 0.95))
+            Text("$").foregroundStyle(fg)
+            TextField("", text: $input)
+                .font(ThemeFonts.mono(fs))
+                .foregroundStyle(fg)
+                .tint(green)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.send)
+                .onSubmit { run(input) }
+        }
+        .font(ThemeFonts.mono(fs))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func exitButton(m: DesktopMetrics) -> some View {
+        Button {
+            DesktopExit.leave()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "rectangle.portrait.and.arrow.right")
+                    .font(.system(size: max(10, m.smallFont)))
+                Text("exit")
+                    .font(ThemeFonts.mono(max(10, m.smallFont)))
+            }
+            .foregroundStyle(Color(red: 1.0, green: 0.72, blue: 0.55))
+            .padding(.horizontal, m.s(8))
+            .padding(.vertical, m.s(4))
+            .background(Color(red: 0.12, green: 0.06, blue: 0.05).opacity(0.9),
+                        in: RoundedRectangle(cornerRadius: 4))
+            .overlay {
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(Color(red: 1.0, green: 0.62, blue: 0.45).opacity(0.6), lineWidth: 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(m.s(10))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+    }
+
+    // MARK: 命令
 
     private func run(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespaces).lowercased()
@@ -97,20 +163,16 @@ struct LinuxDesktop: View {
         input = ""
         if let c = cmds.first(where: { $0.cmd == t }) {
             withAnimation(.easeInOut(duration: 0.15)) {
-                if wins.contains(where: { $0.kind == c.kind && $0.decor == c.decor }) {
-                    // 已有 → 置顶
-                    if let i = wins.firstIndex(where: { $0.kind == c.kind && $0.decor == c.decor }) {
-                        let w = wins.remove(at: i); wins.append(w)
-                    }
-                } else {
-                    wins.append(Win(kind: c.kind, decor: c.decor))
-                }
+                wins.desktopOpen(c.kind, decor: c.decor)
             }
         } else if t == "clear" {
             log = []
+        } else if t == "exit" || t == "logout" || t == "quit" {
+            log.append("logout")
+            DesktopExit.leave()
         } else if t == "help" {
             log.append("命令：" + cmds.map { $0.cmd }.joined(separator: " "))
-            log.append("内置：help / ls / date / whoami / echo / uname / clear")
+            log.append("内置：help / ls / date / whoami / echo / uname / clear / exit")
         } else if t == "ls" {
             log.append(cmds.map { $0.cmd }.joined(separator: "  "))
         } else if t == "date" {
@@ -126,7 +188,7 @@ struct LinuxDesktop: View {
         }
     }
 
-    private func titleOf(_ w: Win) -> String {
+    private func titleOf(_ w: DesktopWindow) -> String {
         switch w.kind {
         case .chat: return "chat"
         case .engine: return "engine"
@@ -138,82 +200,16 @@ struct LinuxDesktop: View {
         }
     }
 
-    private func windowView(_ w: Win, screen: CGSize) -> some View {
-        let m = DesktopMetrics(w: screen.width, h: screen.height)
-        let width = winSize.width > 0 ? min(winSize.width, screen.width - m.s(24)) : min(screen.width - m.s(24), 600)
-        let height = winSize.height > 0 ? min(winSize.height, screen.height - m.s(40)) : screen.height - m.s(64)
-        let cx = screen.width / 2 + w.pos.x
-        let cy = screen.height / 2 + w.pos.y
-
-        return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Text("╭─ " + titleOf(w))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(green)
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        wins.removeAll { $0.id == w.id }
-                    }
-                } label: {
-                    Text("[x]")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.red)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color(red: 0.09, green: 0.10, blue: 0.11))
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture()
-                    .onChanged { v in
-                        if dragBase == nil { dragBase = w.pos }
-                        let base = dragBase ?? .zero
-                        if let i = wins.firstIndex(where: { $0.id == w.id }) {
-                            wins[i].pos = CGPoint(x: base.x + v.translation.width,
-                                                  y: base.y + v.translation.height)
-                        }
-                    }
-                    .onEnded { _ in dragBase = nil }
-            )
-
-            content(w)
-        }
-        .frame(width: width, height: height)
-        .background(Color(red: 0.05, green: 0.055, blue: 0.06))
-        .overlay(Rectangle().stroke(green.opacity(0.4), lineWidth: 1))
-        .overlay(alignment: .bottomTrailing) {
-            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(green)
-                .frame(width: 26, height: 22)
-                .contentShape(Rectangle())
-                .gesture(DragGesture().onChanged { v in
-                    if winSizeBase == nil { winSizeBase = CGSize(width: width, height: height) }
-                    let b = winSizeBase ?? CGSize(width: width, height: height)
-                    winSize = CGSize(width: max(m.s(260), b.width + v.translation.width),
-                                     height: max(m.s(200), b.height + v.translation.height))
-                }.onEnded { _ in winSizeBase = nil })
-        }
-        .position(x: cx, y: cy)
-        .zIndex(Double(wins.firstIndex { $0.id == w.id } ?? 0))
-    }
-
     @ViewBuilder
-    private func content(_ w: Win) -> some View {
-        Group {
-            switch w.kind {
-            case .chat: NavigationStack { ChatView() }
-            case .engine: NavigationStack { EngineView() }
-            case .python: NavigationStack { PythonREPLView() }
-            case .settings: NavigationStack { SettingsHubView() }
-            case .plugins: NavigationStack { PluginHubView() }
-            case .market: NavigationStack { DSHMarketView() }
-            case .decor: DecorAppHost(name: w.decor)
-            }
+    private func appContent(_ w: DesktopWindow) -> some View {
+        switch w.kind {
+        case .chat: NavigationStack { ChatView() }
+        case .engine: NavigationStack { EngineView() }
+        case .python: NavigationStack { PythonREPLView() }
+        case .settings: NavigationStack { SettingsHubView() }
+        case .plugins: NavigationStack { PluginHubView() }
+        case .market: NavigationStack { DSHMarketView() }
+        case .decor: DecorAppHost(name: w.decor)
         }
-        .preferredColorScheme(.dark)
     }
 }

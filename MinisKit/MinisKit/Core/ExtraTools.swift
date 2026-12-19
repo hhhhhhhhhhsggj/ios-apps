@@ -116,18 +116,19 @@ extension ToolRunner {
     }
 
     private func fsMkdir(_ args: [String: Any]) -> String {
-        let u = resolve(args["path"] as? String ?? "")
+        guard let u = resolve(args["path"] as? String ?? "") else { return "error: 无效路径或符号链接" }
         do { try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true); return "已创建 \(u.lastPathComponent)" }
         catch { return "error: \(error.localizedDescription)" }
     }
 
     private func fsMoveCopy(_ args: [String: Any], copy: Bool) -> String {
-        let a = resolve(args["from"] as? String ?? "")
-        let b = resolve(args["to"] as? String ?? "")
+        guard let a = resolve(args["from"] as? String ?? "") else { return "error: 无效路径或符号链接" }
+        guard let b = resolve(args["to"] as? String ?? "") else { return "error: 无效路径或符号链接" }
         let fm = FileManager.default
+        guard !ToolPath(args["from"] as? String ?? "").parts.isEmpty else { return "error: 不能复制或移动根目录" }
         guard fm.fileExists(atPath: a.path) else { return "error: 源不存在" }
         do {
-            if fm.fileExists(atPath: b.path) { try fm.removeItem(at: b) }
+            guard !fm.fileExists(atPath: b.path), !b.path.hasPrefix(a.path + "/") else { return "error: 目标已存在或位于源目录内，请换一个位置" }
             try fm.createDirectory(at: b.deletingLastPathComponent(), withIntermediateDirectories: true)
             if copy { try fm.copyItem(at: a, to: b) } else { try fm.moveItem(at: a, to: b) }
             return "已\(copy ? "复制" : "移动")到 \(b.lastPathComponent)"
@@ -135,18 +136,20 @@ extension ToolRunner {
     }
 
     private func fsDelete(_ args: [String: Any]) -> String {
-        let u = resolve(args["path"] as? String ?? "")
+        guard let u = resolve(args["path"] as? String ?? "") else { return "error: 无效路径或符号链接" }
         do { try FileManager.default.removeItem(at: u); return "已删除 \(u.lastPathComponent)" }
         catch { return "error: \(error.localizedDescription)" }
     }
 
     private func fsTree(_ args: [String: Any]) -> String {
-        let root = resolve(args["path"] as? String ?? "")
+        guard let root = resolve(args["path"] as? String ?? "") else { return "error: 无效路径或符号链接" }
         var out: [String] = []
         func walk(_ u: URL, _ depth: Int, _ prefix: String) {
-            guard depth <= 3 else { return }
+            guard depth <= 3, out.count < 300 else { return }
             let items = (try? FileManager.default.contentsOfDirectory(at: u, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
             for i in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                if out.count >= 300 { break }
+                if (try? FileManager.default.destinationOfSymbolicLink(atPath: i.path)) != nil { continue }
                 let isDir = (try? i.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                 out.append(prefix + (isDir ? "📁 " : "📄 ") + i.lastPathComponent)
                 if isDir { walk(i, depth + 1, prefix + "  ") }
@@ -157,7 +160,7 @@ extension ToolRunner {
     }
 
     private func csvPreview(_ args: [String: Any]) -> String {
-        let u = resolve(args["path"] as? String ?? "")
+        guard let u = resolve(args["path"] as? String ?? "") else { return "error: 无效路径或符号链接" }
         guard let raw = try? String(contentsOf: u, encoding: .utf8) else { return "error: 读不到文件" }
         let lines = raw.components(separatedBy: .newlines).filter { !$0.isEmpty }
         guard let head = lines.first else { return "error: 空文件" }
@@ -202,7 +205,7 @@ extension ToolRunner {
     }
 
     private func imageInfo(_ args: [String: Any]) -> String {
-        let u = resolve(args["path"] as? String ?? "")
+        guard let u = resolve(args["path"] as? String ?? "") else { return "error: 无效路径或符号链接" }
         guard let img = UIImage(contentsOfFile: u.path), let data = try? Data(contentsOf: u) else { return "error: 不是图片或读不到" }
         let fmt: String
         switch u.pathExtension.lowercased() {

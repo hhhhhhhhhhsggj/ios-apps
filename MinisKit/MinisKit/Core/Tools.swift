@@ -17,12 +17,17 @@ actor ToolRunner {
     // MARK: 工具清单
 
     private static let baseSpecsValue: [ToolSpec] = [
+        ToolSpec(name: "script_run",
+                 description: "完全权限：不传 name 列出共享脚本，传文件名运行 Python、JavaScript、Shell 或预览 HTML。",
+                 parameters: ["name": ["type": "string", "description": "scripts/ 中的文件名，例如 hello.py"],
+                              "args": ["type": "string", "description": "Python 参数，空格分隔"],
+                              "stdin": ["type": "string", "description": "Python 标准输入"]]),
         ToolSpec(name: "console_exec",
                  description: "在 App 内置控制台执行命令。支持 ls/cd/pwd/cat/head/tail/wc/mkdir/rm/mv/cp/echo/grep/find/js/curl/env/date。工作目录为 App 沙盒。",
                  parameters: ["command": ["type": "string", "description": "要执行的完整命令"]],
                  required: ["command"]),
         ToolSpec(name: "fs_list",
-                 description: "列出工作区某个目录下的文件。",
+                 description: "列出目录。默认 work/；creative/ 为创造界面，scripts/ 为共享脚本。",
                  parameters: ["path": ["type": "string", "description": "相对路径，默认 /"]],
                  required: []),
         ToolSpec(name: "fs_read",
@@ -30,7 +35,7 @@ actor ToolRunner {
                  parameters: ["path": ["type": "string", "description": "相对路径"]],
                  required: ["path"]),
         ToolSpec(name: "fs_write",
-                 description: "写入文本文件，自动创建父目录。用于生成网页、代码。",
+                 description: "写入文本文件，自动创建父目录。支持 work/、creative/ 及完全权限下的 scripts/。",
                  parameters: ["path": ["type": "string", "description": "相对路径"],
                               "content": ["type": "string", "description": "文件内容"]],
                  required: ["path", "content"]),
@@ -249,22 +254,38 @@ actor ToolRunner {
     // MARK: 分发
 
     func run(name: String, arguments: String) async -> String {
-        let args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8)))
-            as? [String: Any] ?? [:]
-
-        // 权限等级：0 只读，1 标准，2 完全
-        let perm = UserDefaults.standard.object(forKey: "pref.permLevel") as? Int ?? 1
-        let writeTools: Set<String> = ["fs_write", "fs_edit", "console_exec", "python_exec",
-                                       "js_eval", "plugin_write", "skill_write", "install_app",
-                                       "todo_add", "todo_done", "memo_save", "reminder_add",
-                                       "calendar_add", "ai_say", "script_run"]
-        if perm == 0 && writeTools.contains(name) {
-            return "error: 当前为「只读」权限，已拒绝 \(name)。请在右上角圆球里切换到「标准」或「完全」。"
+        guard var args = (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) as? [String: Any] else {
+            return "error: 工具参数必须是 JSON 对象"
         }
-        if perm == 1 && (name == "install_app" || name == "script_run") {
-            return "error: 「标准」权限不允许 \(name)，请切到「完全」。"
+        if name == "download_file", (args["path"] as? String ?? "").isEmpty {
+            let filename = URL(string: args["url"] as? String ?? "")?.lastPathComponent ?? ""
+            let safe = filename.isEmpty || filename.contains("/") || [".", ".."].contains(filename) ? "download-\(UUID().uuidString)" : filename
+            args["path"] = "work/" + safe
         }
+        let needed = ToolAccess.minimum(name, args)
+        guard ToolAccess.level >= needed else {
+            return "error: \(name) 需要「\(ToolAccess.labels[needed])」权限，请在工具箱中切换。"
+        }
+        if ToolAccess.mutations.contains(name) {
+            do {
+                if let refusal = try prepareChange(name, args) { return refusal }
+            } catch { return "error: 备份失败，已停止修改。\(error.localizedDescription)" }
+        }
+        let output = await dispatch(name, args, arguments: arguments)
+        if ToolAccess.mutations.contains(name), !output.hasPrefix("error:") {
+            let areas = Set(["path", "from", "to"].compactMap { args[$0] as? String }.map { ToolPath($0).area })
+            await MainActor.run {
+                if areas.contains("scripts") { ScriptStore.shared.reload() }
+                if areas.contains("creative") {
+                    CreativeSession.shared.checkFiles()
+                    CreativeSession.shared.reload()
+                }
+            }
+        }
+        return output
+    }
 
+    private func dispatch(_ name: String, _ args: [String: Any], arguments: String) async -> String {
         // DSH 插件工具
         if name.hasPrefix("dsh_") {
             return await DSHBridge.shared.call(name, args: args)
@@ -407,7 +428,8 @@ actor ToolRunner {
                 seconds: args["seconds"] as? Double ?? 3)
 
         case "ocr":
-            return await SystemTools.shared.ocr(path: args["path"] as? String ?? "")
+            guard let file = resolve(args["path"] as? String ?? "") else { return "error: 图片路径无效" }
+            return await SystemTools.shared.ocr(path: file.path)
 
         case "location":
             return await SystemTools.shared.location()
@@ -440,8 +462,7 @@ actor ToolRunner {
             guard !u.isEmpty else { return "error: 缺少 url" }
 
             // 先当工作区文件找：AI 常写 work/index.html 这种相对路径
-            let local = resolve(u)
-            if FileManager.default.fileExists(atPath: local.path) {
+            if let local = resolve(u), FileManager.default.fileExists(atPath: local.path) {
                 await MainActor.run { BrowserBus.shared.openFile(local) }
                 return "已打开本地文件：\(u)"
             }
@@ -539,7 +560,7 @@ actor ToolRunner {
 
         case "share_file":
             let raw = args["path"] as? String ?? ""
-            let url = resolve(raw)
+            guard let url = resolve(raw) else { return "error: 无效路径或符号链接" }
             guard FileManager.default.fileExists(atPath: url.path) else {
                 return "error: 找不到 \(raw)"
             }
@@ -561,7 +582,7 @@ actor ToolRunner {
         let given = args["name"] as? String ?? ""
         let name = given.isEmpty ? (raw as NSString).lastPathComponent : given
 
-        let url = resolve(raw)
+        guard let url = resolve(raw) else { return "error: 无效路径或符号链接" }
         guard FileManager.default.fileExists(atPath: url.path) else {
             return "error: 找不到文件 \(raw)（当前目录 work/）"
         }
@@ -585,22 +606,8 @@ actor ToolRunner {
 
     // MARK: 文件系统
 
-    func resolve(_ path: String) -> URL {
-        var clean = path.hasPrefix("/") ? String(path.dropFirst()) : path
-        // creative/xxx → Documents/creative/xxx（创造模式的对话页面）
-        if clean.hasPrefix("creative/") {
-            let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("creative", isDirectory: true)
-            return d.appendingPathComponent(String(clean.dropFirst(9))).standardizedFileURL
-        }
-        // 模型常写 work/xxx，而 workRoot 本身就是 work 目录，避免套两层
-        if clean.hasPrefix("work/") { clean = String(clean.dropFirst(5)) }
-        if clean == "work" { clean = "" }
-        return workRoot.appendingPathComponent(clean).standardizedFileURL
-    }
-
     func list(_ path: String) -> String {
-        let u = resolve(path)
+        guard let u = resolve(path) else { return "error: 无效路径或符号链接" }
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: u, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
             options: [.skipsHiddenFiles]) else { return "error: 无法列目录 \(path)" }
@@ -616,7 +623,7 @@ actor ToolRunner {
     }
 
     func read(_ path: String) -> String {
-        let u = resolve(path)
+        guard let u = resolve(path) else { return "error: 无效路径或符号链接" }
         guard let s = try? String(contentsOf: u, encoding: .utf8) else {
             return "error: 读取失败 \(path)"
         }
@@ -624,7 +631,7 @@ actor ToolRunner {
     }
 
     func write(_ path: String, _ content: String) -> String {
-        let u = resolve(path)
+        guard let u = resolve(path) else { return "error: 无效路径或符号链接" }
         try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
         do {
@@ -637,7 +644,7 @@ actor ToolRunner {
 
     /// 在文件树里搜关键词
     func search(_ keyword: String, path: String, maxHits: Int) -> String {
-        let root = resolve(path)
+        guard let root = resolve(path) else { return "error: 无效路径或符号链接" }
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: root.path, isDirectory: &isDir) else {
@@ -648,7 +655,7 @@ actor ToolRunner {
         let limit = max(1, min(maxHits, 200))
 
         func scan(_ u: URL, rel: String) {
-            guard hits.count < limit else { return }
+            guard (try? fm.destinationOfSymbolicLink(atPath: u.path)) == nil, hits.count < limit else { return }
             var fdir: ObjCBool = false
             guard fm.fileExists(atPath: u.path, isDirectory: &fdir) else { return }
             if fdir.boolValue {
@@ -681,7 +688,7 @@ actor ToolRunner {
 
     /// 精确替换文件内容
     func edit(_ path: String, old: String, new: String, all: Bool) -> String {
-        let u = resolve(path)
+        guard let u = resolve(path) else { return "error: 无效路径或符号链接" }
         guard var text = try? String(contentsOf: u, encoding: .utf8) else {
             return "error: 读不到 \(path)"
         }

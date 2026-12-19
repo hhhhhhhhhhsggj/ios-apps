@@ -522,36 +522,36 @@ extension ToolRunner {
     private func diffText(_ args: [String: Any]) -> String {
         let a = (args["a"] as? String ?? "").components(separatedBy: "\n")
         let b = (args["b"] as? String ?? "").components(separatedBy: "\n")
-        let sa = Set(a), sb = Set(b)
+        if a == b { return "两份文本相同" }
+        guard a.count + b.count <= 5000 else { return "error: 请分段比较，每次合计最多 5000 行" }
+        let changes = b.difference(from: a)
         var out: [String] = []
-        for l in a where !sb.contains(l) { out.append("- " + l) }
-        for l in b where !sa.contains(l) { out.append("+ " + l) }
-        return out.isEmpty ? "两份文本相同" : out.prefix(200).joined(separator: "\n")
+        for change in changes.prefix(200) {
+            switch change {
+            case .remove(let n, let line, _): out.append("- \(n + 1) │ \(line)")
+            case .insert(let n, let line, _): out.append("+ \(n + 1) │ \(line)")
+            }
+        }
+        if changes.count > 200 { out.append("共 \(changes.count) 处，仅显示前 200 处") }
+        return out.joined(separator: "\n")
     }
 
     private func downloadFile(_ args: [String: Any]) async -> String {
-        guard let raw = args["url"] as? String, let url = URL(string: raw) else { return "error: url 无效" }
+        guard let raw = args["url"] as? String, let url = URL(string: raw),
+              ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+              let path = args["path"] as? String, ToolPath(path).writable else { return "error: 下载地址或保存位置无效" }
         do {
-            let (data, resp) = try await URLSession.shared.data(from: url)
+            let (tmp, resp) = try await URLSession.shared.download(from: url)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard code == 200 else { return "error: HTTP \(code)" }
+            guard (200..<300).contains(code) else { return "error: HTTP \(code)" }
             let fm = FileManager.default
-            let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            var dest: URL
-            if let p = args["path"] as? String, !p.isEmpty {
-                dest = p.hasPrefix("/") ? URL(fileURLWithPath: p) : docs.appendingPathComponent(p)
-            } else {
-                let name = url.lastPathComponent.isEmpty ? "download-\(Int(Date().timeIntervalSince1970))" : url.lastPathComponent
-                dest = docs.appendingPathComponent("work").appendingPathComponent(name)
-            }
+            guard let dest = resolve(path), !fm.fileExists(atPath: dest.path), ToolAccess.level >= ToolAccess.minimum("download_file", args) else { return "error: 文件已存在或没有写入权限" }
             try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: dest)
-            return "已下载 \(data.count) 字节 → \(dest.path)"
-        } catch {
-            return "error: \(error.localizedDescription)"
-        }
+            let count = try tmp.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            try fm.moveItem(at: tmp, to: dest)
+            return "已下载 \(count) 字节 → \(path)"
+        } catch { return "error: \(error.localizedDescription)" }
     }
-
 
     private func hashText(_ args: [String: Any]) -> String {
         let text = args["text"] as? String ?? ""

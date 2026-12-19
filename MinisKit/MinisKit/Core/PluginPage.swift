@@ -13,13 +13,13 @@ final class PluginPageSession: NSObject, ObservableObject {
     private var web: WKWebView?
     private var seq = 0
 
-    func attach(_ w: WKWebView) { web = w }
+    func attach(_ w: WKWebView) { ready = false; lastResult = ""; web = w }
 
     fileprivate func onMessage(_ body: Any) {
         guard let d = body as? [String: Any],
               let type = d["type"] as? String else { return }
         if type == "ready" { ready = true }
-        if type == "result", let t = d["text"] as? String { lastResult = t }
+        if type == "result" || type == "error", let t = d["text"] as? String { lastResult = t }
     }
 
     private func eval(_ js: String) async -> String {
@@ -55,6 +55,24 @@ final class PluginPageSession: NSObject, ObservableObject {
             lastResult = "找不到浏览器端代码（这个插件可能只有 Node 部分）"
             return lastResult
         }
+        return await render(name: name, code: code)
+    }
+
+    func preview(_ plugin: DSHPluginStatus) async {
+        let root = DSHBridge.shared.pluginsDir.resolvingSymlinksInPath().standardizedFileURL
+        let folder = URL(fileURLWithPath: plugin.dir).resolvingSymlinksInPath().standardizedFileURL
+        let url = folder.appendingPathComponent(plugin.clientEntry).resolvingSymlinksInPath().standardizedFileURL
+        guard folder.path.hasPrefix(root.path + "/"), url.path.hasPrefix(folder.path + "/"),
+              ["js", "mjs"].contains(url.pathExtension),
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8_388_608,
+              let code = try? String(contentsOf: url, encoding: .utf8) else {
+            lastResult = "找不到本地客户端文件、路径无效或文件超过 8 MB"; return
+        }
+        _ = await render(name: plugin.packageName, code: code)
+    }
+
+    private func render(name: String, code: String) async -> String {
+        currentName = name
         seq += 1
 
         guard let d = try? JSONSerialization.data(withJSONObject: [code]),
@@ -161,9 +179,15 @@ private final class PluginPageHandler: NSObject, WKScriptMessageHandler {
 struct PluginPageScreen: View {
     @ObservedObject private var s = PluginPageSession.shared
     @State private var name = ""
+    var installed: DSHPluginStatus? = nil
 
     var body: some View {
         VStack(spacing: 0) {
+            if let installed {
+                Button("预览本地页面 · " + installed.packageName) {
+                    Task { await s.preview(installed) }
+                }.disabled(!s.ready).padding(10)
+            } else {
             HStack(spacing: 8) {
                 TextField("npm 包名，如 dsh-plan-note", text: $name)
                     .font(.system(size: 13))
@@ -183,6 +207,10 @@ struct PluginPageScreen: View {
             }
             .padding(10)
 
+            }
+            if !s.lastResult.isEmpty {
+                Text(String(s.lastResult.prefix(500))).font(.caption).textSelection(.enabled).padding(8)
+            }
             Divider()
             PluginPageView()
         }
