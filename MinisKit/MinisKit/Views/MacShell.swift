@@ -10,6 +10,7 @@ struct MacShell: View {
     @State private var decorName = ""
     @State private var now = Date()
     @State private var screenH: CGFloat = 390
+    @State private var screenW: CGFloat = 844
 
     /// 用 emoji 当图标（iOS 上渲染成彩色，最接近 App 图标）
     /// 桌面真应用（点开对应窗口）
@@ -85,8 +86,9 @@ struct MacShell: View {
         }
         .background(GeometryReader { g in
             Color.clear
-                .onAppear { screenH = g.size.height }
+                .onAppear { screenH = g.size.height; screenW = g.size.width }
                 .onChange(of: g.size.height) { _, v in screenH = v }
+                .onChange(of: g.size.width) { _, v in screenW = v }
         })
     }
 
@@ -224,8 +226,9 @@ struct MacShell: View {
         }
     }
 
-    private var iconSize: CGFloat { max(24, min(46, (screenH - 118) / 6 - 16)) }
-    private var dockSize: CGFloat { max(30, min(48, screenH * 0.1)) }
+    private var m: DesktopMetrics { DesktopMetrics(w: screenW, h: screenH) }
+    private var iconSize: CGFloat { m.iconFit(rows: 6) }
+    private var dockSize: CGFloat { m.dock }
 
     private func iconImg(_ name: String) -> Image {
         if let p = Bundle.main.path(forResource: name, ofType: "png", inDirectory: "icons"),
@@ -387,16 +390,16 @@ struct MacShell: View {
     // MARK: Dock
 
     private var dock: some View {
-        HStack(spacing: max(10, screenH * 0.036)) {
+        HStack(spacing: m.gap) {
             dockIcon("对话", "chat", .blue, .chat)
             dockIcon("引擎", "monitor", .teal, .engine)
             dockIcon("Python", "terminal", .green, .python)
             dockIcon("插件", "todo", .purple, .plugins)
             dockIcon("设置", "settings", .gray, .settings)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(.horizontal, m.s(14))
+        .padding(.vertical, m.s(7))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: m.s(18), style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(Color.white.opacity(0.22), lineWidth: 0.5)

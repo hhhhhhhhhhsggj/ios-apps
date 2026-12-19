@@ -15,6 +15,7 @@ struct WinDesktop: View {
     @State private var wins: [Win] = []
     @State private var dragBase: CGPoint?
     @State private var screenH: CGFloat = 390
+    @State private var screenW: CGFloat = 844
 
     private let apps: [(name: String, sf: String, img: String?, kind: AppWindow.Kind, real: Bool)] = [
         ("Lumo", "bubble.left.and.bubble.right.fill", "lumo", .chat, true),
@@ -32,23 +33,25 @@ struct WinDesktop: View {
             ZStack {
                 background
 
-                // 左侧竖排图标（Windows 桌面）
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(apps, id: \.name) { a in
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                openWin(a)
+                // 左侧图标（2 列网格，按屏高缩放）
+                VStack(alignment: .leading, spacing: 4) {
+                    LazyVGrid(columns: [GridItem(.fixed(iconSide + m.s(26))), GridItem(.fixed(iconSide + m.s(26)))], spacing: 4) {
+                        ForEach(apps, id: \.name) { a in
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    openWin(a)
+                                }
+                            } label: {
+                                iconCell(a)
                             }
-                        } label: {
-                            iconCell(a)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     Spacer()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.leading, 10)
-                .padding(.top, 10)
+                .padding(.leading, m.s(10))
+                .padding(.top, m.s(10))
 
                 // 任务栏
                 VStack {
@@ -61,8 +64,9 @@ struct WinDesktop: View {
                     windowView(w, screen: geo.size)
                 }
             }
-            .onAppear { screenH = geo.size.height }
+            .onAppear { screenH = geo.size.height; screenW = geo.size.width }
             .onChange(of: geo.size.height) { _, v in screenH = v }
+            .onChange(of: geo.size.width) { _, v in screenW = v }
         }
     }
 
@@ -92,7 +96,8 @@ struct WinDesktop: View {
 
     // MARK: 图标
 
-    private var iconSide: CGFloat { max(32, min(56, screenH * 0.102)) }
+    private var m: DesktopMetrics { DesktopMetrics(w: screenW, h: screenH) }
+    private var iconSide: CGFloat { m.iconFit(rows: 4) }
 
     private func iconCell(_ a: (name: String, sf: String, img: String?, kind: AppWindow.Kind, real: Bool)) -> some View {
         VStack(spacing: 3) {
@@ -106,7 +111,7 @@ struct WinDesktop: View {
                     .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
             }
             Text(a.name)
-                .font(.system(size: max(8, min(11, screenH * 0.023))))
+                .font(.system(size: m.tinyFont))
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.8), radius: 2)
         }
