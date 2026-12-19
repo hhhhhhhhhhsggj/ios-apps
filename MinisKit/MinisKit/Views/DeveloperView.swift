@@ -21,6 +21,7 @@ struct DeveloperView: View {
     @AppStorage("dev.maxRounds")      private var maxRounds = 0
     @AppStorage("dev.simulateError")  private var simulateError = false
     @AppStorage("dev.logRequests")    private var logRequests = false
+    @AppStorage("dev.editMode")        private var editMode = false
 
     @State private var confirmReset = false
     @State private var confirmKeychain = false
@@ -85,6 +86,22 @@ struct DeveloperView: View {
                 Text("危险")
             } footer: {
                 Text("模拟失败用来验证错误提示；清空对话不可恢复。")
+            }
+
+            Section {
+                Toggle("编辑模式（AI 可改聊天界面）", isOn: $editMode)
+                    .onChange(of: editMode) { _, on in
+                        if on {
+                            CreativeSession.shared.installTemplateIfNeeded()
+                            msg = "编辑模式已开：对话页改为 creative/index.html 自定义界面；AI 可用 fs_write 写 creative/xxx。关闭后恢复原生聊天界面。"
+                        } else {
+                            msg = "编辑模式已关：恢复原生聊天界面，自定义文件保留在 creative/backup。"
+                        }
+                    }
+            } header: {
+                Text("编辑模式")
+            } footer: {
+                Text("打开后，对话页由 Documents/creative/index.html 渲染（重启后仍是它，原界面已自动备份到 creative/backup）。AI 可通过 fs_write 直接修改 creative/ 下的 html/css/js，改完立即刷新。")
             }
 
             Section {

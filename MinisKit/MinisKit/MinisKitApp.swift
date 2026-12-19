@@ -158,6 +158,7 @@ struct RootTabView: View {
     }
 
     @State private var tab = 0
+    @AppStorage("dev.editMode") private var editMode = false
     @StateObject private var browser = BrowserBus.shared
     @StateObject private var prefs = Prefs.shared
     @StateObject private var ask = AskBus.shared
@@ -227,9 +228,15 @@ struct RootTabView: View {
 
     private var phoneTabs: some View {
         TabView(selection: $tab) {
-            NavigationStack { ChatView() }
-                .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right.fill") }
-                .tag(0)
+            Group {
+                if editMode {
+                    NavigationStack { CreativePage() }
+                } else {
+                    NavigationStack { ChatView() }
+                }
+            }
+            .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right.fill") }
+            .tag(0)
 
             NavigationStack { TasksView() }
                 .tabItem { Label("任务", systemImage: "square.stack.3d.up.fill") }

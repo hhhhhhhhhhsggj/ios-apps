@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// 日常高频工具：都是「模型自己算不好」或「需要持久化」的事
 extension ToolRunner {
@@ -121,6 +122,18 @@ extension ToolRunner {
                  parameters: ["url": ["type": "string"],
                               "path": ["type": "string", "description": "保存路径，默认按 URL 文件名存到 work/"]],
                  required: ["url"])
+
+        ToolSpec(name: "hash_text",
+                 description: "计算文本的 MD5 / SHA256 摘要，校验文件内容、生成短 ID 用。",
+                 parameters: ["text": ["type": "string"],
+                              "algo": ["type": "string", "description": "md5 或 sha256，默认 sha256"]],
+                 required: ["text"]),
+
+        ToolSpec(name: "timestamp_tool",
+                 description: "Unix 时间戳与日期互转。action=now 取当前；from 把时间戳转日期；to 把日期转时间戳。",
+                 parameters: ["action": ["type": "string", "description": "now | from | to"],
+                              "value": ["type": "string", "description": "时间戳（秒/毫秒）或日期 yyyy-MM-dd HH:mm"]],
+                 required: ["action"])
     ]
 
     // MARK: 分发
@@ -133,6 +146,8 @@ extension ToolRunner {
         case "regex_find":  return regexFind(args)
         case "diff_text":   return diffText(args)
         case "download_file": return await downloadFile(args)
+        case "hash_text":   return hashText(args)
+        case "timestamp_tool": return timestampTool(args)
         case "date_calc":       return dateCalc(args)
         case "currency":        return await currency(args)
         case "todo_add":        return todoAdd(args)
@@ -535,5 +550,35 @@ extension ToolRunner {
         } catch {
             return "error: \(error.localizedDescription)"
         }
+    }
+
+
+    private func hashText(_ args: [String: Any]) -> String {
+        let text = args["text"] as? String ?? ""
+        let algo = (args["algo"] as? String ?? "sha256").lowercased()
+        let d = Data(text.utf8)
+        if algo == "md5" {
+            return Insecure.MD5.hash(data: d).map { String(format: "%02x", $0) }.joined()
+        }
+        return SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func timestampTool(_ args: [String: Any]) -> String {
+        let action = (args["action"] as? String ?? "now").lowercased()
+        let now = Date()
+        if action == "now" {
+            return "秒: \(Int(now.timeIntervalSince1970))\n毫秒: \(Int(now.timeIntervalSince1970 * 1000))"
+        }
+        let raw = args["value"] as? String ?? ""
+        if action == "from" {
+            var v = Double(raw) ?? 0
+            if v > 1_000_000_000_000 { v /= 1000 }
+            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; f.locale = Locale(identifier: "zh_CN")
+            return f.string(from: Date(timeIntervalSince1970: v))
+        }
+        let p = DateFormatter(); p.locale = Locale(identifier: "zh_CN")
+        p.dateFormat = raw.count <= 10 ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm"
+        guard let d = p.date(from: raw) else { return "error: 日期格式应为 yyyy-MM-dd 或 yyyy-MM-dd HH:mm" }
+        return "秒: \(Int(d.timeIntervalSince1970))"
     }
 }
