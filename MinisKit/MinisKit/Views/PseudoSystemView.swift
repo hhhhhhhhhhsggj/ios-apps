@@ -138,13 +138,13 @@ struct PseudoSystemView: View {
                 Image(uiImage: ui)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 54, height: 54)
+                    .frame(width: 46, height: 46)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             } else {
                 Image(systemName: a.icon)
                     .font(.system(size: 24))
                     .foregroundStyle(.white)
-                    .frame(width: 54, height: 54)
+                    .frame(width: 46, height: 46)
                     .background(a.color.gradient,
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
@@ -157,7 +157,7 @@ struct PseudoSystemView: View {
                 }
                 .shadow(color: .black.opacity(0.3), radius: 3, y: 2)
             Text(a.name)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 9.5, weight: .medium))
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.6), radius: 2)
         }

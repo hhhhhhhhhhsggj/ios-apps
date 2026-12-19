@@ -137,8 +137,9 @@ struct LinuxDesktop: View {
     }
 
     private func windowView(_ w: Win, screen: CGSize) -> some View {
-        let width = min(screen.width - 30, 600)
-        let height = screen.height - 80
+        let m = DesktopMetrics(w: screen.width, h: screen.height)
+        let width = min(screen.width - m.s(24), 600)
+        let height = screen.height - m.s(64)
         let cx = screen.width / 2 + w.pos.x
         let cy = screen.height / 2 + w.pos.y
 
