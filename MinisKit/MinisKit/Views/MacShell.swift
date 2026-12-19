@@ -14,6 +14,8 @@ struct MacShell: View {
     @State private var winOffset: CGSize = .zero
     @State private var winDragBase: CGSize?
     @State private var zoomed = false
+    @State private var winSize: CGSize = .zero
+    @State private var winSizeBase: CGSize?
 
     /// 用 emoji 当图标（iOS 上渲染成彩色，最接近 App 图标）
     /// 桌面真应用（点开对应窗口）
@@ -248,8 +250,10 @@ struct MacShell: View {
             let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
             let sideW: CGFloat = showSidebar ? 200 : 0
             let maxW = geo.size.width - sideW - m.s(24)
-            let w = zoomed ? maxW : min(maxW, m.s(620))
-            let h = zoomed ? geo.size.height - m.s(40) : geo.size.height - m.s(86)
+            let defW = zoomed ? maxW : min(maxW, m.s(620))
+            let defH = zoomed ? geo.size.height - m.s(40) : geo.size.height - m.s(86)
+            let w = winSize.width > 0 ? min(winSize.width, maxW) : defW
+            let h = winSize.height > 0 ? min(winSize.height, geo.size.height - m.s(40)) : defH
             let baseX = sideW + maxW / 2
             let baseY = geo.size.height / 2 + m.s(6)
             let cx = min(max(baseX + winOffset.width, sideW + w / 2 + 4), geo.size.width - w / 2 - 4)
@@ -303,6 +307,23 @@ struct MacShell: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .stroke(Color.black.opacity(0.12), lineWidth: 0.6)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary.opacity(0.7))
+                    .frame(width: 26, height: 22)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture()
+                            .onChanged { v in
+                                if winSizeBase == nil { winSizeBase = CGSize(width: w, height: h) }
+                                let b = winSizeBase ?? CGSize(width: w, height: h)
+                                winSize = CGSize(width: max(m.s(260), b.width + v.translation.width),
+                                                 height: max(m.s(200), b.height + v.translation.height))
+                            }
+                            .onEnded { _ in winSizeBase = nil }
+                    )
             }
             .shadow(color: .black.opacity(0.38), radius: 22, x: 0, y: 10)
             .position(x: cx, y: cy)
