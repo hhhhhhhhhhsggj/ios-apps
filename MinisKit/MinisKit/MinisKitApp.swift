@@ -133,6 +133,19 @@ struct TabBarGlass: ViewModifier {
     }
 }
 
+import UIKit
+
+@MainActor
+enum OrientationLock {
+    /// 桌面主题强制横屏，回到普通手机界面恢复全部方向
+    static func apply(landscape: Bool) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).first else { return }
+        let m: UIInterfaceOrientationMask = landscape ? .landscape : .allButUpsideDown
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: m)) { _ in }
+    }
+}
+
 struct RootTabView: View {
     @EnvironmentObject var st: AppState
     /// 开发者选项里的强制外观
@@ -249,6 +262,8 @@ struct RootTabView: View {
             if new == 4 { st.enterCode() }
             else if old == 4 { st.leaveCode() }
         }
+        .onAppear { OrientationLock.apply(landscape: theme.theme != .standard) }
+        .onChange(of: theme.theme) { _, t in OrientationLock.apply(landscape: t != .standard) }
         .tint(wallpaper.image == nil ? Color.accentColor : wallpaper.accent)
         .onAppear {
             Wallpaper.shared.load()

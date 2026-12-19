@@ -9,6 +9,7 @@ struct MacShell: View {
     @State private var windowOpen = true
     @State private var decorName = ""
     @State private var now = Date()
+    @State private var screenH: CGFloat = 390
 
     /// 用 emoji 当图标（iOS 上渲染成彩色，最接近 App 图标）
     /// 桌面真应用（点开对应窗口）
@@ -81,6 +82,11 @@ struct MacShell: View {
         .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
             now = Date()
         }
+        .background(GeometryReader { g in
+            Color.clear
+                .onAppear { screenH = g.size.height }
+                .onChange(of: g.size.height) { _, v in screenH = v }
+        })
     }
 
     // MARK: 壁纸
@@ -152,7 +158,7 @@ struct MacShell: View {
     // MARK: 桌面图标
 
     private var desktopIcons: some View {
-        VStack(alignment: .trailing, spacing: 14) {
+        VStack(alignment: .trailing, spacing: max(8, screenH * 0.036)) {
             ForEach(realApps, id: \.name) { a in
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -164,7 +170,7 @@ struct MacShell: View {
                         iconImg(a.img)
                             .resizable()
                             .scaledToFit()
-                            .frame(width: 46, height: 46)
+                            .frame(width: iconSize, height: iconSize)
                             .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
                         Text(a.name)
                             .font(.system(size: 9))
@@ -174,7 +180,7 @@ struct MacShell: View {
                 }
                 .buttonStyle(.plain)
             }
-            Divider().frame(width: 46).overlay(Color.white.opacity(0.25))
+            Divider().frame(width: iconSize).overlay(Color.white.opacity(0.25))
             ForEach(decorApps, id: \.name) { a in
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -187,7 +193,7 @@ struct MacShell: View {
                         iconImg(a.icon)
                             .resizable()
                             .scaledToFit()
-                            .frame(width: 46, height: 46)
+                            .frame(width: iconSize, height: iconSize)
                             .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
                         Text(a.name)
                             .font(.system(size: 9))
@@ -199,6 +205,9 @@ struct MacShell: View {
             }
         }
     }
+
+    private var iconSize: CGFloat { max(36, min(64, screenH * 0.118)) }
+    private var dockSize: CGFloat { max(34, min(60, screenH * 0.108)) }
 
     private func iconImg(_ name: String) -> Image {
         if let p = Bundle.main.path(forResource: name, ofType: "png", inDirectory: "icons"),
@@ -360,7 +369,7 @@ struct MacShell: View {
     // MARK: Dock
 
     private var dock: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: max(10, screenH * 0.036)) {
             dockIcon("对话", "chat", .blue, .chat)
             dockIcon("引擎", "monitor", .teal, .engine)
             dockIcon("Python", "terminal", .green, .python)
@@ -388,7 +397,7 @@ struct MacShell: View {
             iconImg(img)
                 .resizable()
                 .scaledToFit()
-                .frame(width: 42, height: 42)
+                .frame(width: dockSize, height: dockSize)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(alignment: .bottom) {
                     if activeWindow == kind {

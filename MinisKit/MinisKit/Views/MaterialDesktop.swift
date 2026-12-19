@@ -62,15 +62,22 @@ struct MaterialDesktop: View {
                                     withAnimation(.easeInOut(duration: 0.15)) { openWin(a) }
                                 } label: {
                                     VStack(spacing: 8) {
-                                        if let img = a.img, let ui = loadIcon(img) {
-                                            Image(uiImage: ui).resizable().scaledToFit()
-                                                .frame(width: 40, height: 40)
-                                        } else {
-                                            Image(systemName: a.sf)
-                                                .font(.system(size: 20))
-                                                .foregroundStyle(.white)
-                                                .frame(width: 40, height: 40)
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .fill(LinearGradient(colors: [a.color.opacity(0.95), a.color.opacity(0.72)],
+                                                                     startPoint: .top, endPoint: .bottom))
+                                            if let img = a.img, let ui = loadIcon(img) {
+                                                Image(uiImage: ui).resizable().scaledToFit()
+                                                    .frame(width: 34, height: 34)
+                                                    .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                                            } else {
+                                                Image(systemName: a.sf)
+                                                    .font(.system(size: 20))
+                                                    .foregroundStyle(.white)
+                                            }
                                         }
+                                        .frame(width: 54, height: 54)
+                                        .shadow(color: a.color.opacity(0.35), radius: 6, y: 3)
                                         Text(a.name)
                                             .font(.system(size: 11, weight: .medium))
                                             .foregroundStyle(Color(red: 0.20, green: 0.18, blue: 0.30))

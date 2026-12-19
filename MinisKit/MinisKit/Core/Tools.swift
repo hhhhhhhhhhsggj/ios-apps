@@ -256,12 +256,12 @@ actor ToolRunner {
         let writeTools: Set<String> = ["fs_write", "fs_edit", "console_exec", "python_exec",
                                        "js_eval", "plugin_write", "skill_write", "install_app",
                                        "todo_add", "todo_done", "memo_save", "reminder_add",
-                                       "calendar_add", "ai_say"]
+                                       "calendar_add", "ai_say", "script_run"]
         if perm == 0 && writeTools.contains(name) {
             return "error: 当前为「只读」权限，已拒绝 \(name)。请在右上角圆球里切换到「标准」或「完全」。"
         }
-        if perm == 1 && name == "install_app" {
-            return "error: 「标准」权限不允许安装应用，请切到「完全」。"
+        if perm == 1 && (name == "install_app" || name == "script_run") {
+            return "error: 「标准」权限不允许 \(name)，请切到「完全」。"
         }
 
         // DSH 插件工具
@@ -474,6 +474,16 @@ actor ToolRunner {
                 out.append("• \(p.name)（\(p.tools.count) 个工具：\(names)）— \(p.summary)")
             }
             return out.joined(separator: "\n")
+
+        case "script_run":
+            let sname = args["name"] as? String ?? ""
+            if sname.isEmpty {
+                let list = await MainActor.run { ScriptStore.shared.scripts }
+                return list.isEmpty ? "scripts/ 文件夹是空的" : "scripts/ 里的脚本：\n" + list.map { "• \($0)" }.joined(separator: "\n")
+            }
+            let argv = (args["args"] as? String ?? "").split(separator: " ").map(String.init)
+            let sin = args["stdin"] as? String ?? ""
+            return await ScriptStore.shared.run(sname, args: argv, stdin: sin)
 
         case "plugin_write":
             let json = args["json"] as? String ?? ""

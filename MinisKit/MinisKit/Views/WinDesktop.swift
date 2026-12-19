@@ -14,6 +14,7 @@ struct WinDesktop: View {
     }
     @State private var wins: [Win] = []
     @State private var dragBase: CGPoint?
+    @State private var screenH: CGFloat = 390
 
     private let apps: [(name: String, sf: String, img: String?, kind: AppWindow.Kind, real: Bool)] = [
         ("Lumo", "bubble.left.and.bubble.right.fill", "chat", .chat, true),
@@ -60,6 +61,8 @@ struct WinDesktop: View {
                     windowView(w, screen: geo.size)
                 }
             }
+            .onAppear { screenH = geo.size.height }
+            .onChange(of: geo.size.height) { _, v in screenH = v }
         }
     }
 
@@ -89,23 +92,25 @@ struct WinDesktop: View {
 
     // MARK: 图标
 
+    private var iconSide: CGFloat { max(32, min(56, screenH * 0.102)) }
+
     private func iconCell(_ a: (name: String, sf: String, img: String?, kind: AppWindow.Kind, real: Bool)) -> some View {
         VStack(spacing: 3) {
             if let img = a.img, let ui = loadIcon(img) {
-                Image(uiImage: ui).resizable().scaledToFit().frame(width: 40, height: 40)
+                Image(uiImage: ui).resizable().scaledToFit().frame(width: iconSide, height: iconSide)
             } else {
                 Image(systemName: a.sf)
-                    .font(.system(size: 18))
+                    .font(.system(size: iconSide * 0.45))
                     .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: iconSide, height: iconSide)
                     .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
             }
             Text(a.name)
-                .font(.system(size: 9))
+                .font(.system(size: max(8, min(11, screenH * 0.023))))
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.8), radius: 2)
         }
-        .frame(width: 58)
+        .frame(width: iconSide + 18)
         .padding(.vertical, 3)
     }
 

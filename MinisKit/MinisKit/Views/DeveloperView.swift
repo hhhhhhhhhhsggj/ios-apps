@@ -157,6 +157,12 @@ struct DeveloperView: View {
                     Label("创造模式（改对话界面源码）", systemImage: "paintbrush")
                 }
 
+                NavigationLink {
+                    ScriptsView()
+                } label: {
+                    Label("脚本（scripts/ 文件夹）", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+
                 Button(role: .destructive) {
                     confirmKeychain = true
                 } label: {

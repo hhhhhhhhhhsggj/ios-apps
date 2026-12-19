@@ -18,9 +18,21 @@ final class NodeRunner: ObservableObject {
     }
 
     var entry: URL { dir.appendingPathComponent("main.js") }
+    var logURL: URL { dir.appendingPathComponent("node-log.txt") }
 
     init() {
         seedScript()
+    }
+
+    private func note(_ s: String) {
+        let line = "[lumo-node] " + s + "\n"
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            h.seekToEndOfFile()
+            h.write(Data(line.utf8))
+            try? h.close()
+        } else {
+            try? line.write(to: logURL, atomically: true, encoding: .utf8)
+        }
     }
 
     /// 写一个默认脚本，方便用户改
@@ -33,10 +45,9 @@ final class NodeRunner: ObservableObject {
         const log = path.join(__dirname, 'node-log.txt');
 
         try {
-          fs.writeFileSync(log, 'node ' + process.version + ' 已启动\\n');
+          fs.appendFileSync(log, 'node ' + process.version + ' 已启动\\n');
           fs.appendFileSync(log, 'cwd=' + process.cwd() + '\\n');
           fs.appendFileSync(log, '平台=' + process.platform + '\\n');
-          fs.appendFileSync(log, 'fs 可用: ' + typeof fs.readFileSync + '\\n');
           fs.writeFileSync(path.join(__dirname, 'node-output.txt'),
             'Node ' + process.version + ' 跑起来了');
         } catch (e) {
@@ -46,21 +57,16 @@ final class NodeRunner: ObservableObject {
         try? demo.write(to: entry, atomically: true, encoding: .utf8)
     }
 
-    /// 启动 Node（阻塞在当前线程，调用方要放到后台）
-    func runScript(_ path: String) {
-        let a0 = strdup("node")
-        let a1 = strdup(path)
-        var argv: [UnsafeMutablePointer<CChar>?] = [a0, a1, nil]
-        let rc = node_start(2, &argv)
-        print("node_start returned \(rc)")
-    }
-
-    /// 异步启动（照 nodejs-mobile 官方做法：独立线程 + 2MB 栈 + 连续内存 argv）
+    /// 异步启动（照 nodejs-mobile 官方做法：独立线程 + 2MB 栈 + 连续内存 argv + chdir）
     func start() {
         guard !running else { return }
         running = true
         lastError = nil
+
         let p = entry.path
+        let d = dir.path
+        try? "".write(to: logURL, atomically: true, encoding: .utf8)
+        note("start entry=\(p) cwd=\(d)")
 
         let args = ["node", p]
         // argv 要让 Node 长期持有：用 strdup + 堆分配的指针数组，不能是临时 Swift 数组
@@ -70,10 +76,13 @@ final class NodeRunner: ObservableObject {
         argv[args.count] = nil
 
         let t = Thread { [weak self] in
-            let rc = node_start(Int32(args.count), argv)
-            Task { @MainActor in
-                self?.running = false
-                if rc != 0 { self?.lastError = "node 退出码 \(rc)" }
+            let rc = d.withCString { chdir($0) }
+            let rc0 = node_start(Int32(args.count), argv)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.note("chdir=\(rc) node_start rc=\(rc0)")
+                self.running = false
+                if rc0 != 0 { self.lastError = "node 退出码 \(rc0)" }
             }
         }
         t.stackSize = 2 * 1024 * 1024
@@ -85,5 +94,9 @@ final class NodeRunner: ObservableObject {
     func outputText() -> String {
         let u = dir.appendingPathComponent("node-output.txt")
         return (try? String(contentsOf: u, encoding: .utf8)) ?? "（还没有输出）"
+    }
+
+    func logText() -> String {
+        (try? String(contentsOf: logURL, encoding: .utf8)) ?? "（暂无日志）"
     }
 }
