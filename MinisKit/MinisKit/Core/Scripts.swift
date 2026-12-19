@@ -73,7 +73,6 @@ final class ScriptStore: ObservableObject {
         let log: @convention(block) (String) -> Void = { lines.append($0) }
         ctx.setObject(unsafeBitCast(log, to: AnyObject.self), forKeyedSubscript: "print" as NSString)
         ctx.evaluateScript("var console = { log: function(){ var a=[]; for (var i=0;i<arguments.length;i++) a.push(String(arguments[i])); print(a.join(' ')); } };")
-        ctx.exceptionHandler = { _, ex in lines.append("error: " + (ex?.toString() ?? "未知异常")); return true }
         let r = ctx.evaluateScript(code)
         if let ex = ctx.exception {
             return lines.joined(separator: "\n") + "\nerror: " + (ex.toString() ?? "")
