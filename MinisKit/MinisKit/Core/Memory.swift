@@ -63,14 +63,19 @@ final class MemoryStore: ObservableObject {
         if scope != "daily" { pool.append(("GLOBAL", global)) }
         if scope != "global" { pool += dailies.map { ($0.name, $0.text) } }
 
+        guard ["global", "daily", "all"].contains(scope) else { return "error: scope 仅支持 all、daily、global" }
+        guard pool.contains(where: { !$0.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            return "所选范围尚无已保存的记忆。聊天历史不会自动写入；用户可在任务 → 记忆中保存，或明确要求 memory_write。"
+        }
         var hits: [String] = []
         for (name, text) in pool {
             for line in text.components(separatedBy: "\n") {
+                if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
                 let lower = line.lowercased()
                 if !keywords.isEmpty &&
                    !keywords.allSatisfy({ lower.contains($0.lowercased()) }) { continue }
                 hits.append("[\(name)] \(line)")
-                if hits.count > 200 { break }
+                if hits.count >= 200 { return hits.joined(separator: "\n") + "\n（仅返回前 200 条）" }
             }
         }
         return hits.isEmpty ? "（无匹配记忆）" : hits.joined(separator: "\n")

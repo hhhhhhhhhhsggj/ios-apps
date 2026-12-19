@@ -23,7 +23,7 @@ actor ToolRunner {
                               "args": ["type": "string", "description": "可传带空格的参数，用双引号包裹"],
                               "stdin": ["type": "string", "description": "标准输入，按行传入"]]),
         ToolSpec(name: "console_exec",
-                 description: "在 App 内置控制台执行命令。支持 ls/cd/pwd/cat/head/tail/wc/mkdir/rm/mv/cp/echo/grep/find/js/curl/env/date。工作目录为 App 沙盒。",
+                 description: "在真实工作区 work/ 执行内置命令（不是系统 Bash）：\(ConsoleDocs.builtinCommands.joined(separator: " "))。支持简单管道与 >、>>；不支持 &&、分号、命令替换。每次一条，help 查用法，selftest 自检。",
                  parameters: ["command": ["type": "string", "description": "要执行的完整命令"]],
                  required: ["command"]),
         ToolSpec(name: "fs_list",
@@ -42,7 +42,7 @@ actor ToolRunner {
                               "content": ["type": "string", "description": "文件内容"]],
                  required: ["path", "content"]),
         ToolSpec(name: "fs_search",
-                 description: "在工作区文件里搜索关键词，返回「文件:行号: 内容」。找代码、配置、日志时先用它定位，不要整个目录乱读。",
+                 description: "搜索 work/、creative/、scripts/ 文件；完全权限下还可只读搜索 plugins/ 和 dsh/plugins/ 的插件源码和清单，返回「文件:行号: 内容」。找代码、配置、日志时先用它定位，不要整个目录乱读。",
                  parameters: ["keyword": ["type": "string", "description": "要搜的文字"],
                               "path": ["type": "string", "description": "起始目录，默认 /"],
                               "max_hits": ["type": "integer", "description": "最多返回多少条，默认 40"]],
@@ -55,7 +55,7 @@ actor ToolRunner {
                               "all": ["type": "boolean", "description": "true 替换全部，默认只替换第一处"]],
                  required: ["path", "old", "new"]),
         ToolSpec(name: "web_search",
-                 description: "联网搜索，返回若干条「标题 / 链接 / 摘要」。需要最新信息、或不知道具体网址时先用它，再用 web_read 读正文。",
+                 description: "从公开结构化来源检索链接和摘要。覆盖不等同于全网；有具体网址请直接用 web_read。",
                  parameters: ["query": ["type": "string", "description": "搜索词"],
                               "limit": ["type": "integer", "description": "返回条数，默认 6"]],
                  required: ["query"]),
@@ -316,13 +316,7 @@ actor ToolRunner {
         case "console_exec":
             let cmd = args["command"] as? String ?? ""
             guard !cmd.isEmpty else { return "error: 缺少 command" }
-            // 优先用真 bash（washm WASM）；未就绪时回退到内置解释器
-            let bash = await BashKernel.shared.run(cmd)
-            if bash.hasPrefix("error: shell 未就绪") {
-                return await Console.shared.exec(cmd)
-            }
-            // 把宿主 work/ 里的脚本同步进去，便于 sh xxx.sh
-            return bash
+            return await Console.shared.exec(cmd)
 
         case "fs_list":
             return list(args["path"] as? String ?? "/")
@@ -339,6 +333,8 @@ actor ToolRunner {
         case "fs_search":
             guard let k = args["keyword"] as? String, !k.isEmpty
             else { return "error: 缺少 keyword" }
+            let path = args["path"] as? String ?? "/"
+            if let result = PluginSourceIndex.search(path: path, keyword: k, limit: args["max_hits"] as? Int ?? 40) { return result }
             return search(k,
                           path: args["path"] as? String ?? "/",
                           maxHits: args["max_hits"] as? Int ?? 40)
@@ -364,7 +360,7 @@ actor ToolRunner {
             return await balance(args)
 
         case "clipboard":
-            return clip(args)
+            return await Self.clip(args)
 
         case "speak":
             let t = args["text"] as? String ?? ""
@@ -380,18 +376,21 @@ actor ToolRunner {
             let content = args["content"] as? String ?? ""
             guard !content.isEmpty else { return "error: 缺少 content" }
             let toGlobal = args["global"] as? Bool ?? false
-            await MainActor.run {
-                if toGlobal { MemoryStore.shared.appendGlobal(content) }
-                else { MemoryStore.shared.appendDaily(content) }
+            return await MainActor.run {
+                let mem = MemoryStore.shared
+                if toGlobal { mem.appendGlobal(content) } else { mem.appendDaily(content) }
+                let stored = toGlobal ? mem.global : mem.dailies.first(where: { $0.name == MemoryStore.dayName(Date()) })?.text ?? ""
+                guard stored.contains(content) else { return "error: 写入后未能读回，请检查存储空间和记忆目录。" }
+                return toGlobal ? "已追加到 GLOBAL.md" : "已写入今日日志"
             }
-            return toGlobal ? "已追加到 GLOBAL.md" : "已写入今日日志"
 
         case "memory_get":
             let kw = (args["keywords"] as? String ?? "")
                 .split(separator: " ").map(String.init)
             let scope = args["scope"] as? String ?? "all"
             return await MainActor.run {
-                MemoryStore.shared.search(kw, scope: scope)
+                MemoryStore.shared.reload()
+                return MemoryStore.shared.search(kw, scope: scope)
             }
 
         // MARK: 技能
@@ -758,67 +757,11 @@ actor ToolRunner {
     func webSearch(_ query: String, limit: Int) async -> String {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return "error: 缺少 query" }
-        let n = max(1, min(limit, 10))
-        let enc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
-
-        let hosts = ["https://cn.bing.com", "https://www.bing.com"]
-        var html = ""
-        for h in hosts {
-            guard let u = URL(string: "\(h)/search?q=\(enc)&count=\(n * 2)") else { continue }
-            var req = URLRequest(url: u)
-            req.timeoutInterval = 25
-            req.setValue(
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-                forHTTPHeaderField: "User-Agent")
-            req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
-            if let (d, _) = try? await URLSession.shared.data(for: req),
-               let s = String(data: d, encoding: .utf8), !s.isEmpty {
-                html = s
-                break
-            }
+        if let u = URL(string: q), let scheme = u.scheme?.lowercased(),
+           ["https", "http"].contains(scheme), u.host != nil {
+            return await webRead(["url": q])
         }
-        guard !html.isEmpty else { return "error: 搜索请求失败，检查网络" }
-
-        guard let re = try? NSRegularExpression(
-            pattern: #"<h2>\s*<a[^>]*href="(https?://[^"]+)"[^>]*>(.*?)</a>"#,
-            options: [.dotMatchesLineSeparators]) else {
-            return "error: 解析器初始化失败"
-        }
-
-        let ns = html as NSString
-        let matches = re.matches(in: html, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return "没有搜到结果（页面结构可能变了）" }
-
-        var out: [String] = []
-        for m in matches.prefix(n) {
-            let link = ns.substring(with: m.range(at: 1))
-            let title = Self.plain(ns.substring(with: m.range(at: 2)))
-            // 摘要：本条之后 1200 字符内第一个 <p>
-            var snippet = ""
-            let tailStart = m.range.location + m.range.length
-            let tailLen = min(1200, ns.length - tailStart)
-            if tailLen > 0 {
-                let tail = ns.substring(with: NSRange(location: tailStart, length: tailLen))
-                if let pr = tail.range(of: "<p"),
-                   let pe = tail.range(of: "</p>", range: pr.upperBound..<tail.endIndex) {
-                    snippet = Self.plain(String(tail[pr.upperBound..<pe.lowerBound]))
-                }
-            }
-            var item = "· \(title)\n  \(link)"
-            if !snippet.isEmpty { item += "\n  \(snippet.prefix(180))" }
-            out.append(item)
-        }
-        return out.joined(separator: "\n")
-    }
-
-    /// 去掉 HTML 标签与常见实体
-    nonisolated static func plain(_ s: String) -> String {
-        var t = s.replacingOccurrences(of: "<[^>]+>", with: "",
-                                       options: .regularExpression)
-        let map = ["&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"",
-                   "&#39;": "'", "&nbsp;": " ", "&#x27;": "'", "&hellip;": "…"]
-        for (k, v) in map { t = t.replacingOccurrences(of: k, with: v) }
-        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await SearchBackend.search(q, limit: min(10, max(1, limit)))
     }
 
     // MARK: HTTP
@@ -1089,13 +1032,14 @@ actor ToolRunner {
 
     // MARK: 其他
 
-    private func clip(_ args: [String: Any]) -> String {
+    @MainActor private static func clip(_ args: [String: Any]) -> String {
         let act = args["action"] as? String ?? "read"
         if act == "write" {
-            let t = args["text"] as? String ?? ""
-            DispatchQueue.main.async { UIPasteboard.general.string = t }
+            guard let t = args["text"] as? String else { return "error: 写剪贴板需要 text" }
+            UIPasteboard.general.string = t
             return "已写入剪贴板"
         }
+        guard act == "read" else { return "error: action 仅支持 read 或 write" }
         let s = UIPasteboard.general.string ?? ""
         return s.isEmpty ? "(剪贴板为空)" : s
     }

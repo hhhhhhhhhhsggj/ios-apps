@@ -241,6 +241,10 @@ struct PluginHubView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                // 只有静态核对过配置表的插件（如 dsh-emotion 0.4.x）才有配置入口
+                if let w = webPlugin {
+                    DSHPluginConfigButton(plugin: w, compact: false)
+                }
                 Spacer(minLength: 0)
             }
 

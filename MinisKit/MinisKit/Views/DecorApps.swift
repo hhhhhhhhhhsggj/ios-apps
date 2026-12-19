@@ -27,7 +27,6 @@ struct DecorAppHost: View {
 @MainActor
 struct TerminalApp: View {
     @StateObject private var con = Console.shared
-    @ObservedObject private var bash = BashKernel.shared
     @State private var input = ""
     @FocusState private var focused: Bool
     @State private var fontStep = 0
@@ -48,7 +47,7 @@ struct TerminalApp: View {
             // 顶部状态行（自带，不依赖导航栏）
             HStack(spacing: 6) {
                 Circle()
-                    .fill(bash.ready ? Color.green : Color.orange)
+                    .fill(Color.green)
                     .frame(width: 6, height: 6)
                 Text("console")
                     .font(ThemeFonts.mono(11, weight: .bold))
@@ -142,7 +141,7 @@ struct TerminalApp: View {
         }
         .background(bg)
         .environment(\.colorScheme, .dark)
-        .onAppear { BashKernel.shared.boot() }
+
     }
 
     private func color(_ k: ConsoleLine.Kind) -> Color {
@@ -163,12 +162,7 @@ struct TerminalApp: View {
         }
         con.append(.input, "\(con.cwd) $ \(cmd)")
         Task {
-            // 优先真 bash，出错则回退内置解释器
-            var out = await BashKernel.shared.run(cmd)
-            if out.hasPrefix("error:") {
-                let fallback = await con.exec(cmd)
-                if !fallback.isEmpty { out = fallback }
-            }
+            let out = await con.exec(cmd)
             if !out.isEmpty { con.append(.output, out) }
         }
     }

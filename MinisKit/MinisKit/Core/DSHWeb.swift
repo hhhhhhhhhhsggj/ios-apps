@@ -400,6 +400,20 @@ final class DSHWebRuntimeScheme: NSObject, WKURLSchemeHandler {
     }
 }
 
+// MARK: - 错误
+
+enum DSHWebBridgeError: Error, LocalizedError {
+    case timeout
+
+    var text: String {
+        switch self {
+        case .timeout: return "超时"
+        }
+    }
+
+    var errorDescription: String? { text }
+}
+
 // MARK: - 消息代理（避免 WKUserContentController 强引用桥）
 
 private final class DSHWebScriptHandler: NSObject, WKScriptMessageHandler {
@@ -584,6 +598,9 @@ final class DSHWebBridge: NSObject, ObservableObject {
         case "view_opened":
             stageText = ""
             append("已调起视图 \(text)")
+        case "outcome":
+            // 运行时把一次调起的结果记进 token 邮箱时发的通知（正文只带 token 前缀，结果本体仍由返回值/邮箱取）
+            append("网页端已回传一次调起结果")
         case "view_closed":
             append("已关闭视图")
         case "open_tab":
@@ -701,22 +718,76 @@ final class DSHWebBridge: NSObject, ObservableObject {
             return
         }
 
-        let body = "return await window.DSHWeb.openPlugin({ id: id, title: title, entry: entry, source: source, view: view });"
+        // 结果回传：带 token，运行时会同时把结果记进邮箱；WebKit 的返回值不一定是字符串，
+        // 所以这里先拆信封，再兜底读邮箱，最后才报带类型/原始内容的诊断。
+        let token = UUID().uuidString
+        let body = """
+        try {
+          if (!window.DSHWeb || typeof window.DSHWeb.openPlugin !== 'function') {
+            return JSON.stringify({ token: token, kind: 'missing', json: '', error: '网页运行时里没有 window.DSHWeb.openPlugin（plugin-runtime 的 runtime.js 没加载成功？）' });
+          }
+          var out = await window.DSHWeb.openPlugin({ id: id, title: title, entry: entry, source: source, view: view, token: token });
+          if (typeof out !== 'string' || !out) {
+            if (typeof window.DSHWeb.takeOutcome === 'function') {
+              var remembered = window.DSHWeb.takeOutcome(token);
+              if (typeof remembered === 'string' && remembered) out = remembered;
+            }
+          }
+          if (typeof out !== 'string' && out && typeof out === 'object') {
+            try { out = JSON.stringify(out); } catch (e2) { out = ''; }
+          }
+          return JSON.stringify({ token: token, kind: typeof out, json: typeof out === 'string' ? out : '' });
+        } catch (e) {
+          var msg = (e && e.message) ? String(e.message) : String(e);
+          var stack = (e && e.stack) ? String(e.stack) : '';
+          return JSON.stringify({ token: token, kind: 'throw', json: '', error: msg, stack: stack });
+        }
+        """
         let args: [String: Any] = [
             "id": plugin.id,
             "title": plugin.displayName,
             "entry": plugin.clientEntry,
             "source": src.code,
-            "view": req.viewID ?? ""
+            "view": req.viewID ?? "",
+            "token": token
         ]
-        do {
-            let value = try await web.callAsyncJavaScript(body, arguments: args, in: nil, in: .page)
-            let json = (value as? String) ?? ""
-            let outcome = Self.parse(json, plugin: plugin)
+        let result = await callJS(web, body: body, args: args, timeout: 20)
+        switch result {
+        case .failure(let error):
+            if let e = error as? DSHWebBridgeError {
+                finish(req, DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
+                    "网页端执行插件代码超时：20 秒内没有返回结果（插件的 apply(ctx) 可能返回了永不完成的 Promise，或页面卡住了）。"))
+                append("[\(plugin.id)] 网页端调用超时（\(e.text)）")
+            } else {
+                finish(req, DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
+                    "网页端执行插件代码失败：\(error.localizedDescription)"))
+            }
+        case .success(let value):
+            var outcome = Self.parse(value: value, plugin: plugin)
+            if !outcome.ok, outcome.error.contains("没有返回可解析的结果") || outcome.error.contains("返回了空字符串") {
+                // 兜底 1：读运行时邮箱
+                let recalled = await takeOutcome(web, token: token)
+                if !recalled.isEmpty {
+                    let second = Self.parse(recalled, plugin: plugin)
+                    if second.error.isEmpty || !second.error.contains("没有返回可解析的结果") {
+                        append("[\(plugin.id)] 结果从运行时邮箱取回（WebKit 回传值类型 \(Self.typeName(value))）")
+                        outcome = second
+                        finish(req, outcome)
+                        return
+                    }
+                }
+                // 兜底 2：给出真实诊断（类型 + 最后一次反馈 + 原始片段），不再只说「空」
+                let stage = stageText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let raw = Self.stringify(value) ?? ""
+                let detail = [
+                    "WebKit 回传类型：\(Self.typeName(value))",
+                    raw.isEmpty ? "" : "原始值：\(String(raw.prefix(160)))",
+                    stage.isEmpty ? "" : "页面反馈：\(stage)",
+                    logs.suffix(2).isEmpty ? "" : "最近日志：\(logs.suffix(2).joined(separator: " / "))"
+                ].filter { !$0.isEmpty }.joined(separator: "；")
+                outcome.error += "（\(detail)）"
+            }
             finish(req, outcome)
-        } catch {
-            finish(req, DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
-                "网页端执行插件代码失败：\(error.localizedDescription)"))
         }
     }
 
@@ -730,29 +801,38 @@ final class DSHWebBridge: NSObject, ObservableObject {
     @discardableResult
     func openView(_ viewID: String) async -> String {
         guard runtimeReady, let web = webView else { return "error: 网页运行时没就绪" }
-        do {
-            let value = try await web.callAsyncJavaScript("return window.DSHWeb.openView(id);",
-                                                          arguments: ["id": viewID], in: nil, in: .page)
-            let json = (value as? String) ?? ""
-            if let d = Self.jsonObject(json) {
-                let ok = (d["ok"] as? Bool) ?? false
-                if ok {
-                    stageText = ""
-                    let id = (d["view"] as? String) ?? viewID
-                    if current != nil { current?.activeView = id }
-                    if let pid = current?.pluginID, current != nil { outcomes[pid] = current }
-                    append("已调起视图 \(id)")
-                    return "已调起视图 \(id)"
-                }
-                let err = (d["error"] as? String) ?? "调起视图失败"
-                stageText = err
-                append("调起视图失败：\(err)")
-                return "error: \(err)"
-            }
-            return "error: 视图调用没有返回结果"
-        } catch {
+        let body = """
+        try {
+          if (!window.DSHWeb || typeof window.DSHWeb.openView !== 'function') {
+            return JSON.stringify({ ok: false, view: id, error: '网页运行时里没有 openView' });
+          }
+          return await window.DSHWeb.openView(id);
+        } catch (e) {
+          return JSON.stringify({ ok: false, view: id, error: (e && e.message) ? String(e.message) : String(e) });
+        }
+        """
+        let result = await callJS(web, body: body, args: ["id": viewID], timeout: 10)
+        if case .failure(let error) = result {
             return "error: 视图调用失败：\(error.localizedDescription)"
         }
+        guard case .success(let value) = result else { return "error: 视图调用没有返回结果" }
+        let unwrapped = Self.unwrapResult(value)
+        guard let d = unwrapped.dict else {
+            return "error: 视图调用没有返回可解析的结果（\(unwrapped.problem ?? "未知原因")）"
+        }
+        let ok = (d["ok"] as? Bool) ?? false
+        if ok {
+            stageText = ""
+            let id = (d["view"] as? String) ?? viewID
+            if current != nil { current?.activeView = id }
+            if let pid = current?.pluginID, current != nil { outcomes[pid] = current }
+            append("已调起视图 \(id)")
+            return "已调起视图 \(id)"
+        }
+        let err = (d["error"] as? String) ?? "调起视图失败"
+        stageText = err
+        append("调起视图失败：\(err)")
+        return "error: \(err)"
     }
 
     /// 只关掉页面里的视图，不关闭整个页面。
@@ -788,39 +868,215 @@ final class DSHWebBridge: NSObject, ObservableObject {
         return obj
     }
 
-    nonisolated static func parse(_ json: String, plugin: DSHWebPlugin) -> DSHWebLoadOutcome {
-        guard let d = jsonObject(json) else {
-            return DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
-                "网页运行时没有返回可解析的结果（\(json.isEmpty ? "空" : String(json.prefix(120)))）")
+    /// WebKit 的 callAsyncJavaScript 回传值不一定是 String（可能是 NSDictionary / NSData / NSNull / nil）。
+    /// 这里统一成字符串；拿不到就返回 nil，由调用方给出真实诊断，绝不静默当成「空」。
+    nonisolated static func stringify(_ value: Any?) -> String? {
+        switch value {
+        case nil:
+            return nil
+        case let s as String:
+            return s
+        case let d as Data:
+            return String(data: d, encoding: .utf8)
+        case let d as [String: Any]:
+            guard JSONSerialization.isValidJSONObject(d),
+                  let data = try? JSONSerialization.data(withJSONObject: d) else { return nil }
+            return String(data: data, encoding: .utf8)
+        case let a as [Any]:
+            guard JSONSerialization.isValidJSONObject(a),
+                  let data = try? JSONSerialization.data(withJSONObject: a) else { return nil }
+            return String(data: data, encoding: .utf8)
+        case let n as NSNumber:
+            return n.stringValue
+        default:
+            return nil
         }
-        let ok = (d["ok"] as? Bool) ?? false
+    }
+
+    /// 回传值到底是什么类型：诊断信息里如实写出来（用户/模型能据此判断是桥的问题还是插件的问题）。
+    nonisolated static func typeName(_ value: Any?) -> String {
+        guard let value else { return "nil" }
+        if value is NSNull { return "null" }
+        if value is String { return "string" }
+        if value is NSNumber { return "number" }
+        if value is [String: Any] { return "object" }
+        if value is [Any] { return "array" }
+        if value is Data { return "data" }
+        return String(describing: type(of: value))
+    }
+
+    /// 把「JS 返回了什么」规范化成结果字典：
+    ///   - 直接是结果对象 → 用它；
+    ///   - 是 { token, json } 信封 → 拆信封；
+    ///   - 是 JSON 字符串 → 解析。
+    /// 返回 (结果字典, 问题说明)。字典为 nil 时问题说明一定是能看懂的原因。
+    nonisolated static func unwrapResult(_ value: Any?) -> (dict: [String: Any]?, problem: String?) {
+        let raw = stringify(value)
+        if let raw {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return (nil, "网页端返回了空字符串（类型 string）")
+            }
+            guard let obj = jsonObject(trimmed) else {
+                return (nil, "网页端返回的不是 JSON 对象（前 120 字）：\(String(trimmed.prefix(120)))")
+            }
+            // 信封：{ token, kind, json, error, stack }
+            if let inner = obj["json"] as? String, obj["token"] != nil {
+                if inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let err = (obj["error"] as? String) ?? ""
+                    let why = err.isEmpty ? "网页端调用抛错但没有给出原因" : "网页端调用抛错：\(err)"
+                    return (nil, why)
+                }
+                guard let innerObj = jsonObject(inner) else {
+                    return (nil, "网页端信封里的结果不是 JSON 对象（前 120 字）：\(String(inner.prefix(120)))")
+                }
+                return (innerObj, nil)
+            }
+            return (obj, nil)
+        }
+        if let d = value as? [String: Any] {
+            if let inner = d["json"] as? String, d["token"] != nil {
+                if let innerObj = jsonObject(inner) { return (innerObj, nil) }
+                let err = (d["error"] as? String) ?? "网页端信封里没有可解析的结果"
+                return (nil, err)
+            }
+            return (d, nil)
+        }
+        let t = typeName(value)
+        if t == "null" { return (nil, "网页端返回了 null（插件可能没有返回结果）") }
+        return (nil, "网页端返回了无法解析的类型 \(t)")
+    }
+
+    /// 规范化：去重视图、校验 activeView、把运行时给的注册细节收进 notes。
+    nonisolated static func normalize(_ d: [String: Any], plugin: DSHWebPlugin) -> DSHWebLoadOutcome {
+        let ok = (d["ok"] as? Bool) ?? (d["applied"] as? Bool) ?? false
         let rawViews = (d["views"] as? [[String: Any]]) ?? []
-        let views: [DSHWebViewInfo] = rawViews.compactMap { v in
-            guard let id = v["id"] as? String, !id.isEmpty else { return nil }
-            return DSHWebViewInfo(id: id,
-                                  kind: (v["kind"] as? String) ?? "",
-                                  title: (v["title"] as? String) ?? id,
-                                  openable: (v["openable"] as? Bool) ?? false,
-                                  reason: (v["reason"] as? String) ?? "")
+        var seen: Set<String> = []
+        var views: [DSHWebViewInfo] = []
+        for v in rawViews {
+            guard let id = (v["id"] as? String)?.trimmingCharacters(in: .whitespaces), !id.isEmpty else { continue }
+            if seen.contains(id) { continue }
+            seen.insert(id)
+            let rawKind = (v["kind"] as? String) ?? ""
+            let kind: String
+            switch rawKind {
+            case "page", "pane", "entry", "slot": kind = rawKind
+            case "react-page", "main": kind = "page"
+            default: kind = rawKind.isEmpty ? "page" : rawKind
+            }
+            let openable = (v["openable"] as? Bool) ?? (kind == "page" || kind == "pane")
+            let title = ((v["title"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            var reason = (v["reason"] as? String) ?? ""
+            if !openable && reason.isEmpty { reason = "运行时没有把它标记为可独立渲染" }
+            views.append(DSHWebViewInfo(id: id, kind: kind, title: title.isEmpty ? id : title,
+                                        openable: openable, reason: reason))
         }
+        var activeView = (d["activeView"] as? String) ?? ""
+        if !activeView.isEmpty, !views.contains(where: { $0.id == activeView }) { activeView = "" }
+        var notes = (d["notes"] as? [String]) ?? []
+        func addNote(_ s: String) { if !s.isEmpty && !notes.contains(s) { notes.append(s) } }
+        let declared = (d["declaredInject"] as? [String]) ?? []
+        if !declared.isEmpty { addNote("插件声明的客户端服务：" + declared.joined(separator: "、")) }
+        let services = (d["services"] as? [String]) ?? []
+        if !services.isEmpty { addNote("Lumo 网页端提供的客户端服务：" + services.joined(separator: "、")) }
+        let skipped = (d["skippedInjects"] as? [String]) ?? []
+        if !skipped.isEmpty { addNote("跳过的 inject 回调：" + skipped.joined(separator: "、")) }
+        let openTabs = (d["openTabs"] as? [String]) ?? []
+        if !openTabs.isEmpty { addNote("插件请求打开的侧栏标签：" + openTabs.joined(separator: "、")) }
+        let namespaces = (d["localeNamespaces"] as? [String]) ?? []
+        if !namespaces.isEmpty { addNote("注册的文案命名空间：" + namespaces.joined(separator: "、")) }
+        if (d["applied"] as? Bool) == true, (d["module"] as? String) == "apply" {
+            addNote("已调用插件的 apply(ctx)")
+        }
+
         var out = DSHWebLoadOutcome(
             ok: ok,
             pluginID: plugin.id,
             title: plugin.displayName,
             module: (d["module"] as? String) ?? "",
             views: views,
-            notes: (d["notes"] as? [String]) ?? [],
+            notes: notes,
             exports: (d["exports"] as? [String]) ?? [],
             needs: (d["needs"] as? [String]) ?? [],
             error: (d["error"] as? String) ?? "",
             viewError: (d["viewError"] as? String) ?? "",
-            activeView: (d["activeView"] as? String) ?? "",
+            activeView: activeView,
             at: Date())
-        if !ok && out.error.isEmpty { out.error = "插件网页端没有给出原因的失败" }
         if ok, let stack = d["stack"] as? String, !stack.isEmpty {
             out.notes.append("堆栈：" + String(stack.prefix(300)))
         }
+        if !ok && out.error.isEmpty {
+            if !out.needs.isEmpty {
+                out.error = "插件需要 Lumo 网页端没有的客户端服务：" + out.needs.joined(separator: "、")
+            } else if views.isEmpty {
+                out.error = "插件网页端没有给出原因的失败（也没有注册任何视图）"
+            } else {
+                out.error = "插件网页端没有给出原因的失败"
+            }
+        }
         return out
+    }
+
+    nonisolated static func parse(_ json: String, plugin: DSHWebPlugin) -> DSHWebLoadOutcome {
+        let unwrapped = unwrapResult(json)
+        guard let d = unwrapped.dict else {
+            return DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
+                "网页运行时没有返回可解析的结果（\(unwrapped.problem ?? "未知原因")）")
+        }
+        return normalize(d, plugin: plugin)
+    }
+
+    /// 从 WebKit 回传的任意值出结果（含失败诊断）。
+    nonisolated static func parse(value: Any?, plugin: DSHWebPlugin) -> DSHWebLoadOutcome {
+        let unwrapped = unwrapResult(value)
+        guard let d = unwrapped.dict else {
+            return DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
+                "网页运行时没有返回可解析的结果（\(unwrapped.problem ?? "未知原因")）")
+        }
+        return normalize(d, plugin: plugin)
+    }
+
+    /// 带超时的 JS 调用：插件的 apply(ctx) 返回一个永不 resolve 的 Promise 时，不能把整个界面卡死。
+    private func callJS(_ web: WKWebView, body: String, args: [String: Any], timeout: TimeInterval) async -> Result<Any, Error> {
+        do {
+            let value = try await withThrowingTaskGroup(of: Any?.self) { group -> Any? in
+                group.addTask {
+                    try await web.callAsyncJavaScript(body, arguments: args, in: nil, in: .page)
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    throw DSHWebBridgeError.timeout
+                }
+                guard let first = try await group.next() else { throw DSHWebBridgeError.timeout }
+                group.cancelAll()
+                return first
+            }
+            return .success(value ?? NSNull())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// 兜底取回结果：直接读运行时邮箱（tracked token）。
+    private func takeOutcome(_ web: WKWebView, token: String) async -> String {
+        let script = """
+        (function () {
+          try {
+            if (!window.DSHWeb || typeof window.DSHWeb.takeOutcome !== 'function') return '';
+            return String(window.DSHWeb.takeOutcome(token) || '');
+          } catch (e) { return ''; }
+        })()
+        """
+        let r = await callJS(web, body: "return \(script);", args: ["token": token], timeout: 5)
+        if case .success(let v) = r, let s = stringify(v), !s.isEmpty {
+            return s
+        }
+        // 有些 WebKit 版本对同步 return 的 async 包装不友好：再试一次 evaluateJavaScript。
+        if let v = try? await web.evaluateJavaScript(script),
+           let s = stringify(v), !s.isEmpty {
+            return s
+        }
+        return ""
     }
 
     // MARK: 工具调用（AI 调用桥）

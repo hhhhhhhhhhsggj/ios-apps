@@ -3,9 +3,11 @@ import UIKit
 
 // MARK: - 控制台
 //
-// 保留原有的内置解释器（Console.shared）与真 bash（BashKernel）双通道：
+// 默认走内置解释器（Console.shared，直接读写 Documents/work，与工作区实时同步）。
+// 真 bash（BashKernel / washm WASM）只在菜单里显式打开时才用，作为实验通道保留：
+// WASM 有独立的内存文件系统，看不到工作区文件，不适合当默认。
 // 输出区、常用命令、历史命令、字号调节、清屏与复制全部保留，
-// 布局改成一张跟随深浅色的圆角终端窗口，和设置页、任务页同一套蓝紫气质。
+// 布局是一张跟随深浅色的圆角终端窗口，和设置页、任务页同一套蓝紫气质。
 
 @MainActor
 struct ConsoleView: View {
@@ -14,10 +16,13 @@ struct ConsoleView: View {
     @State private var input = ""
     @FocusState private var focused: Bool
     @AppStorage("pref.consoleFont") private var conFont: Double = 12
+    /// 显式启用 washm WASM bash（实验）。默认关：WASM 看不到 work/ 里的文件。
+    @AppStorage("pref.consoleUseWasmBash") private var useWasmBash: Bool = false
     @Environment(\.colorScheme) private var scheme
 
-    private let quickCommands = ["ls", "pwd", "tree", "cat ", "python ", "js ",
-                                 "curl ", "date", "help", "clear"]
+    private let quickCommands = ["ls", "pwd", "tree", "cat ", "echo ", "grep ",
+                                 "python ", "js ", "curl ", "date", "selftest",
+                                 "help", "clear"]
 
     private var palette: ConsolePalette { ConsolePalette(scheme: scheme) }
 
@@ -30,12 +35,14 @@ struct ConsoleView: View {
     }
 
     private var statusText: String {
-        if bash.ready { return "bash 就绪" }
-        return bash.error != nil ? "内置解释器" : "启动中…"
+        guard useWasmBash else { return "内置解释器 · work 同步" }
+        if bash.ready { return "WASM bash（实验）" }
+        return bash.error ?? "WASM bash 启动中…"
     }
 
     private var statusColor: Color {
-        if bash.ready { return Color(red: 0.18, green: 0.76, blue: 0.46) }
+        guard useWasmBash else { return Color(red: 0.18, green: 0.76, blue: 0.46) }
+        if bash.ready { return .orange }
         return bash.error != nil ? LumoTheme.violet : .orange
     }
 
@@ -50,7 +57,15 @@ struct ConsoleView: View {
         }
         .navigationTitle("控制台")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { BashKernel.shared.boot() }
+        .onAppear { if useWasmBash { BashKernel.shared.boot() } }
+        .onChange(of: useWasmBash) { _, on in
+            if on {
+                BashKernel.shared.boot()
+                con.append(.output, "[console] 已切到 WASM bash（实验）：它有自己的内存文件系统，看不到 work/ 里的文件")
+            } else {
+                con.append(.output, "[console] 已切回内置解释器：直接读写 work/，与工作区同步")
+            }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -64,6 +79,10 @@ struct ConsoleView: View {
                     Button {
                         UIPasteboard.general.string = con.lines.map(\.text).joined(separator: "\n")
                     } label: { Label("复制全部", systemImage: "doc.on.doc") }
+                    Divider()
+                    Toggle(isOn: $useWasmBash) {
+                        Label("WASM bash（实验）", systemImage: "shippingbox")
+                    }
                     Divider()
                     Button {
                         conFont = max(10, conFont - 1)
@@ -297,13 +316,17 @@ struct ConsoleView: View {
         input = ""
         con.append(.input, "\(con.cwd) $ \(cmd)")
         Task {
-            // 优先真 bash，出错则回退内置解释器
-            var out = await BashKernel.shared.run(cmd)
-            if out.hasPrefix("error:") {
-                let fallback = await con.exec(cmd)
-                if !fallback.isEmpty { out = fallback }
+            var out = ""
+            if useWasmBash {
+                // 显式选择的 washm WASM bash（实验）
+                out = await BashKernel.shared.run(cmd)
+            } else {
+                // 内置解释器：直接读写 work/，命令不支持时明确返回 error:
+                out = await con.exec(cmd)
             }
-            if !out.isEmpty { con.append(.output, out) }
+            guard !out.isEmpty else { return }
+            let isError = out.hasPrefix("error:") || out.hasPrefix("selftest: 失败")
+            con.append(isError ? .error : .output, out)
         }
     }
 }

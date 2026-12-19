@@ -76,6 +76,9 @@ struct DSHWebScreen: View {
                 }
             }
             Spacer(minLength: 0)
+            if let p = DSHWebRegistry.lookup(bridge.current?.pluginID ?? (bridge.request?.pluginID ?? request.pluginID)) {
+                DSHPluginConfigButton(plugin: p)
+            }
             Button {
                 Task { await bridge.reload() }
             } label: {

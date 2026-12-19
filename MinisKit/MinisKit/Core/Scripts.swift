@@ -116,7 +116,7 @@ final class ScriptStore: ObservableObject {
 
         let kind = runtime(for: name)
         switch kind {
-        case .py:
+        case .python:
             // 直接调用时也用会话跑；和 UI 一样走排队输入隔离，避免串到别的脚本
             let key = "script:\(name)"
             ScriptInputBroker.shared.prepare(owner: key, stdin: stdin)
@@ -127,11 +127,11 @@ final class ScriptStore: ObservableObject {
             ScriptInputBroker.shared.finish(owner: key)
             return res
 
-        case .js:
+        case .javascript:
             let code = read(name)
             return await runJS(code: code, name: name, args: args, stdin: stdin)
 
-        case .sh:
+        case .shell:
             let code = read(name)
             return await runShell(code: code, name: name, args: args, stdin: stdin)
 

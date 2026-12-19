@@ -27,6 +27,8 @@ workflows:
           cd MinisKit
           xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/Models.swift MinisKit/Core/LLM.swift Tests/Protocol/Replay.swift -o /tmp/lumo-replay
           /tmp/lumo-replay
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/ConsoleEngine.swift MinisKit/Core/ConsoleSelfTest.swift Tests/Console/NativeCheck.swift -o /tmp/lumo-console
+          /tmp/lumo-console
 
       - name: Fetch custom font
         script: |

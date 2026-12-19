@@ -23,7 +23,7 @@
 (function (global) {
   'use strict'
 
-  var VERSION = 1
+  var VERSION = 2
   var AVAILABLE_SERVICES = ['slots', 'sidebarRight', 'sidebarRightTabs', 'locale', 'layout']
   // 只是做属性访问时的“别乱报错”清单：真正被禁止的服务一律抛错，这里仅放行 JS 内部会摸的元属性。
   var META_PROPS = ['then', 'toJSON', 'constructor', 'valueOf', 'toString', 'inspect', 'nodeType', '$$typeof', 'length', 'name', 'prototype']
@@ -879,7 +879,56 @@
       return snapshot(true, '', '', [])
     }
 
-    async function openPlugin(payload) {
+    // MARK: 结果回传（宿主要求「异步回传」时用）
+
+    // WebKit 的 callAsyncJavaScript 偶尔拿不到 Promise 的返回值（返回 nil / 非字符串），
+    // 所以每次调起都带一个 token：结果同时记进这张表，宿主可以再用 takeOutcome(token) 取一次。
+    var outcomes = {}
+    var order = []
+    var lastJSON = ''
+
+    function rememberOutcome(token, json) {
+      lastJSON = json
+      if (!token) return json
+      outcomes[token] = json
+      order.push(token)
+      while (order.length > 8) {
+        var old = order.shift()
+        if (old !== token) delete outcomes[old]
+      }
+      return json
+    }
+
+    function takeOutcome(token) {
+      var key = String(token === undefined || token === null ? '' : token)
+      var found = Object.prototype.hasOwnProperty.call(outcomes, key) ? outcomes[key] : ''
+      delete outcomes[key]
+      return typeof found === 'string' ? found : ''
+    }
+
+    /** 出错时也回一份和正常结果同形状的 JSON，绝不让宿主拿到空字符串。 */
+    function failureJSON(payload, message, stack) {
+      var id = payload && payload.id ? String(payload.id) : ''
+      return JSON.stringify({
+        ok: false,
+        id: id,
+        title: payload && payload.title ? String(payload.title) : id,
+        module: state.moduleShape || '',
+        exports: state.exportsKeys.slice(),
+        services: AVAILABLE_SERVICES.slice(),
+        declaredInject: state.declaredInject.slice(),
+        skippedInjects: state.skippedInjects.slice(),
+        tabs: [], slots: [], views: [],
+        notes: state.notes.slice(),
+        events: state.events.slice(), openTabs: [], needs: [],
+        error: String(message || '插件网页端没有给出原因的失败'),
+        stack: String(stack || ''),
+        applied: state.applied,
+        activeView: '', selectedPanel: '', localeNamespaces: []
+      })
+    }
+
+    async function runPlugin(payload) {
       teardown()
       payload = payload || {}
       var result = await loadSource(payload)
@@ -905,13 +954,31 @@
       return JSON.stringify(result)
     }
 
+    /** 宿主入口：永远 resolve 成一个 JSON 字符串（失败也一样），并记进 token 邮箱。 */
+    async function openPlugin(payload) {
+      payload = payload || {}
+      var token = payload.token ? String(payload.token) : ''
+      var json = ''
+      try {
+        json = await runPlugin(payload)
+      } catch (e) {
+        json = failureJSON(payload, '插件网页端执行抛错：' + errorText(e), stackHead(e, 4))
+      }
+      if (typeof json !== 'string' || !json) {
+        json = failureJSON(payload, '插件网页端没有返回结果（运行时内部异常）', '')
+      }
+      return rememberOutcome(token, json)
+    }
+
     return {
       version: VERSION,
       services: AVAILABLE_SERVICES.slice(),
       openPlugin: openPlugin,
+      takeOutcome: takeOutcome,
+      lastOutcome: function () { return lastJSON },
       openSource: function (payload) {
         payload = payload || {}
-        return openPlugin({ id: payload.id, title: payload.title || payload.id, entry: '', source: payload.source, view: payload.view })
+        return openPlugin({ id: payload.id, title: payload.title || payload.id, entry: '', source: payload.source, view: payload.view, token: payload.token })
       },
       openView: function (id) { return JSON.stringify(openView(id)) },
       closeView: function () { return JSON.stringify(closeView()) },
