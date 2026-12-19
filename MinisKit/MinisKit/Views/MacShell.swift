@@ -46,7 +46,8 @@ struct MacShell: View {
                 desktopIcons
             }
             .padding(.trailing, 14)
-            .padding(.top, 40)
+            .padding(.top, 30)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
 
             if windowOpen {
                 windowLayer
@@ -169,8 +170,8 @@ struct MacShell: View {
     // MARK: 桌面图标
 
     private var desktopIcons: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            LazyVGrid(columns: [GridItem(.fixed(iconSize + 16)), GridItem(.fixed(iconSize + 16))], spacing: 4) {
+        VStack(alignment: .trailing, spacing: 3) {
+            LazyVGrid(columns: [GridItem(.fixed(iconSize + 16)), GridItem(.fixed(iconSize + 16))], spacing: 2) {
                 ForEach(realApps, id: \.name) { a in
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
@@ -223,8 +224,8 @@ struct MacShell: View {
         }
     }
 
-    private var iconSize: CGFloat { max(32, min(54, screenH * 0.105)) }
-    private var dockSize: CGFloat { max(32, min(54, screenH * 0.1)) }
+    private var iconSize: CGFloat { max(24, min(46, (screenH - 118) / 6 - 16)) }
+    private var dockSize: CGFloat { max(30, min(48, screenH * 0.1)) }
 
     private func iconImg(_ name: String) -> Image {
         if let p = Bundle.main.path(forResource: name, ofType: "png", inDirectory: "icons"),
@@ -400,7 +401,7 @@ struct MacShell: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(Color.white.opacity(0.22), lineWidth: 0.5)
         }
-        .padding(.bottom, 26)
+        .padding(.bottom, 12)
     }
 
     private func dockIcon(_ title: String, _ img: String,
