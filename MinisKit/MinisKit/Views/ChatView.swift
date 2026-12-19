@@ -294,12 +294,14 @@ final class ChatEngine: ObservableObject {
             st.statusText = round == 0 ? "思考中…" : "工具轮次 \(round)…"
             do {
                 // 请求历史要在插占位之前取，否则会把占位自己也发出去
-                let snapshot = st.messages
+                let snapshot = st.messages.filter { $0.modelVisible }
                 let compact = await Task.detached(priority: .userInitiated) { ToolBatch.context(snapshot) }.value
                 var history = await contextWindow(compact, provider: p, key: key)
                 if reminded { history.append(.user("请根据已有工具结果直接给出结论。不要重复执行已经完成的操作。")) }
                 guard !bail() else { return }
-                st.append(.assistant(""))
+                var pending = ChatMessage.assistant("")
+                pending.reasoningScope = p.wireScope
+                st.append(pending)
                 let idx = st.messages.count - 1
                 let messageID = st.messages[idx].id
                 st.statusText = round == 0 ? "思考中…" : "工具轮次 \(round)…"
@@ -381,14 +383,16 @@ final class ChatEngine: ObservableObject {
                 guard !bail() else { return }
                 let raw = error.localizedDescription
                 var hint = "出错了"
-                if raw.contains("400") {
-                    hint = "服务端拒绝了这次请求。大多是历史里有不完整的工具调用——已自动修补，再发一次就行。"
+                if raw.contains("reasoning_content") {
+                    hint = "模型要求回传原始思考字段。请检查服务商是否完整返回该字段；旧记录缺失时可新建对话。之前的工具可能已执行，请先查看结果。"
+                } else if raw.contains("HTTP 400") {
+                    hint = "服务端拒绝了请求，请检查下方返回的具体参数错误。"
                 } else if raw.lowercased().contains("cancel") {
                     hint = "已停止。"
                 } else if raw.contains("超时") || raw.contains("timeout") {
                     hint = "等太久没响应，已中断。"
                 }
-                st.append(.assistant("⚠️ \(hint)\n\(raw)"))
+                st.append(.local("⚠️ \(hint)\n\(raw)", origin: "error"))
                 break
             }
         }
@@ -427,6 +431,7 @@ struct ChatView: View {
     @State private var editingMsg: ChatMessage?
     @State private var editText = ""
     @State private var showToolCatalog = false
+    @State private var manualMessage = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -477,7 +482,7 @@ struct ChatView: View {
                                     }
                                 }
 
-                                if m.role == .assistant {
+                                if m.role == .assistant && m.localOrigin == nil {
                                     Button {
                                         engine.regenerate(st)
                                     } label: {
@@ -650,6 +655,9 @@ struct ChatView: View {
                     } label: {
                         Label("清空对话", systemImage: "trash")
                     }
+                    Button { manualMessage = true } label: {
+                        Label("插入消息 · ai_say", systemImage: "plus.bubble")
+                    }
                     Button {
                         showToolCatalog = true
                     } label: {
@@ -670,6 +678,7 @@ struct ChatView: View {
                 Button("完成") { focused = false }
             }
         }
+        .sheet(isPresented: $manualMessage) { NavigationStack { LocalSayView() } }
         .sheet(isPresented: $showToolCatalog) {
             NavigationStack {
                 ToolCatalogView()
@@ -1537,6 +1546,11 @@ struct MessageRow: View {
                     .padding(.vertical, 2)
 
                 VStack(alignment: .leading, spacing: 6) {
+                if let origin = msg.localOrigin {
+                    Label(origin == "manual" ? "手动插入 · 仅本地" : (origin == "ai_say" ? "AI 进度" : "请求失败"),
+                          systemImage: origin == "manual" ? "pencil.line" : (origin == "ai_say" ? "waveform.path" : "exclamationmark.triangle"))
+                        .font(.caption.weight(.medium)).foregroundStyle(origin == "error" ? Color.orange : rowSubColor)
+                }
                 if let r = msg.reasoning, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ReasoningBubble(text: r,
                                     textColor: rowSubColor,
@@ -1591,8 +1605,8 @@ struct MessageRow: View {
                         actionChip("复制", "doc.on.doc") {
                             UIPasteboard.general.string = msg.text
                         }
-                        actionChip("重试", "arrow.clockwise") {
-                            onRetry?(msg)
+                        if msg.localOrigin == nil {
+                            actionChip("重试", "arrow.clockwise") { onRetry?(msg) }
                         }
                         actionChip("引用", "quote.bubble") {
                             onQuote?(msg)

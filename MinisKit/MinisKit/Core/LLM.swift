@@ -55,7 +55,7 @@ actor LLMService {
 
         guard !key.isEmpty else { throw LLMError.noKey }
 
-        let messages = Self.sanitize(messages)
+        let messages = Self.sanitize(messages.filter { $0.modelVisible })
         let provider = Self.applyDevOverrides(provider)
         switch provider.kind {
         case .openAI:    return try await openAI(provider, key, system, messages, tools)
@@ -150,7 +150,7 @@ actor LLMService {
         let sys = (p.systemOverride?.isEmpty == false) ? p.systemOverride! : system
         var body: [String: Any] = [
             "model": p.model,
-            "messages": openAIMessages(sys, msgs)
+            "messages": openAIMessages(sys, msgs, provider: p, hasTools: !tools.isEmpty)
         ]
         if !tools.isEmpty {
             body["tools"] = tools.map {
@@ -202,7 +202,7 @@ actor LLMService {
         return reply
     }
 
-    func openAIMessages(_ system: String, _ msgs: [ChatMessage]) -> [[String: Any]] {
+    func openAIMessages(_ system: String, _ msgs: [ChatMessage], provider: Provider, hasTools: Bool) -> [[String: Any]] {
         var out: [[String: Any]] = []
         if !system.isEmpty { out.append(["role": "system", "content": system]) }
         for m in msgs {
@@ -226,7 +226,18 @@ actor LLMService {
                     out.append(["role": "user", "content": m.text])
                 }
             case .assistant:
+                if !m.modelVisible { continue }
                 var d: [String: Any] = ["role": "assistant", "content": m.text]
+                // DeepSeek 历史中的思考字段必须与 assistant 平级，不能写进正文或工具消息。
+                let sameModel = m.reasoningScope == provider.wireScope
+                let legacy = m.reasoningScope == nil && provider.isDeepSeek
+                let needReplay = hasTools || !m.toolCalls.isEmpty
+                if needReplay && (sameModel || legacy), let rc = m.reasoning, !rc.isEmpty {
+                    d["reasoning_content"] = rc
+                } else if needReplay && provider.isDeepSeek {
+                    // 旧存档及非思考模式没有原值，不编造模型输出。
+                    d["reasoning_content"] = ""
+                }
                 if !m.toolCalls.isEmpty {
                     d["tool_calls"] = m.toolCalls.map {
                         ["id": $0.id, "type": "function",

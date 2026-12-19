@@ -23,7 +23,7 @@ extension LLMService {
             return r
         }
 
-        return try await openAIStream(p, key, system, messages, tools, onDelta)
+        return try await openAIStream(p, key, system, Self.sanitize(messages.filter { $0.modelVisible }), tools, onDelta)
     }
 
     // MARK: - OpenAI 兼容 SSE
@@ -38,7 +38,7 @@ extension LLMService {
         let sys = (p.systemOverride?.isEmpty == false) ? p.systemOverride! : system
         var body: [String: Any] = [
             "model": p.model,
-            "messages": openAIMessages(sys, msgs),
+            "messages": openAIMessages(sys, msgs, provider: p, hasTools: !tools.isEmpty),
             "stream": true,
             // 让服务端在最后一帧带上用量
             "stream_options": ["include_usage": true]

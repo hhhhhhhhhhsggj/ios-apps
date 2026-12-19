@@ -44,6 +44,11 @@ struct Provider: Identifiable, Codable, Equatable {
     /// 从服务端拉取到的模型列表（用于切换）
     var models: [String] = []
 
+    var wireScope: String { id.uuidString + ":" + (URL(string: baseURL)?.host?.lowercased() ?? "") + ":" + model }
+    var isDeepSeek: Bool {
+        model.lowercased().contains("deepseek") || URL(string: baseURL)?.host?.lowercased() == "api.deepseek.com"
+    }
+
     static let presets: [Provider] = [
         Provider(kind: .openAI, name: "OpenAI",
                  baseURL: "https://api.openai.com", model: "gpt-4o-mini"),
@@ -77,13 +82,25 @@ struct ChatMessage: Identifiable, Equatable, Codable {
     var elapsedMS: Int? = nil
     /// 用户附带的图片（已压缩的 JPEG）
     var imageData: Data? = nil
-    /// 模型这次的思考过程（仅展示，不参与上下文）
+    /// 本地工具提示和手动插入内容不作为伪造的模型轮次发送。
+    var localOrigin: String? = nil
+    /// 限定兼容接口的回传范围，不跨服务商或模型复用。
+    var reasoningScope: String? = nil
+    var modelVisible: Bool { localOrigin == nil }
+    /// 服务端返回的 reasoning_content，工具循环按原值回传。
     var reasoning: String? = nil
     /// 发送时间（可选，兼容旧数据）
     var at: Date? = nil
     /// 用户附带的文本文件内容
     var fileText: String? = nil
     var fileName: String? = nil
+
+    static func local(_ text: String, origin: String) -> ChatMessage {
+        var note = ChatMessage.assistant(text)
+        note.localOrigin = origin
+        note.at = Date()
+        return note
+    }
 
     static func user(_ t: String) -> ChatMessage { .init(role: .user, text: t) }
     static func assistant(_ t: String) -> ChatMessage { .init(role: .assistant, text: t) }

@@ -21,6 +21,7 @@ struct EditorView: View {
     @State private var runRel = ""
     @State private var showBrowser = false
     @State private var showAPI = false
+    @State private var showScripts = false
     @AppStorage("pref.workSortKey") private var sortRaw = WorkspaceSort.name.rawValue
     @AppStorage("pref.workSortAsc") private var sortAsc = true
     @Environment(\.colorScheme) private var scheme
@@ -76,6 +77,9 @@ struct EditorView: View {
                     Button {
                         reload()
                     } label: { Label("重新扫描", systemImage: "arrow.clockwise") }
+                    Button {
+                        showScripts = true
+                    } label: { Label("脚本（scripts/）", systemImage: "scroll.fill") }
                     Divider()
                     Button {
                         showBrowser = true
@@ -93,6 +97,9 @@ struct EditorView: View {
         .onAppear(perform: reload)
         .navigationDestination(item: $openRel) { rel in
             WorkspaceEditorView(rel: rel)
+        }
+        .navigationDestination(isPresented: $showScripts) {
+            ScriptsView()
         }
         .alert("新建文件", isPresented: $showNew) {
             TextField("index.html 或 pages/about.md", text: $newName)
@@ -172,6 +179,21 @@ struct EditorView: View {
     private var searchRow: some View {
         HStack(spacing: 9) {
             LumoSearchField(placeholder: "搜索文件名或路径", text: $query)
+
+            // 明确的脚本入口：work/ 是工作区，scripts/ 是脚本文件夹（.py/.js/.sh/.html/.css）
+            Button {
+                showScripts = true
+            } label: {
+                Image(systemName: "scroll.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(LumoTheme.violet)
+                    .frame(width: 38, height: 38)
+                    .background(LumoTheme.violet.opacity(scheme == .dark ? 0.22 : 0.11),
+                                in: Circle())
+            }
+            .buttonStyle(LumoPressStyle(scale: 0.93))
+            .accessibilityLabel("脚本")
+            .accessibilityHint("打开 scripts/ 脚本文件夹，可运行 .py / .js / .sh，预览 .html / .css")
 
             Button {
                 newName = ""
@@ -409,7 +431,16 @@ struct EditorView: View {
         let text = WorkspaceFiles.isBinary(item.ext)
             ? ""
             : ((try? String(contentsOf: item.url, encoding: .utf8)) ?? "")
-        previewSrc = WorkspaceFiles.source(for: item.rel, text: text, url: item.url)
+        switch item.ext {
+        case "html", "htm":
+            // 打开真实文件，页面里相对路径的 css / js / 图片才能正常加载
+            previewSrc = .file(item.url)
+        case "css":
+            // CSS 不是脚本也不只是文本：套到示例页上真实渲染，样式效果一眼可见
+            previewSrc = .html(ScriptPreviewHTML.cssDemo(css: text, name: item.name))
+        default:
+            previewSrc = WorkspaceFiles.source(for: item.rel, text: text, url: item.url)
+        }
         previewTitle = item.name
         showPreview = true
     }

@@ -21,6 +21,13 @@ workflows:
           brew install xcodegen || true
           xcodegen --version
 
+      - name: Check tool conversation replay
+        script: |
+          set -e
+          cd MinisKit
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/Models.swift MinisKit/Core/LLM.swift Tests/Protocol/Replay.swift -o /tmp/lumo-replay
+          /tmp/lumo-replay
+
       - name: Fetch custom font
         script: |
           set -e

@@ -20,8 +20,8 @@ actor ToolRunner {
         ToolSpec(name: "script_run",
                  description: "完全权限：不传 name 列出共享脚本，传文件名运行 Python、JavaScript、Shell 或预览 HTML。",
                  parameters: ["name": ["type": "string", "description": "scripts/ 中的文件名，例如 hello.py"],
-                              "args": ["type": "string", "description": "Python 参数，空格分隔"],
-                              "stdin": ["type": "string", "description": "Python 标准输入"]]),
+                              "args": ["type": "string", "description": "可传带空格的参数，用双引号包裹"],
+                              "stdin": ["type": "string", "description": "标准输入，按行传入"]]),
         ToolSpec(name: "console_exec",
                  description: "在 App 内置控制台执行命令。支持 ls/cd/pwd/cat/head/tail/wc/mkdir/rm/mv/cp/echo/grep/find/js/curl/env/date。工作目录为 App 沙盒。",
                  parameters: ["command": ["type": "string", "description": "要执行的完整命令"]],
@@ -180,7 +180,7 @@ actor ToolRunner {
                  required: ["city"]),
 
         ToolSpec(name: "ai_say",
-                 description: "在当前对话发一条可见的助手消息。适用于长任务进度或用户要求分条回复；不朗读，不代替工具结果，不重复发送。",
+                 description: "向用户显示进度文字，消息仅在本地显示，不作为新的模型回复。适用于长任务进度或用户要求分条回复；不朗读，不代替工具结果，不重复发送。",
                  parameters: ["text": ["type": "string", "description": "要插入的内容"]],
                  required: ["text"]),
 
@@ -460,8 +460,9 @@ actor ToolRunner {
                 code = src
             }
             guard !code.isEmpty else { return "error: 缺少 code 或 path" }
-            let argv = (args["args"] as? String ?? "")
-                .split(separator: " ").map(String.init)
+            let argv: [String]
+            do { argv = try ScriptArgs.tokenize(args["args"] as? String ?? "") }
+            catch { return "error: 参数格式错误：\(error.localizedDescription)" }
             let stdin = args["stdin"] as? String ?? ""
             return await PythonRunner.shared.run(code, argv: argv, stdin: stdin)
 
@@ -508,7 +509,7 @@ actor ToolRunner {
                 if let last = st.messages.last, last.role == .assistant, last.toolCalls.isEmpty, last.text == t {
                     return "上条消息已显示相同内容，没有重复发送"
                 }
-                st.append(.assistant(t))
+                st.append(.local(t, origin: "ai_say"))
                 return "已发送到当前对话（\(t.count) 字），无需重复。"
             }
 
@@ -528,7 +529,9 @@ actor ToolRunner {
                 let list = await MainActor.run { ScriptStore.shared.scripts }
                 return list.isEmpty ? "scripts/ 文件夹是空的" : "scripts/ 里的脚本：\n" + list.map { "• \($0)" }.joined(separator: "\n")
             }
-            let argv = (args["args"] as? String ?? "").split(separator: " ").map(String.init)
+            let argv: [String]
+            do { argv = try ScriptArgs.tokenize(args["args"] as? String ?? "") }
+            catch { return "error: 参数格式错误：\(error.localizedDescription)" }
             let sin = args["stdin"] as? String ?? ""
             return await ScriptStore.shared.run(sname, args: argv, stdin: sin)
 

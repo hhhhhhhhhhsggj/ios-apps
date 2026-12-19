@@ -2,7 +2,7 @@ import SwiftUI
 
 enum ToolGuide {
     static let titles: [String:String] = [
-        "ai_say":"发送进度消息", "speak":"朗读文字", "ask_user":"询问用户", "github_search":"搜索开源项目", "github_project":"查看项目与版本", "github_file":"浏览仓库源码",
+        "ai_say":"手动插入消息 / AI 进度", "speak":"朗读文字", "ask_user":"询问用户", "github_search":"搜索开源项目", "github_project":"查看项目与版本", "github_file":"浏览仓库源码",
         "dsh_web_list":"查看网页插件", "dsh_web_open":"打开插件页面", "dsh_web_status":"检查插件状态", "dsh_web_close":"关闭插件页面",
         "fs_read":"读取文件", "fs_list":"查看文件夹", "fs_search":"搜索文件内容", "fs_write":"写入文件", "fs_edit":"替换文本", "fs_tree":"查看目录树", "fs_copy":"复制文件", "fs_delete":"删除文件", "fs_move":"移动文件", "fs_mkdir":"新建文件夹",
         "web_search":"搜索网页", "web_read":"阅读网页", "web_to_markdown":"提取网页正文", "browser_navigate":"浏览网页", "http_request":"请求接口", "open_url":"打开链接", "download_file":"下载文件",

@@ -166,7 +166,7 @@ final class SubAgentPool: ObservableObject {
 
                 var am = ChatMessage(role: .assistant, text: reply.text)
                 am.toolCalls = reply.toolCalls
-                if !reply.reasoning.isEmpty { am.reasoning = reply.reasoning }
+                if !reply.reasoning.isEmpty { am.reasoning = reply.reasoning; am.reasoningScope = sp.wireScope }
                 if !reply.text.isEmpty || !reply.toolCalls.isEmpty {
                     msgs.append(am)
                 }

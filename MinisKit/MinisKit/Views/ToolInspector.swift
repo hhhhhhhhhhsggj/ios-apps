@@ -19,9 +19,14 @@ struct ToolInspector: View {
         let required = Set(spec.required)
         return required.sorted() + spec.parameters.keys.filter { !required.contains($0) }.sorted()
     }
-    private var chatOnly: Bool { ["ask_user", "install_app", "share_file", "ai_say"].contains(spec.name) }
+    private var chatOnly: Bool { ["ask_user", "install_app", "share_file"].contains(spec.name) }
 
     var body: some View {
+        if spec.name == "ai_say" { LocalSayView() }
+        else { inspector }
+    }
+
+    private var inspector: some View {
         Form {
             Section {
                 Text(spec.name).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
@@ -33,10 +38,6 @@ struct ToolInspector: View {
                 Text(ToolGuide.prompt(spec)).font(.callout).textSelection(.enabled)
                 Button { UIPasteboard.general.string = ToolGuide.prompt(spec); promptCopied = true } label: {
                     Label(promptCopied ? "已复制，回到对话粘贴" : "复制指令", systemImage: promptCopied ? "checkmark" : "doc.on.doc")
-                }
-                if spec.name == "ai_say" {
-                    Text("它是发给你看的文字消息，不是语音；朗读请用 speak。请选标准或完全权限，工具轮数不能为 0。")
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 if !examples.isEmpty {
                     Button("填入示例参数", systemImage: "text.badge.plus") { fields = examples; output = nil }

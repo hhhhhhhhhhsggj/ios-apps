@@ -62,6 +62,9 @@ struct SettingsHubView: View {
                         navRow("doc.text.fill", [.brown, .orange],
                                "工作区", "编辑 · 预览 · 运行") { EditorView() }
                         rowDivider
+                        navRow("scroll.fill", [.green, LumoTheme.cyan],
+                               "脚本", "scripts/ · py / js / sh 运行 · html / css 预览") { ScriptsView() }
+                        rowDivider
                         navRow("ladybug.fill", [.red, .pink], "API 调试", nil) { APIDebugView() }
                     }
                 }
