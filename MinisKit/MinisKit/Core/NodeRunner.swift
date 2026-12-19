@@ -1,6 +1,17 @@
 import Foundation
 import NodeMobile
 
+/// node_start 全进程只能成功启动一次（NodeMobile 不支持二次初始化）
+@MainActor
+enum NodeGate {
+    static var claimed = false
+    static func claim() -> Bool {
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
 /// Node.js 运行时（NodeMobile）：在 App 内跑 JS / Node 脚本
 @MainActor
 final class NodeRunner: ObservableObject {
@@ -9,8 +20,6 @@ final class NodeRunner: ObservableObject {
     @Published var running = false
     @Published var lastError: String?
     @Published var log: [String] = []
-    /// node_start 全进程只能调用一次，否则 Node 内部状态重复初始化会直接闪退
-    private static var didStart = false
 
     var dir: URL {
         let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -62,8 +71,7 @@ final class NodeRunner: ObservableObject {
     /// 异步启动（照 nodejs-mobile 官方做法：独立线程 + 2MB 栈 + 连续内存 argv + chdir）
     func start() {
         guard !running else { return }
-        guard !Self.didStart else { lastError = "Node 已启动过一次，重启 App 后再试"; return }
-        Self.didStart = true
+        guard NodeGate.claim() else { lastError = "Node 运行时已被占用（DSH 或上次启动），重启 App 后再试"; return }
         running = true
         lastError = nil
 

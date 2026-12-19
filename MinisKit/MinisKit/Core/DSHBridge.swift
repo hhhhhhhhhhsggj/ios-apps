@@ -36,6 +36,7 @@ final class DSHBridge: ObservableObject {
 
     func start() {
         guard !started else { return }
+        guard NodeGate.claim() else { log.append("Node 运行时已被占用，DSH 桥未启动"); running = false; return }
         started = true
         prepare()
         running = true
