@@ -29,10 +29,16 @@ struct MaterialDesktop: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                LinearGradient(colors: [Color(red: 0.96, green: 0.95, blue: 1.0),
-                                        Color(red: 0.93, green: 0.91, blue: 0.99)],
-                               startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea()
+                ZStack {
+                    LinearGradient(colors: [Color(red: 0.96, green: 0.95, blue: 1.0),
+                                            Color(red: 0.91, green: 0.89, blue: 1.0)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                    Circle().fill(Color(red: 0.55, green: 0.45, blue: 1.0).opacity(0.35))
+                        .frame(width: 260, height: 260).blur(radius: 70).offset(x: -140, y: -110)
+                    Circle().fill(Color(red: 0.35, green: 0.75, blue: 0.95).opacity(0.28))
+                        .frame(width: 240, height: 240).blur(radius: 70).offset(x: 150, y: 120)
+                }
+                .ignoresSafeArea()
 
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: 10) {
