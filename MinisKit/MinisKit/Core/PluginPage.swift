@@ -120,7 +120,7 @@ struct PluginPageScreen: View {
             if let o = bridge.outcomes[p.id] {
                 Text("上次网页端：" + o.shortState)
                     .font(.system(size: 11))
-                    .foregroundStyle(o.ok ? .secondary : .orange)
+                    .foregroundStyle(o.ok ? Color.secondary : Color.orange)
                     .lineLimit(2)
             }
         }
