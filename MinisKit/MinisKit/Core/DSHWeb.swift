@@ -1068,12 +1068,12 @@ final class DSHWebBridge: NSObject, ObservableObject {
         })()
         """
         let r = await callJS(web, body: "return \(script);", args: ["token": token], timeout: 5)
-        if case .success(let v) = r, let s = stringify(v), !s.isEmpty {
+        if case .success(let v) = r, let s = Self.stringify(v), !s.isEmpty {
             return s
         }
         // 有些 WebKit 版本对同步 return 的 async 包装不友好：再试一次 evaluateJavaScript。
         if let v = try? await web.evaluateJavaScript(script),
-           let s = stringify(v), !s.isEmpty {
+           let s = Self.stringify(v), !s.isEmpty {
             return s
         }
         return ""
