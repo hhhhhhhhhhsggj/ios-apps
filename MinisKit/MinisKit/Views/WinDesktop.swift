@@ -14,6 +14,8 @@ struct WinDesktop: View {
     }
     @State private var wins: [Win] = []
     @State private var dragBase: CGPoint?
+    @State private var winSize: CGSize = .zero
+    @State private var winSizeBase: CGSize?
     @State private var screenH: CGFloat = 390
     @State private var screenW: CGFloat = 844
 
@@ -230,8 +232,9 @@ struct WinDesktop: View {
     }
 
     private func windowView(_ w: Win, screen: CGSize) -> some View {
-        let width = min(screen.width - 40, 600)
-        let height = screen.height - 120
+        let m = DesktopMetrics(w: screen.width, h: screen.height)
+        let width = winSize.width > 0 ? min(winSize.width, screen.width - m.s(24)) : min(screen.width - 40, 600)
+        let height = winSize.height > 0 ? min(winSize.height, screen.height - m.s(40)) : screen.height - 120
         let cx = screen.width / 2 + w.pos.x
         let cy = screen.height / 2 + w.pos.y
 
@@ -286,6 +289,19 @@ struct WinDesktop: View {
         .frame(width: width, height: height)
         .background(Color(.systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: xp ? 6 : 0, style: .continuous))
+        .overlay(alignment: .bottomTrailing) {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(xp ? .white : .black)
+                .frame(width: 26, height: 22)
+                .contentShape(Rectangle())
+                .gesture(DragGesture().onChanged { v in
+                    if winSizeBase == nil { winSizeBase = CGSize(width: width, height: height) }
+                    let b = winSizeBase ?? CGSize(width: width, height: height)
+                    winSize = CGSize(width: max(m.s(260), b.width + v.translation.width),
+                                     height: max(m.s(200), b.height + v.translation.height))
+                }.onEnded { _ in winSizeBase = nil })
+        }
         .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
         .position(x: cx, y: cy)
         .zIndex(Double(wins.firstIndex { $0.id == w.id } ?? 0))
