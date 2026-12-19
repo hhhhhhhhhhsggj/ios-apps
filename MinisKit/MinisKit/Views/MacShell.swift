@@ -16,6 +16,9 @@ struct MacShell: View {
     @State private var zoomed = false
     @State private var winSize: CGSize = .zero
     @State private var winSizeBase: CGSize?
+    @State private var iconOffsets: [String: CGSize] = [:]
+    @State private var dragIcon: String?
+    @State private var dragIconBase: CGSize?
 
     /// 用 emoji 当图标（iOS 上渲染成彩色，最接近 App 图标）
     /// 桌面真应用（点开对应窗口）
@@ -200,6 +203,9 @@ struct MacShell: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .offset(iconOffsets[a.name] ?? .zero)
+                    .simultaneousGesture(iconDrag(a.name))
+                    .zIndex(dragIcon == a.name ? 1 : 0)
                 }
             }
             Rectangle().fill(Color.white.opacity(0.2)).frame(height: 0.5)
@@ -226,9 +232,25 @@ struct MacShell: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .offset(iconOffsets[a.name] ?? .zero)
+                    .simultaneousGesture(iconDrag(a.name))
+                    .zIndex(dragIcon == a.name ? 1 : 0)
                 }
             }
         }
+    }
+
+    private func iconDrag(_ name: String) -> some Gesture {
+        DragGesture(minimumDistance: 10)
+            .onChanged { v in
+                if dragIcon != name {
+                    dragIcon = name
+                    dragIconBase = iconOffsets[name] ?? .zero
+                }
+                let b = dragIconBase ?? .zero
+                iconOffsets[name] = CGSize(width: b.width + v.translation.width, height: b.height + v.translation.height)
+            }
+            .onEnded { _ in dragIcon = nil; dragIconBase = nil }
     }
 
     private var m: DesktopMetrics { DesktopMetrics(w: screenW, h: screenH) }
