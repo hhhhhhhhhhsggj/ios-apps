@@ -542,7 +542,8 @@ final class ConsoleInterpreter {
         guard let f = file else { return "error: 用法: \(cmd) [-n 行数] <文件>" }
         guard let u = safeURL(f) else { return "error: \(cmd): 路径超出工作目录（\(f)）" }
         guard let s = readText(u) else { return "error: \(cmd): 无此文件 \(f)" }
-        let arr = s.components(separatedBy: "\n")
+        var arr = s.components(separatedBy: "\n")
+        if arr.last == "" { arr.removeLast() }
         let picked = cmd == "head" ? Array(arr.prefix(n)) : Array(arr.suffix(n))
         return clip(picked.joined(separator: "\n"))
     }
@@ -556,7 +557,7 @@ final class ConsoleInterpreter {
         guard let f = file else { return "error: 用法: wc [-l|-w|-c] <文件>" }
         guard let u = safeURL(f) else { return "error: wc: 路径超出工作目录（\(f)）" }
         guard let s = readText(u) else { return "error: wc: 无此文件 \(f)" }
-        let lines = s.components(separatedBy: "\n").count
+        let lines = s.utf8.reduce(0) { $0 + ($1 == 10 ? 1 : 0) }
         let words = s.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).count
         switch mode {
         case "l": return "\(lines) \(f)"
