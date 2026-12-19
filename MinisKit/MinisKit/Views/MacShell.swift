@@ -136,7 +136,7 @@ struct MacShell: View {
                 .padding(.trailing, 4)
 
                 Text("Lumo")
-                    .font(.system(size: 13, weight: .bold))
+                    .font(ThemeFonts.font(.macos, size: m.titleFont, weight: .bold))
                     .foregroundStyle(.white)
 
                 ForEach(["文件", "编辑", "查看", "窗口", "帮助"], id: \.self) { t in
