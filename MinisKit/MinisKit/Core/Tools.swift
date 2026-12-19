@@ -216,6 +216,7 @@ actor ToolRunner {
         all += installSpecs
         all.append(askSpec)
         all += utilSpecs
+        all += extraSpecs
         all += dshSpecs
         all += PluginRegistry.specs
 
@@ -270,6 +271,7 @@ actor ToolRunner {
         }
 
         // 本地小工具优先
+        if let r = await runExtra(name, args) { return r }
         if let r = await runUtil(name, args) { return r }
 
         switch name {

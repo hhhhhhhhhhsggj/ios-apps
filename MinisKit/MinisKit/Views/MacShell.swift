@@ -11,6 +11,9 @@ struct MacShell: View {
     @State private var now = Date()
     @State private var screenH: CGFloat = 390
     @State private var screenW: CGFloat = 844
+    @State private var winOffset: CGSize = .zero
+    @State private var winDragBase: CGSize?
+    @State private var zoomed = false
 
     /// 用 emoji 当图标（iOS 上渲染成彩色，最接近 App 图标）
     /// 桌面真应用（点开对应窗口）
@@ -242,8 +245,15 @@ struct MacShell: View {
 
     private var windowLayer: some View {
         GeometryReader { geo in
-            let w = min(geo.size.width - (showSidebar ? 200 : 90) - 90, 620)
-            let h = geo.size.height - 110
+            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
+            let sideW: CGFloat = showSidebar ? 200 : 0
+            let maxW = geo.size.width - sideW - m.s(24)
+            let w = zoomed ? maxW : min(maxW, m.s(620))
+            let h = zoomed ? geo.size.height - m.s(40) : geo.size.height - m.s(86)
+            let baseX = sideW + maxW / 2
+            let baseY = geo.size.height / 2 + m.s(6)
+            let cx = min(max(baseX + winOffset.width, sideW + w / 2 + 4), geo.size.width - w / 2 - 4)
+            let cy = min(max(baseY + winOffset.height, w > 0 ? h / 2 + m.s(28) : h / 2 + 4), geo.size.height - h / 2 + m.s(10))
 
             VStack(spacing: 0) {
                 HStack(spacing: 7) {
@@ -252,7 +262,7 @@ struct MacShell: View {
                     Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18)).frame(width: 11, height: 11)
                         .onTapGesture { withAnimation(.easeInOut(duration: 0.18)) { windowOpen = false } }
                     Circle().fill(Color(red: 0.16, green: 0.80, blue: 0.25)).frame(width: 11, height: 11)
-                        .onTapGesture { showSidebar.toggle() }
+                        .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { zoomed.toggle() } }
 
                     Spacer()
 
@@ -269,6 +279,19 @@ struct MacShell: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Color(white: 0.96))
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture()
+                        .onChanged { v in
+                            if winDragBase == nil { winDragBase = winOffset }
+                            let b = winDragBase ?? .zero
+                            if !zoomed {
+                                winOffset = CGSize(width: b.width + v.translation.width,
+                                                   height: b.height + v.translation.height)
+                            }
+                        }
+                        .onEnded { _ in winDragBase = nil }
+                )
 
                 Divider()
 
@@ -282,8 +305,7 @@ struct MacShell: View {
                     .stroke(Color.black.opacity(0.12), lineWidth: 0.6)
             }
             .shadow(color: .black.opacity(0.38), radius: 22, x: 0, y: 10)
-            .position(x: showSidebar ? geo.size.width / 2 + 100 : geo.size.width / 2 - 20,
-                      y: geo.size.height / 2 + 4)
+            .position(x: cx, y: cy)
         }
     }
 
