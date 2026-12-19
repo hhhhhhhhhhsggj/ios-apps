@@ -1,0 +1,3 @@
+{ "name": "lumo-fixture-web-needs-service", "version": "1.0.0", "type": "module", "main": "./lib/index.js",
+  "exports": { ".": "./lib/index.js", "./client": "./lib/client.js" },
+  "dsh": { "client": { "platform": "web", "inject": [] } } }

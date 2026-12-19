@@ -1,0 +1,971 @@
+import Foundation
+import Combine
+import SwiftUI
+import WebKit
+
+// MARK: - 模型
+
+/// 一个可以在网页端（WKWebView）打开的 DSH 插件。
+/// 来源只有 Documents/dsh/status.json：已安装、扫描过、没被关闭、带浏览器半侧入口的包。
+struct DSHWebPlugin: Identifiable, Hashable {
+    /// 插件目录名（同时也是暴露给工具/模型的 ID）
+    var id: String
+    var packageName: String
+    var title: String
+    var version: String
+    /// 宿主半侧状态：loaded / needs / failed / empty
+    var hostState: String
+    var hostReason: String
+    /// package.json 声明的浏览器半侧入口（相对包根）
+    var clientEntry: String
+    /// 解析并校验过的入口绝对路径（在 Documents/dsh/plugins 之内）
+    var entryPath: String
+    var entryExists: Bool
+    var clientPlatform: String
+    var dirPath: String
+    var homepage: String
+
+    var displayName: String { title.isEmpty ? packageName : title }
+
+    var hostLabel: String {
+        switch hostState {
+        case "loaded": return "已载入"
+        case "needs": return "缺宿主服务"
+        case "failed": return "载入失败"
+        case "empty": return "无入口"
+        default: return hostState.isEmpty ? "未知" : hostState
+        }
+    }
+
+    /// 网页端是独立的一份浏览器代码，宿主半侧的状态只做提示，不替它下结论。
+    var hostNote: String {
+        if hostReason.isEmpty { return "" }
+        return "宿主半侧：\(hostLabel) — \(hostReason)"
+    }
+}
+
+/// 网页端插件注册到的一处界面（页面调起的目标）。
+struct DSHWebViewInfo: Identifiable, Hashable {
+    var id: String
+    /// page（模块导出的 React 页面）/ pane（右侧栏标签页正文）/ slot（其它插槽）
+    var kind: String
+    var title: String
+    var openable: Bool
+    var reason: String
+
+    var kindLabel: String {
+        switch kind {
+        case "page": return "页面组件"
+        case "pane": return "侧栏标签页"
+        case "slot": return "插槽"
+        default: return kind.isEmpty ? "视图" : kind
+        }
+    }
+}
+
+/// 一次网页端载入 / 调起的真实结果。
+struct DSHWebLoadOutcome {
+    var ok: Bool
+    var pluginID: String
+    var title: String
+    var module: String
+    var views: [DSHWebViewInfo]
+    var notes: [String]
+    var exports: [String]
+    var needs: [String]
+    var error: String
+    var viewError: String
+    var activeView: String
+    var at: Date
+
+    static func failure(_ pluginID: String, _ title: String, _ error: String) -> DSHWebLoadOutcome {
+        DSHWebLoadOutcome(ok: false, pluginID: pluginID, title: title, module: "", views: [],
+                          notes: [], exports: [], needs: [], error: error, viewError: "",
+                          activeView: "", at: Date())
+    }
+
+    var shortState: String {
+        if ok {
+            let open = views.filter(\.openable).count
+            return "已载入，注册视图 \(views.count) 个（可打开 \(open) 个）"
+        }
+        return "载入失败：" + String(error.prefix(80))
+    }
+
+    /// 给模型看的多行详情。
+    var detailLines: [String] {
+        var lines: [String] = []
+        lines.append("上次网页端载入：\(ok ? "成功" : "失败")" + (module.isEmpty ? "" : "（模块形态 \(module)）"))
+        if !error.isEmpty { lines.append("失败原因：\(error)") }
+        if !needs.isEmpty { lines.append("缺少的客户端服务：\(needs.joined(separator: "、"))") }
+        if !exports.isEmpty { lines.append("模块导出：\(exports.joined(separator: ", "))") }
+        if views.isEmpty {
+            lines.append("注册视图：0 个")
+        } else {
+            lines.append("注册视图 \(views.count) 个：")
+            for v in views {
+                if v.openable {
+                    lines.append("  · \(v.id)（\(v.kindLabel)：\(v.title)）可打开")
+                } else {
+                    lines.append("  · \(v.id)（\(v.kindLabel)：\(v.title)）不可独立渲染 — \(v.reason)")
+                }
+            }
+        }
+        if !activeView.isEmpty { lines.append("当前显示：\(activeView)") }
+        if !viewError.isEmpty { lines.append("视图错误：\(viewError)") }
+        if !notes.isEmpty { lines.append("备注：" + notes.joined(separator: "；")) }
+        lines.append("时间：\(DSHWebLoadOutcome.stamp.string(from: at))")
+        return lines
+    }
+
+    private static let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+}
+
+/// 一次打开请求（也当作 SwiftUI fullScreenCover 的 item）。
+struct DSHWebRequest: Identifiable, Equatable {
+    var id = UUID()
+    var pluginID: String
+    var viewID: String?
+}
+
+// MARK: - 已安装插件登记（非隔离，工具清单 specs 也要用）
+
+/// 只从 Documents/dsh 读：status.json（宿主扫描结果）+ disabled.json（开关）+ 插件目录里的真实文件。
+/// 这里不做任何代码执行，只做路径/后缀/大小校验。
+enum DSHWebRegistry {
+    static let maxSourceBytes = 4 * 1024 * 1024
+    static let allowedExtensions: Set<String> = ["js", "mjs", "cjs"]
+
+    static var docs: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+    static var dshRoot: URL { docs.appendingPathComponent("dsh", isDirectory: true) }
+    static var pluginsDir: URL { dshRoot.appendingPathComponent("plugins", isDirectory: true) }
+    static var statusFile: URL { dshRoot.appendingPathComponent("status.json") }
+    static var disabledFile: URL { dshRoot.appendingPathComponent("disabled.json") }
+
+    static func readDisabled() -> Set<String> {
+        guard let d = try? Data(contentsOf: disabledFile),
+              let arr = try? JSONSerialization.jsonObject(with: d) as? [String] else { return [] }
+        return Set(arr)
+    }
+
+    private static func realPath(_ url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// 已安装且启用、带网页入口的插件（按目录名排序）。
+    static func installed() -> [DSHWebPlugin] {
+        let fm = FileManager.default
+        guard let data = try? Data(contentsOf: statusFile),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = obj["plugins"] as? [[String: Any]] else { return [] }
+
+        let disabled = readDisabled()
+        let rootReal = realPath(pluginsDir)
+        var out: [DSHWebPlugin] = []
+
+        for p in raw {
+            guard let name = p["name"] as? String, !name.isEmpty else { continue }
+            let packageName = (p["packageName"] as? String) ?? name
+            let state = (p["state"] as? String) ?? ""
+            if state == "disabled" { continue }
+            if disabled.contains(name) || disabled.contains(packageName) { continue }
+            guard (p["hasClient"] as? Bool) == true else { continue }
+
+            let platform = (p["clientPlatform"] as? String) ?? ""
+            if !platform.isEmpty && platform != "web" { continue }
+
+            let entry = ((p["clientEntry"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            guard !entry.isEmpty, !entry.hasPrefix("/") else { continue }
+
+            let dirString = (p["dir"] as? String) ?? ""
+            guard !dirString.isEmpty else { continue }
+            let dirURL = URL(fileURLWithPath: dirString)
+            let dirReal = realPath(dirURL)
+            // 包根必须在 Documents/dsh/plugins 里面（status.json 被改过也不认）
+            guard dirReal.hasPrefix(rootReal + "/") else { continue }
+
+            let candidate = dirURL.appendingPathComponent(entry).standardizedFileURL
+            let entryReal = realPath(candidate)
+            let inside = entryReal.hasPrefix(dirReal + "/") && allowedExtensions.contains(candidate.pathExtension.lowercased())
+            var exists = false
+            if inside,
+               let values = try? URL(fileURLWithPath: entryReal).resourceValues(forKeys: [.isRegularFileKey]),
+               values.isRegularFile == true {
+                exists = fm.fileExists(atPath: entryReal)
+            }
+
+            out.append(DSHWebPlugin(
+                id: name,
+                packageName: packageName,
+                title: (p["title"] as? String) ?? "",
+                version: (p["version"] as? String) ?? "",
+                hostState: state,
+                hostReason: (p["reason"] as? String) ?? "",
+                clientEntry: entry,
+                entryPath: entryReal,
+                entryExists: exists,
+                clientPlatform: platform.isEmpty ? "web" : platform,
+                dirPath: dirReal,
+                homepage: (p["homepage"] as? String) ?? ""))
+        }
+        return out.sorted { $0.id < $1.id }
+    }
+
+    static func lookup(_ id: String) -> DSHWebPlugin? {
+        let key = id.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty else { return nil }
+        return installed().first { $0.id == key || $0.packageName == key }
+    }
+
+    /// 读插件网页端源码（只有校验通过的已安装插件文件才读；不联网、不 eval）。
+    static func clientSource(_ p: DSHWebPlugin) -> (code: String, error: String?) {
+        let rootReal = realPath(pluginsDir)
+        let fileURL = URL(fileURLWithPath: p.entryPath)
+        let real = realPath(fileURL)
+        guard real.hasPrefix(rootReal + "/") else {
+            return ("", "网页入口 \(p.clientEntry) 不在 Documents/dsh/plugins 里，已拒绝读取")
+        }
+        let ext = fileURL.pathExtension.lowercased()
+        guard allowedExtensions.contains(ext) else {
+            return ("", "网页入口后缀 .\(ext) 不是 JS 文件，已拒绝读取")
+        }
+        guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize else {
+            return ("", "读不到网页入口文件：\(p.clientEntry)")
+        }
+        guard size > 0 else { return ("", "网页入口文件是空的：\(p.clientEntry)") }
+        guard size <= maxSourceBytes else {
+            return ("", "网页入口文件 \(size) 字节，超过 \(maxSourceBytes) 字节上限，已拒绝载入")
+        }
+        guard let data = try? Data(contentsOf: fileURL) else {
+            return ("", "读取网页入口文件失败：\(p.clientEntry)")
+        }
+        guard let code = String(data: data, encoding: .utf8) else {
+            return ("", "网页入口文件不是 UTF-8 文本：\(p.clientEntry)")
+        }
+        return (code, nil)
+    }
+}
+
+// MARK: - 运行时资源 scheme
+
+/// 只服务 App 包里的 Resources/plugin-runtime 白名单文件（lumo-plugin-page://app/…）。
+/// 插件代码不走这里：由 Swift 读完校验后经 callAsyncJavaScript 传进页面。
+/// 插件想 fetch 自己的宿主 HTTP 路由（真实 DSH 的 webServer）时，这里会回一个说清原因的 501，
+/// 让插件自己把失败显示出来，而不是假装有路由。
+final class DSHWebRuntimeScheme: NSObject, WKURLSchemeHandler {
+    static let scheme = "lumo-plugin-page"
+    static let host = "app"
+    private static let files: [String: String] = [
+        "index.html": "text/html; charset=utf-8",
+        "runtime.js": "application/javascript; charset=utf-8",
+        "react.js": "application/javascript; charset=utf-8",
+        "react-dom.js": "application/javascript; charset=utf-8",
+        "primitives.js": "application/javascript; charset=utf-8"
+    ]
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url else {
+            task.didFailWithError(NSError(domain: "DSHWebRuntimeScheme", code: -1))
+            return
+        }
+        var name = url.path
+        while name.hasPrefix("/") { name.removeFirst() }
+        if name.isEmpty { name = "index.html" }
+
+        guard url.host == Self.host else {
+            respond(task, url: url, status: 404, mime: "text/plain; charset=utf-8", body: Data("404".utf8))
+            return
+        }
+
+        guard let mime = Self.files[name] else {
+            let payload: [String: Any] = [
+                "ok": false,
+                "error": "Lumo 的网页端没有宿主 HTTP 路由（DSH 的 webServer 服务）：\(url.path) 不提供"
+            ]
+            let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+            respond(task, url: url, status: 501, mime: "application/json; charset=utf-8", body: body)
+            return
+        }
+
+        guard let root = Bundle.main.url(forResource: "plugin-runtime", withExtension: nil),
+              let data = try? Data(contentsOf: root.appendingPathComponent(name)) else {
+            respond(task, url: url, status: 404, mime: "text/plain; charset=utf-8",
+                    body: Data("404 plugin-runtime/\(name)".utf8))
+            return
+        }
+        respond(task, url: url, status: 200, mime: mime, body: data)
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+
+    private func respond(_ task: WKURLSchemeTask, url: URL, status: Int, mime: String, body: Data) {
+        let headers = [
+            "Content-Type": mime,
+            "Content-Length": "\(body.count)",
+            "Cache-Control": "no-store"
+        ]
+        guard let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) else {
+            task.didFailWithError(NSError(domain: "DSHWebRuntimeScheme", code: 500))
+            return
+        }
+        task.didReceive(resp)
+        task.didReceive(body)
+        task.didFinish()
+    }
+}
+
+// MARK: - 消息代理（避免 WKUserContentController 强引用桥）
+
+private final class DSHWebScriptHandler: NSObject, WKScriptMessageHandler {
+    weak var target: DSHWebBridge?
+    init(_ target: DSHWebBridge) { self.target = target }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let body = message.body
+        Task { @MainActor in target?.onMessage(body) }
+    }
+}
+
+// MARK: - 桥
+
+/// DSH 网页端插件桥：在 WKWebView 里真实载入已安装且启用的插件的浏览器半侧，
+/// 收集它注册的界面（页面 / 侧栏标签页 / 插槽），让 App 和 AI 能把页面调起、读到真实的状态与失败原因。
+///
+/// 边界（不伪造能力）：
+///   - 只打开 Documents/dsh/status.json 里已安装、没被关闭、带 web 入口的插件；
+///   - 只提供 slots / sidebarRight / sidebarRightTabs 三个客户端服务，别的按 Cordis 语义报错；
+///   - 模型只能传插件 ID / 视图 ID，永远不能传 JS 代码；也没有任何「执行脚本」的工具；
+///   - 页面只加载本地 Resources/plugin-runtime，不拉任何远程脚本。
+@MainActor
+final class DSHWebBridge: NSObject, ObservableObject {
+    static let shared = DSHWebBridge()
+
+    // MARK: 工具清单（nonisolated：Tools.swift 在非隔离上下文读它）
+
+    /// 工具名一律以 `dsh_web_` 开头。没有任何已安装启用的网页端插件时返回空数组（不占模型的工具位）。
+    nonisolated static var specs: [ToolSpec] {
+        guard !DSHWebRegistry.installed().isEmpty else { return [] }
+        return [
+            ToolSpec(name: "dsh_web_list",
+                     description: "[DSH 网页端] 列出本机已安装且启用的 DSH 网页端插件（ID、版本、宿主半侧状态、网页入口、上次在本机网页端载入的结果）。要打开哪个插件前先用它确认 ID。",
+                     parameters: [:],
+                     required: []),
+            ToolSpec(name: "dsh_web_open",
+                     description: "[DSH 网页端] 在 App 的网页视图里真实载入并调起一个已安装且启用的 DSH 插件的网页界面（它自己的浏览器代码，注册右侧栏标签页/页面组件）。只接受 dsh_web_list 里的插件 ID 和它注册的视图 ID，不接受任何 JS 代码或脚本。",
+                     parameters: [
+                        "plugin": ["type": "string", "description": "插件 ID（dsh_web_list 里的 ID）"],
+                        "view": ["type": "string", "description": "可选：视图 ID（如 tab:plan-note 或 page）。不填时：只有一个可打开视图会自动打开，否则列出可选视图"]
+                     ],
+                     required: ["plugin"]),
+            ToolSpec(name: "dsh_web_status",
+                     description: "[DSH 网页端] 读 DSH 网页端插件的真实状态和失败反馈：上次载入是否成功、模块形态、注册了哪些视图（可打开 / 不可独立渲染的原因）、缺哪些客户端服务、网页端报出的渲染错误。",
+                     parameters: [
+                        "plugin": ["type": "string", "description": "可选：插件 ID。不填则返回当前打开页面和全部插件的概览"]
+                     ],
+                     required: []),
+            ToolSpec(name: "dsh_web_close",
+                     description: "[DSH 网页端] 关闭当前打开的 DSH 网页端插件页面。",
+                     parameters: [:],
+                     required: [])
+        ]
+    }
+
+    // MARK: 发布状态
+
+    /// 是否正在展示网页端页面（由 DSHWebPresenter 绑定）
+    @Published var isPresented = false
+    /// 当前 / 待打开的请求
+    @Published var request: DSHWebRequest?
+    /// 正在载入插件
+    @Published var loading = false
+    /// 网页运行时（Resources/plugin-runtime）是否已就绪
+    @Published var runtimeReady = false
+    /// 运行时自身的错误（资源缺失等）
+    @Published var pageError: String?
+    /// 当前页面的载入结果
+    @Published var current: DSHWebLoadOutcome?
+    /// 每个插件上次的真实载入结果
+    @Published var outcomes: [String: DSHWebLoadOutcome] = [:]
+    /// 网页端最新一条反馈（渲染错误等）
+    @Published var stageText = ""
+    /// 桥日志
+    @Published var logs: [String] = []
+
+    // MARK: 私有
+
+    private var webView: WKWebView?
+    private var pageLoaded = false
+    private var waiters: [UUID: [CheckedContinuation<DSHWebLoadOutcome?, Never>]] = [:]
+    private var buffered: [UUID: DSHWebLoadOutcome] = [:]
+
+    override init() {
+        super.init()
+    }
+
+    // MARK: WebView
+
+    /// 只创建一次；`DSHWebContainerView` / `PluginPageView` 复用它。
+    func attachWebView() -> WKWebView {
+        if let webView { return webView }
+        let cfg = WKWebViewConfiguration()
+        cfg.setURLSchemeHandler(DSHWebRuntimeScheme(), forURLScheme: DSHWebRuntimeScheme.scheme)
+        cfg.websiteDataStore = .nonPersistent()
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+        cfg.allowsInlineMediaPlayback = true
+        let controller = WKUserContentController()
+        controller.add(DSHWebScriptHandler(self), name: "dsh")
+        cfg.userContentController = controller
+
+        let w = WKWebView(frame: .zero, configuration: cfg)
+        w.navigationDelegate = self
+        w.uiDelegate = self
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.allowsBackForwardNavigationGestures = false
+        webView = w
+        runtimeReady = false
+        pageLoaded = false
+        pageError = nil
+        return w
+    }
+
+    func detachWebView(_ w: WKWebView) {
+        guard webView === w else { return }
+        // 实例留着复用（重新上屏不用重载 React），但下次要重新确认运行时是否还活着
+        runtimeReady = false
+        pageLoaded = false
+    }
+
+    /// 确保 Resources/plugin-runtime 的页面已经跑起来。返回错误文本或 nil。
+    private func ensureRuntime() async -> String? {
+        // 全屏页刚出现时 makeUIView 可能还没跑：等它把 WKWebView 挂上来
+        if webView == nil {
+            for _ in 0..<30 {
+                if webView != nil { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+        }
+        guard let web = webView else { return "网页端还没挂载（界面没挂上 DSHWebPresenter？）" }
+        if runtimeReady { return nil }
+        if !pageLoaded {
+            guard let url = URL(string: "\(DSHWebRuntimeScheme.scheme)://\(DSHWebRuntimeScheme.host)/index.html") else {
+                return "网页运行时地址无效"
+            }
+            pageLoaded = true
+            pageError = nil
+            web.load(URLRequest(url: url))
+        }
+        for _ in 0..<120 {
+            if runtimeReady { return nil }
+            if let err = pageError {
+                pageLoaded = false
+                return "网页运行时载入失败：\(err)"
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        pageLoaded = false
+        return "网页运行时 12 秒内没有就绪（Resources/plugin-runtime 里的文件是否打进 App？）"
+    }
+
+    // MARK: 消息
+
+    /// 只认固定的几种消息类型；未知类型一律忽略，绝不把消息内容当代码求值。
+    func onMessage(_ body: Any) {
+        guard let d = body as? [String: Any], let type = d["type"] as? String else { return }
+        let text = String(((d["text"] as? String) ?? "").prefix(2000))
+        switch type {
+        case "ready":
+            runtimeReady = true
+            pageError = nil
+            append("网页运行时已就绪（v\(text)）")
+        case "log":
+            if !text.isEmpty { append("web: \(text)") }
+        case "error":
+            pageError = text.isEmpty ? "网页运行时报告了错误" : text
+            runtimeReady = false
+            stageText = pageError ?? ""
+            append("网页运行时错误：\(text)")
+        case "module_error":
+            stageText = text
+            append("插件错误：\(text)")
+        case "view_error":
+            stageText = text
+            if text.isEmpty { stageText = "页面渲染出错" }
+            if current != nil { current?.viewError = stageText }
+            append("渲染错误：\(text)")
+        case "view_opened":
+            stageText = ""
+            append("已调起视图 \(text)")
+        case "view_closed":
+            append("已关闭视图")
+        case "open_tab":
+            append("插件请求打开侧栏标签 \(text)")
+        default:
+            break
+        }
+    }
+
+    // MARK: 打开 / 调起
+
+    /// 用户侧发起的打开（不等待结果）。
+    func requestOpen(pluginID: String, viewID: String?) {
+        stageText = ""
+        request = DSHWebRequest(pluginID: pluginID, viewID: viewID)
+        isPresented = true
+    }
+
+    /// 供 AI 工具用的打开：会等到真实的载入结果（或超时返回 nil）。
+    func begin(pluginID: String, viewID: String?) async -> DSHWebLoadOutcome? {
+        let req = DSHWebRequest(pluginID: pluginID, viewID: viewID)
+        stageText = ""
+        request = req
+        isPresented = true
+        return await waitOutcome(id: req.id, timeout: 20)
+    }
+
+    private func waitOutcome(id: UUID, timeout: TimeInterval) async -> DSHWebLoadOutcome? {
+        let timer = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.resume(id, nil)
+        }
+        let outcome = await withCheckedContinuation { (c: CheckedContinuation<DSHWebLoadOutcome?, Never>) in
+            if let ready = buffered.removeValue(forKey: id) {
+                c.resume(returning: ready)
+            } else {
+                waiters[id, default: []].append(c)
+            }
+        }
+        timer.cancel()
+        return outcome
+    }
+
+    private func resume(_ id: UUID, _ outcome: DSHWebLoadOutcome?) {
+        let list = waiters.removeValue(forKey: id) ?? []
+        if list.isEmpty {
+            if let outcome {
+                buffered[id] = outcome
+                if buffered.count > 8 { buffered.removeAll() }
+            }
+            return
+        }
+        for c in list { c.resume(returning: outcome) }
+    }
+
+    private func resumeAll(_ outcome: DSHWebLoadOutcome?) {
+        let all = waiters
+        waiters.removeAll()
+        for (_, list) in all {
+            for c in list { c.resume(returning: outcome) }
+        }
+        buffered.removeAll()
+    }
+
+    /// 关闭页面（用户点关闭或 dsh_web_close）。
+    func dismiss() {
+        isPresented = false
+        request = nil
+        resumeAll(nil)
+    }
+
+    /// 页面出现后载入 request 指定的插件。
+    func loadCurrent() async {
+        guard let req = request else { return }
+        let key = req.pluginID.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty else {
+            finish(req, DSHWebLoadOutcome.failure("", "", "没有指定插件 ID"))
+            return
+        }
+        guard let plugin = DSHWebRegistry.lookup(key) else {
+            finish(req, DSHWebLoadOutcome.failure(key, key,
+                "\(key) 不是已安装且启用的 DSH 网页端插件（只有 Documents/dsh/plugins 里已安装、未被关闭、带 web 入口的插件能打开；用 dsh_web_list 看清单）"))
+            return
+        }
+        loading = true
+        stageText = ""
+        defer { loading = false }
+
+        if let err = await ensureRuntime() {
+            finish(req, DSHWebLoadOutcome.failure(plugin.id, plugin.displayName, err))
+            return
+        }
+        guard plugin.entryExists else {
+            finish(req, DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
+                "网页入口文件不存在或不在插件目录里：\(plugin.clientEntry)"))
+            return
+        }
+        let src = DSHWebRegistry.clientSource(plugin)
+        if let err = src.error {
+            finish(req, DSHWebLoadOutcome.failure(plugin.id, plugin.displayName, err))
+            return
+        }
+        guard let web = webView else {
+            finish(req, DSHWebLoadOutcome.failure(plugin.id, plugin.displayName, "网页端还没挂载"))
+            return
+        }
+
+        let body = "return await window.DSHWeb.openPlugin({ id: id, title: title, entry: entry, source: source, view: view });"
+        let args: [String: Any] = [
+            "id": plugin.id,
+            "title": plugin.displayName,
+            "entry": plugin.clientEntry,
+            "source": src.code,
+            "view": req.viewID ?? ""
+        ]
+        do {
+            let value = try await web.callAsyncJavaScript(body, arguments: args, in: nil, in: .page)
+            let json = (value as? String) ?? ""
+            let outcome = Self.parse(json, plugin: plugin)
+            finish(req, outcome)
+        } catch {
+            finish(req, DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
+                "网页端执行插件代码失败：\(error.localizedDescription)"))
+        }
+    }
+
+    /// 重新载入当前插件（用户的刷新按钮）。
+    func reload() async {
+        guard request != nil else { return }
+        await loadCurrent()
+    }
+
+    /// 调起插件已注册的一个视图（标签页正文 / 页面组件）。
+    @discardableResult
+    func openView(_ viewID: String) async -> String {
+        guard runtimeReady, let web = webView else { return "error: 网页运行时没就绪" }
+        do {
+            let value = try await web.callAsyncJavaScript("return window.DSHWeb.openView(id);",
+                                                          arguments: ["id": viewID], in: nil, in: .page)
+            let json = (value as? String) ?? ""
+            if let d = Self.jsonObject(json) {
+                let ok = (d["ok"] as? Bool) ?? false
+                if ok {
+                    stageText = ""
+                    let id = (d["view"] as? String) ?? viewID
+                    if current != nil { current?.activeView = id }
+                    if let pid = current?.pluginID, current != nil { outcomes[pid] = current }
+                    append("已调起视图 \(id)")
+                    return "已调起视图 \(id)"
+                }
+                let err = (d["error"] as? String) ?? "调起视图失败"
+                stageText = err
+                append("调起视图失败：\(err)")
+                return "error: \(err)"
+            }
+            return "error: 视图调用没有返回结果"
+        } catch {
+            return "error: 视图调用失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 只关掉页面里的视图，不关闭整个页面。
+    func closeView() async {
+        guard runtimeReady, let web = webView else { return }
+        _ = try? await web.callAsyncJavaScript("return window.DSHWeb.closeView();", arguments: [:], in: nil, in: .page)
+        if current != nil { current?.activeView = "" }
+    }
+
+    private func finish(_ req: DSHWebRequest, _ outcome: DSHWebLoadOutcome) {
+        current = outcome
+        if !outcome.pluginID.isEmpty { outcomes[outcome.pluginID] = outcome }
+        if !req.pluginID.isEmpty && outcome.pluginID != req.pluginID { outcomes[req.pluginID] = outcome }
+        if !outcome.error.isEmpty {
+            stageText = outcome.error
+        } else if !outcome.viewError.isEmpty {
+            stageText = outcome.viewError
+        }
+        append("[\(outcome.pluginID)] " + (outcome.ok ? "网页端载入成功：注册视图 \(outcome.views.count) 个" : "网页端载入失败：\(outcome.error)"))
+        resume(req.id, outcome)
+    }
+
+    private func append(_ line: String) {
+        logs.append(line)
+        if logs.count > 300 { logs.removeFirst(logs.count - 300) }
+    }
+
+    // MARK: 解析网页端返回值
+
+    nonisolated static func jsonObject(_ json: String) -> [String: Any]? {
+        guard let d = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    nonisolated static func parse(_ json: String, plugin: DSHWebPlugin) -> DSHWebLoadOutcome {
+        guard let d = jsonObject(json) else {
+            return DSHWebLoadOutcome.failure(plugin.id, plugin.displayName,
+                "网页运行时没有返回可解析的结果（\(json.isEmpty ? "空" : String(json.prefix(120)))）")
+        }
+        let ok = (d["ok"] as? Bool) ?? false
+        let rawViews = (d["views"] as? [[String: Any]]) ?? []
+        let views: [DSHWebViewInfo] = rawViews.compactMap { v in
+            guard let id = v["id"] as? String, !id.isEmpty else { return nil }
+            return DSHWebViewInfo(id: id,
+                                  kind: (v["kind"] as? String) ?? "",
+                                  title: (v["title"] as? String) ?? id,
+                                  openable: (v["openable"] as? Bool) ?? false,
+                                  reason: (v["reason"] as? String) ?? "")
+        }
+        var out = DSHWebLoadOutcome(
+            ok: ok,
+            pluginID: plugin.id,
+            title: plugin.displayName,
+            module: (d["module"] as? String) ?? "",
+            views: views,
+            notes: (d["notes"] as? [String]) ?? [],
+            exports: (d["exports"] as? [String]) ?? [],
+            needs: (d["needs"] as? [String]) ?? [],
+            error: (d["error"] as? String) ?? "",
+            viewError: (d["viewError"] as? String) ?? "",
+            activeView: (d["activeView"] as? String) ?? "",
+            at: Date())
+        if !ok && out.error.isEmpty { out.error = "插件网页端没有给出原因的失败" }
+        if ok, let stack = d["stack"] as? String, !stack.isEmpty {
+            out.notes.append("堆栈：" + String(stack.prefix(300)))
+        }
+        return out
+    }
+
+    // MARK: 工具调用（AI 调用桥）
+
+    /// 模型调用。只接受插件 ID / 视图 ID，不接受代码；未知工具名直接报错。
+    func call(_ name: String, args: [String: Any]) async -> String {
+        let bare = name.hasPrefix("dsh_web_") ? String(name.dropFirst(8)) : name
+        switch bare {
+        case "list":
+            return listText()
+
+        case "open":
+            let pid = ((args["plugin"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            guard !pid.isEmpty else {
+                return "error: 缺少 plugin 参数。先用 dsh_web_list 拿到插件 ID。"
+            }
+            guard let plugin = DSHWebRegistry.lookup(pid) else {
+                return "error: \(pid) 不是已安装且启用的 DSH 网页端插件。用 dsh_web_list 看能打开哪些。"
+            }
+            guard plugin.entryExists else {
+                return "error: 插件 \(plugin.id) 声明了网页入口 \(plugin.clientEntry)，但文件不存在或不在插件目录里，不能打开。"
+            }
+            let viewArg = ((args["view"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            guard let outcome = await begin(pluginID: plugin.id, viewID: viewArg.isEmpty ? nil : viewArg) else {
+                return "error: 已请求打开 \(plugin.id)，但 20 秒内网页端没有给出结果（界面没挂上 DSHWebPresenter，或网页运行时没就绪）。当前反馈：\(stageText.isEmpty ? "无" : stageText)"
+            }
+            return openText(outcome)
+
+        case "status":
+            let pid = ((args["plugin"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
+            return statusText(pluginID: pid.isEmpty ? nil : pid)
+
+        case "close":
+            dismiss()
+            return "已关闭 DSH 网页端插件页面。"
+
+        default:
+            return "error: 未知工具 \(name)。可用：dsh_web_list、dsh_web_open、dsh_web_status、dsh_web_close。"
+        }
+    }
+
+    private func listText() -> String {
+        let plugins = DSHWebRegistry.installed()
+        guard !plugins.isEmpty else {
+            return "本机没有已安装且启用的 DSH 网页端插件。请先在「设置 → 插件 → DSH 插件市场」安装，再到「DSH 宿主」启动或刷新一次；被关闭（disabled.json）或只带宿主半侧工具的插件不会出现在这里。"
+        }
+        var lines: [String] = ["已安装且启用的 DSH 网页端插件 \(plugins.count) 个（Documents/dsh/plugins）："]
+        for (i, p) in plugins.enumerated() {
+            var line = "\(i + 1). \(p.id)"
+            if !p.version.isEmpty { line += " v\(p.version)" }
+            line += " — \(p.displayName)"
+            line += " · 宿主半侧：\(p.hostLabel)"
+            line += " · 网页入口：\(p.clientEntry)"
+            if !p.entryExists { line += "（文件缺失，打不开）" }
+            if let o = outcomes[p.id] { line += " · 上次网页端：\(o.shortState)" }
+            lines.append(line)
+            if let o = outcomes[p.id], !o.ok {
+                lines.append("   原因：\(o.error)")
+            }
+            if let o = outcomes[p.id], o.ok, !o.views.isEmpty {
+                let viewList = o.views.map { v in v.id + (v.openable ? "" : "（不可独立渲染）") }.joined(separator: "、")
+                lines.append("   注册视图：\(viewList)")
+            }
+        }
+        lines.append("调起：dsh_web_open {plugin: <上面的 ID>[, view: <视图 ID>]}。只接受这些已安装启用的插件和它们自己注册的视图，不能执行任意 JS。")
+        return lines.joined(separator: "\n")
+    }
+
+    private func openText(_ outcome: DSHWebLoadOutcome) -> String {
+        if !outcome.ok {
+            var s = "error: DSH 网页端插件 \(outcome.pluginID) 没能载入：\(outcome.error)"
+            if !outcome.needs.isEmpty { s += "\n缺少的客户端服务：\(outcome.needs.joined(separator: "、"))" }
+            if !outcome.notes.isEmpty { s += "\n备注：\n" + outcome.notes.map { "· " + $0 }.joined(separator: "\n") }
+            return s
+        }
+        var lines: [String] = ["已在 App 里真实载入并打开 DSH 网页端插件 \(outcome.title)（\(outcome.pluginID)）。"]
+        if !outcome.module.isEmpty {
+            lines.append("模块形态：\(outcome.module)" + (outcome.exports.isEmpty ? "" : "，导出 \(outcome.exports.joined(separator: ", "))"))
+        }
+        if !outcome.activeView.isEmpty {
+            lines.append("当前显示：\(outcome.activeView)")
+        } else if outcome.views.isEmpty {
+            lines.append("这个插件没有注册可显示的界面。")
+        } else {
+            lines.append("可调起的视图：")
+            for v in outcome.views {
+                if v.openable {
+                    lines.append("  · \(v.id)（\(v.kindLabel)：\(v.title)）")
+                } else {
+                    lines.append("  · \(v.id)（\(v.kindLabel)：\(v.title)）不可独立渲染 — \(v.reason)")
+                }
+            }
+            lines.append("用 dsh_web_open 传 view 参数可以调起其中一个。")
+        }
+        if !outcome.viewError.isEmpty { lines.append("视图错误：\(outcome.viewError)") }
+        if !outcome.notes.isEmpty { lines.append("备注：" + outcome.notes.joined(separator: "；")) }
+        lines.append("用 dsh_web_status 可读网页端最新反馈（渲染错误等）。")
+        return lines.joined(separator: "\n")
+    }
+
+    private func statusText(pluginID: String?) -> String {
+        if let pid = pluginID {
+            guard let p = DSHWebRegistry.lookup(pid) else {
+                return "error: \(pid) 不是已安装且启用的 DSH 网页端插件。用 dsh_web_list 看清单。"
+            }
+            var lines = ["\(p.id)" + (p.version.isEmpty ? "" : " v\(p.version)") + " — \(p.displayName)",
+                         "安装目录：\(p.dirPath)",
+                         "宿主半侧：\(p.hostLabel)" + (p.hostReason.isEmpty ? "" : " — \(p.hostReason)"),
+                         "网页入口：\(p.clientEntry)（\(p.entryExists ? "存在" : "文件缺失")）",
+                         "网页客户端平台：\(p.clientPlatform)"]
+            if let o = outcomes[p.id] {
+                lines.append(contentsOf: o.detailLines)
+            } else {
+                lines.append("网页端状态：还没在本机网页端载入过（打开一次后这里会有真实结果）。")
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        var lines: [String] = []
+        if let cur = current {
+            lines.append("当前页面：\(cur.pluginID)（\(cur.title)）" + (cur.activeView.isEmpty ? "" : "，显示 \(cur.activeView)"))
+            lines.append(contentsOf: cur.detailLines)
+        } else {
+            lines.append("当前没有打开 DSH 网页端页面。")
+        }
+        lines.append("网页运行时：\(runtimeReady ? "就绪" : "未就绪")" + (pageError.map { "（\($0)）" } ?? ""))
+        lines.append("最新反馈：\(stageText.isEmpty ? "无" : stageText)")
+        if !outcomes.isEmpty {
+            lines.append("各插件上次结果：")
+            for (id, o) in outcomes.sorted(by: { $0.key < $1.key }) {
+                lines.append("  · \(id)：\(o.shortState)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - 导航 / UI 代理
+
+extension DSHWebBridge: WKNavigationDelegate {
+    func webView(_ webView: WKWebView,
+                             decidePolicyFor navigationAction: WKNavigationAction,
+                             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        // 只允许本地运行时页面（lumo-plugin-page://app/…）；插件想跳转到网络地址一律拦住并记下来。
+        if url.scheme == DSHWebRuntimeScheme.scheme, url.host == DSHWebRuntimeScheme.host {
+            decisionHandler(.allow)
+            return
+        }
+        let target = url.absoluteString
+        decisionHandler(.cancel)
+        Task { @MainActor [weak self] in
+            self?.append("已阻止页面跳转：\(String(target.prefix(160)))")
+            self?.stageText = "已阻止插件页面跳转到外部地址：\(String(target.prefix(120)))"
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let message = error.localizedDescription
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.pageError == nil { self.pageError = message }
+            self.pageLoaded = false
+            self.runtimeReady = false
+            self.append("运行时页面载入失败：\(message)")
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let message = error.localizedDescription
+        Task { @MainActor [weak self] in
+            self?.append("运行时页面错误：\(message)")
+        }
+    }
+
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.runtimeReady = false
+            self.pageLoaded = false
+            self.stageText = "网页内容进程被系统回收，点刷新重新载入"
+            self.append("网页内容进程被回收")
+        }
+    }
+}
+
+extension DSHWebBridge: WKUIDelegate {
+    /// 插件里 window.open / target=_blank 一律不开新窗口。
+    func webView(_ webView: WKWebView,
+                             createWebViewWith configuration: WKWebViewConfiguration,
+                             for navigationAction: WKNavigationAction,
+                             windowFeatures: WKWindowFeatures) -> WKWebView? {
+        Task { @MainActor [weak self] in
+            self?.append("已忽略插件的新窗口请求")
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView,
+                             runJavaScriptAlertPanelWithMessage message: String,
+                             initiatedByFrame frame: WKFrameInfo,
+                             completionHandler: @escaping () -> Void) {
+        Task { @MainActor [weak self] in
+            self?.append("插件 alert：\(String(message.prefix(200)))")
+        }
+        completionHandler()
+    }
+
+    func webView(_ webView: WKWebView,
+                             runJavaScriptConfirmPanelWithMessage message: String,
+                             initiatedByFrame frame: WKFrameInfo,
+                             completionHandler: @escaping (Bool) -> Void) {
+        Task { @MainActor [weak self] in
+            self?.append("已拒绝插件的 confirm：\(String(message.prefix(120)))")
+        }
+        completionHandler(false)
+    }
+}
+
+// MARK: - 容器视图
+
+/// 把桥里那个唯一的 WKWebView 上屏。页面出现后由 DSHWebScreen 调 loadCurrent()。
+struct DSHWebContainerView: UIViewRepresentable {
+    @ObservedObject private var bridge = DSHWebBridge.shared
+
+    func makeUIView(context: Context) -> WKWebView {
+        DSHWebBridge.shared.attachWebView()
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
+        DSHWebBridge.shared.detachWebView(uiView)
+    }
+}

@@ -106,7 +106,7 @@ struct SubDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 LabeledContent("状态", value: task.state.rawValue)
-                LabeledContent("轮数上限", value: "\(task.maxRounds)")
+                LabeledContent("轮数上限", value: ToolRounds.label(task.maxRounds))
                 LabeledContent("耗时", value: String(format: "%.1fs", task.elapsed))
                 if !task.allowedTools.isEmpty {
                     LabeledContent("工具", value: task.allowedTools.joined(separator: ", "))

@@ -18,7 +18,7 @@ struct SubTask: Identifiable {
     var allowedTools: [String] = []
     /// 独立 provider，nil 表示继承主会话
     var providerID: UUID?
-    var maxRounds: Int = 6
+    var maxRounds: Int = ToolRounds.configured
     /// 子 agent 自己的思考强度（nil = 沿用 provider 设置）
     var reasoningEffort: String? = nil
     /// 子 agent 自己的思考预算 tokens（Anthropic / Gemini）
@@ -131,8 +131,8 @@ final class SubAgentPool: ObservableObject {
 
         // 筛工具：子 agent 不能递归派发，也不能弹窗阻塞主界面
         let forbidden: Set<String> = ["spawn_subagent", "ask_user",
-                                      "subagent_wait", "subagent_list"]
-        let base = ToolRunner.specs.filter { !forbidden.contains($0.name) }
+                                      "subagent_wait", "subagent_list", "install_app", "share_file", "ai_say"]
+        let base = ToolRunner.modelSpecs.filter { !forbidden.contains($0.name) && !$0.name.hasPrefix("dsh_web_") }
         let specs: [ToolSpec] = task.allowedTools.isEmpty
             ? base
             : base.filter { task.allowedTools.contains($0.name) }
@@ -147,12 +147,14 @@ final class SubAgentPool: ObservableObject {
         完成后用一句话总结你做了什么和结果。
         """
 
-        for _ in 0..<task.maxRounds {
+        var completed = 0
+        while !Task.isCancelled {
+            let active = ToolRounds.canCall(completed, limit: task.maxRounds) ? specs : []
             if tasks.first(where: { $0.id == id })?.state == .cancelled { return }
             do {
                 let reply = try await LLMService.shared.chat(
                     provider: sp, key: key, system: sys,
-                    messages: msgs, tools: specs)
+                    messages: msgs, tools: active)
 
                 if !reply.usage.isEmpty {
                     TokenStats.shared.record(UsageEntry(
@@ -175,9 +177,14 @@ final class SubAgentPool: ObservableObject {
                     return
                 }
 
+                if active.isEmpty {
+                    finish(id, .failed, "当前未提供工具，模型仍返回了工具调用")
+                    return
+                }
+                completed += 1
                 for tc in reply.toolCalls {
                     if tasks.first(where: { $0.id == id })?.state == .cancelled { return }
-                    let allowed = specs.contains { $0.name == tc.name }
+                    let allowed = active.contains { $0.name == tc.name }
                     let out = allowed
                         ? await ToolRunner.shared.run(name: tc.name, arguments: tc.arguments)
                         : "error: 工具 \(tc.name) 未授权给该子 agent"
@@ -190,7 +197,7 @@ final class SubAgentPool: ObservableObject {
                 return
             }
         }
-        finish(id, .done, "达到最大轮数 \(task.maxRounds)，已停止。")
+        finish(id, .cancelled, "已取消")
     }
 
     // MARK: 状态

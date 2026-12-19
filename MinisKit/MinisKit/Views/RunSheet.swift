@@ -7,23 +7,31 @@ struct RunTarget: Identifiable {
     var id: String { url.path }
 }
 
-/// 运行工作区文件：带参数输入、标准输入、可累积的日志输出
+/// 运行工作区文件。
+///
+/// `.py` 走 `PythonSession`（持续会话）：实时输出、随时输入、可中断长驻/死循环；
+/// `.js` `.sh` 等保持原来的一次性执行。
 @MainActor
 struct RunSheet: View {
     let file: URL
     let relPath: String
     @Environment(\.dismiss) private var dismiss
 
-    @State private var output = ""
+    @ObservedObject private var session = PythonSession.shared
+
+    @State private var output = ""          // 非 py 的输出
     @State private var args = ""
     @State private var stdin = ""
     @State private var showStdin = false
     @State private var running = false
     @State private var finished = false
+    @State private var notice = ""
+    @State private var started = false
 
     private var ext: String { file.pathExtension.lowercased() }
+    private var isPy: Bool { ext == "py" }
 
-    /// 程序里是否有 input()，有的话必须预填标准输入
+    /// 程序里是否有 input()，有的话提示可以预排队
     private var source: String {
         (try? String(contentsOf: file, encoding: .utf8)) ?? ""
     }
@@ -31,34 +39,94 @@ struct RunSheet: View {
         source.contains("input(") || source.contains("sys.stdin")
     }
 
+    private var busy: Bool { isPy ? session.isActive : running }
+
+    private var statusText: String {
+        if isPy {
+            switch session.phase {
+            case .idle:         return "待运行"
+            case .booting:      return "加载中"
+            case .ready:        return "就绪"
+            case .running:      return "运行中"
+            case .waitingInput: return "等待输入"
+            case .stopped:      return "已中断"
+            case .failed:       return "失败"
+            }
+        }
+        return running ? "运行中" : (finished ? "完成" : "待运行")
+    }
+
+    private var statusColor: Color {
+        if isPy {
+            switch session.phase {
+            case .running:      return .orange
+            case .waitingInput: return .blue
+            case .ready:        return .green
+            case .booting:      return .yellow
+            case .failed:       return .red
+            case .stopped:      return .secondary
+            case .idle:         return .secondary.opacity(0.4)
+            }
+        }
+        return running ? .orange : (finished ? .green : .secondary.opacity(0.4))
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 // 输出区
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(output.isEmpty ? "点右下角「运行」开始" : output)
-                                .font(.system(size: 12, design: .monospaced))
-                                .lineSpacing(3)
-                                .foregroundStyle(Color(red: 0.84, green: 0.88, blue: 0.92))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 16)
-                                .padding(.top, 14)
-                                .padding(.bottom, 20)
-                            Color.clear.frame(height: 1).id("end")
+                if isPy {
+                    PythonSessionOutput(
+                        session: session,
+                        placeholder: "点右下角「运行」开始。\n脚本里的 input() 会在下面等你输入，也可以先打字排队。"
+                    )
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(output.isEmpty ? "点右下角「运行」开始" : output)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .lineSpacing(3)
+                                    .foregroundStyle(Color(red: 0.84, green: 0.88, blue: 0.92))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 14)
+                                    .padding(.bottom, 20)
+                                Color.clear.frame(height: 1).id("end")
+                            }
                         }
-                    }
-                    .background(Color(red: 0.055, green: 0.063, blue: 0.086))
-                    .onChange(of: output) { _, _ in
-                        withAnimation { proxy.scrollTo("end", anchor: .bottom) }
+                        .background(Color(red: 0.055, green: 0.063, blue: 0.086))
+                        .onChange(of: output) { _, _ in
+                            withAnimation { proxy.scrollTo("end", anchor: .bottom) }
+                        }
                     }
                 }
 
-                // 参数 + 运行
+                if !notice.isEmpty {
+                    Text(notice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 6)
+                }
+
+                // Python 输入条：随时可打字，脚本没在等输入时自动排队
+                if isPy {
+                    PythonSessionInputBar(
+                        session: session,
+                        idleHint: needsInput
+                            ? "预排队：脚本到 input() 时自动喂进去"
+                            : "没检测到 input()，但也可以先打字排队"
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                }
+
+                // 参数 + 运行 / 停止
                 HStack(spacing: 10) {
-                    if ext == "py" {
+                    if isPy {
                         Button {
                             showStdin = true
                         } label: {
@@ -89,17 +157,32 @@ struct RunSheet: View {
                     .background(Color(.secondarySystemBackground),
                                 in: RoundedRectangle(cornerRadius: 10))
 
-                    Button {
-                        Task { await run() }
-                    } label: {
-                        Image(systemName: running ? "hourglass" : "play.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 36)
-                            .background(running ? Color.gray : Color.accentColor,
-                                        in: RoundedRectangle(cornerRadius: 10))
+                    if busy {
+                        // 中断：丢弃解释器所在的 WebView（死循环也停得掉）
+                        Button {
+                            session.stop()
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 36)
+                                .background(Color.red.opacity(0.85),
+                                            in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .accessibilityLabel("停止")
+                    } else {
+                        Button {
+                            Task { await run() }
+                        } label: {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 36)
+                                .background(Color.accentColor,
+                                            in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .disabled(ext == "html" || ext == "css" || ext == "md")
                     }
-                    .disabled(running || ext == "html" || ext == "css" || ext == "md")
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
@@ -112,25 +195,34 @@ struct RunSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(running ? Color.orange
-                                  : (finished ? Color.green : Color.secondary.opacity(0.4)))
+                            .fill(statusColor)
                             .frame(width: 6, height: 6)
-                        Text(running ? "运行中" : (finished ? "完成" : "待运行"))
+                        Text(statusText)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        if ext == "py" {
+                        if isPy {
                             Button {
                                 showStdin = true
                             } label: {
-                                Label("标准输入", systemImage: "keyboard")
+                                Label("预设输入（排队）", systemImage: "keyboard")
+                            }
+                            Button {
+                                session.clearOutput()
+                            } label: {
+                                Label("清空输出", systemImage: "eraser")
+                            }
+                            Button {
+                                session.reset()
+                            } label: {
+                                Label("重启解释器", systemImage: "arrow.triangle.2.circlepath")
                             }
                         }
                         Button {
-                            UIPasteboard.general.string = output
+                            UIPasteboard.general.string = isPy ? session.fullOutput : output
                         } label: {
                             Label("复制输出", systemImage: "doc.on.doc")
                         }
@@ -149,13 +241,19 @@ struct RunSheet: View {
             .sheet(isPresented: $showStdin) {
                 stdinSheet
             }
+            .onAppear {
+                if isPy { session.prewarm() }
+            }
             .task {
-                guard output.isEmpty else { return }
-                if needsInput && stdin.isEmpty {
-                    output = "这个程序会读取输入（input）。\n\n先在右上角菜单 →「标准输入」里按行填好，再点运行。\n否则 input() 会立刻读到结尾，程序就结束了。"
-                    return
+                guard !started else { return }
+                started = true
+                if isPy {
+                    // 已经有脚本在跑：直接看它的实时输出，别抢解释器
+                    if session.isActive { return }
+                    await runPy()
+                } else {
+                    await run()
                 }
-                await run()
             }
         }
     }
@@ -163,7 +261,7 @@ struct RunSheet: View {
     private var stdinSheet: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 10) {
-                Text("喂给 input() 的内容，按行读取")
+                Text("按行排进 input() 的输入队列：脚本要一行给一行，给完了会在输入条等你继续打。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 TextEditor(text: $stdin)
@@ -178,7 +276,7 @@ struct RunSheet: View {
                 Spacer(minLength: 0)
             }
             .padding(16)
-            .navigationTitle("标准输入")
+            .navigationTitle("预设输入（排队）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -190,10 +288,11 @@ struct RunSheet: View {
         .presentationDetents([.medium])
     }
 
+    // MARK: 运行
+
     private func run() async {
-        if ext == "py" && needsInput && stdin.isEmpty {
-            showStdin = true
-            output = "先填「标准输入」，然后点运行。"
+        if isPy {
+            await runPy()
             return
         }
         guard let code = try? String(contentsOf: file, encoding: .utf8) else {
@@ -208,9 +307,6 @@ struct RunSheet: View {
         var out = ""
 
         switch ext {
-        case "py":
-            out = await PythonRunner.shared.run(code, argv: argv, stdin: stdin)
-
         case "js":
             let payload: [String: Any] = ["code": code]
             let json = (try? JSONSerialization.data(withJSONObject: payload))
@@ -230,5 +326,25 @@ struct RunSheet: View {
         output = out.isEmpty ? "(无输出)" : out
         running = false
         finished = true
+    }
+
+    /// Python 文件：交给持续会话跑。输出走 `session.tail`，这里只负责把预设输入排进队列。
+    private func runPy() async {
+        guard let code = try? String(contentsOf: file, encoding: .utf8) else {
+            notice = "无法读取 \(file.lastPathComponent)"
+            return
+        }
+        if session.isActive {
+            notice = "另一个脚本还在运行（\(session.scriptName)），先点停止。"
+            return
+        }
+        notice = ""
+        if !stdin.isEmpty { session.enqueuePrefill(stdin) }
+        let argv = args.split(separator: " ").map(String.init)
+        let res = await session.run(code: code,
+                                    name: file.lastPathComponent,
+                                    argv: argv,
+                                    timeout: 0)
+        if res.hasPrefix("error: ") { notice = res }
     }
 }

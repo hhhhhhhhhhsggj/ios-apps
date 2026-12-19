@@ -175,9 +175,9 @@ struct DSHStatusView: View {
                 NavigationLink {
                     PluginPageScreen(installed: p)
                 } label: {
-                    Label("打开插件页面 · 兼容预览", systemImage: "safari")
+                    Label("打开插件网页端", systemImage: "safari")
                 }
-                Text("只运行你信任的客户端。依赖完整 DSH 网页服务的插件可能无法显示。")
+                Text("在 WKWebView 里真实载入这个插件的浏览器半侧（只提供 slots / sidebarRight / sidebarRightTabs 三个客户端服务）。只运行你信任的插件；缺服务或需要 DSH 会话数据的界面会写明原因。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
 

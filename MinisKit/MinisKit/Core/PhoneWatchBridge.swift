@@ -88,6 +88,7 @@ final class PhoneWatchBridge: NSObject, ObservableObject {
         let st = AppState.shared
 
         Task { @MainActor in
+            guard !st.busy, !st.isCodeConversation else { reply(["type":"reply", "error":"请在手机端返回空闲对话"]); return }
             let before = st.messages.count
             st.append(.user("（来自手表）" + text))
             st.busy = true

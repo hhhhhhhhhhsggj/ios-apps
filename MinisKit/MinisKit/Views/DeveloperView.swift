@@ -4,9 +4,7 @@ import SwiftUI
 @MainActor
 struct DeveloperView: View {
     @AppStorage("dev.noStream")       private var noStream = false
-    @AppStorage("dev.noTools")        private var noTools = false
     @AppStorage("dev.alwaysCompact")  private var alwaysCompact = false
-    @AppStorage("dev.singleRound")    private var singleRound = false
     @AppStorage("dev.temp")           private var temp = -1.0
     @AppStorage("dev.maxTokens")      private var maxTokens = 0
     @AppStorage("dev.systemOverride") private var systemOverride = ""
@@ -18,7 +16,6 @@ struct DeveloperView: View {
     @AppStorage("dev.noAnim")         private var noAnim = false
     @AppStorage("dev.appearance")     private var appearance = 0
     @AppStorage("dev.timeout")        private var timeout = 300
-    @AppStorage("dev.maxRounds")      private var maxRounds = 0
     @AppStorage("dev.simulateError")  private var simulateError = false
     @AppStorage("dev.logRequests")    private var logRequests = false
     @AppStorage("dev.editMode")        private var editMode = false
@@ -61,18 +58,11 @@ struct DeveloperView: View {
                     set: { timeout = Int($0) }
                 ), in: 30...600, step: 30)
 
-                HStack {
-                    Text("最大工具轮数")
-                    Spacer()
-                    TextField("默认 8", value: $maxRounds, format: .number)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 70)
-                }
+                ToolRoundPicker()
             } header: {
                 Text("运行时")
             } footer: {
-                Text("改这里会立刻生效；填 0 表示用默认值。")
+                Text("改这里会立刻生效；工具轮数选 0 表示禁用工具。")
             }
 
             Section {
@@ -119,9 +109,7 @@ struct DeveloperView: View {
 
             Section {
                 Toggle("禁用流式输出", isOn: $noStream)
-                Toggle("禁用工具调用", isOn: $noTools)
                 Toggle("每轮强制压缩上下文", isOn: $alwaysCompact)
-                Toggle("只跑一轮工具", isOn: $singleRound)
                 Toggle("记录原始请求", isOn: $showRaw)
             } header: {
                 Text("请求")
@@ -227,15 +215,13 @@ struct DeveloperView: View {
             Button("取消", role: .cancel) {}
             Button("重置", role: .destructive) {
                 noStream = false
-                noTools = false
                 alwaysCompact = false
-                singleRound = false
                 temp = -1
                 maxTokens = 0
                 systemOverride = ""
                 showRaw = false
                 UserDefaults.standard.removeObject(forKey: "pref.ctxTokens")
-                UserDefaults.standard.removeObject(forKey: "pref.maxRounds")
+                Prefs.shared.maxRounds = -1
                 msg = "已恢复默认"
             }
         } message: {
@@ -258,9 +244,8 @@ struct DeveloperView: View {
 
         ## 开关
         禁用流式: \(noStream)
-        禁用工具: \(noTools)
+        最大工具轮数: \(ToolRounds.label(Prefs.shared.maxRounds))
         强制压缩: \(alwaysCompact)
-        单轮工具: \(singleRound)
         温度覆盖: \(temp)
         最大输出: \(maxTokens)
         系统提示词覆盖: \(systemOverride.isEmpty ? "无" : "有（\(systemOverride.count) 字）")

@@ -1,0 +1,866 @@
+/* Lumo 的 DSH 网页端宿主运行时（跑在 WKWebView 里）。
+ *
+ * 依据（静态核对真实市场包 dsh-plan-note 0.1.2 / dsh-timekeeper 0.3.0 的 lib/client.js 与
+ * ccch1mneyyy/dsh-Go 的插件文档）：
+ *   - 浏览器半侧是 Cordis 插件打包产物，调用 window.__ModuleLoader__.load({ id, factory })
+ *   - factory(require) 返回 module.exports，导出 { apply(ctx), inject }
+ *   - inject 声明需要的客户端服务；apply(ctx) 里用
+ *       ctx.effect(fn, label) / ctx.inject(deps, scope => …) / ctx.slots.register(meta, Comp) /
+ *       ctx.slots.inject(slotName, () => ctx.slots.register(…)) /
+ *       ctx.sidebarRightTabs.register({ id, kind, title, guide }) / ctx.sidebarRight.openTab(kind)
+ *     注册界面。
+ *
+ * 本运行时只提供 slots / sidebarRight / sidebarRightTabs 三个客户端服务：
+ *   - 插件声明了别的服务 → 不调用 apply，直接如实报「缺客户端服务」；
+ *   - 插件没声明就取某个服务属性 → 按 Cordis 语义抛 `cannot get property "x" without inject`；
+ *   - 其它未提供的服务 → 抛错并说明 Lumo 没有这个服务。绝不伪造能力。
+ *
+ * 不执行任何下载来的远程脚本：插件代码只由 Swift 侧从 Documents/dsh/plugins 里已安装且启用的
+ * 包读取、校验路径/后缀/大小之后传进来（见 Core/DSHWeb.swift）。
+ */
+(function (global) {
+  'use strict'
+
+  var VERSION = 1
+  var AVAILABLE_SERVICES = ['slots', 'sidebarRight', 'sidebarRightTabs']
+  // 只是做属性访问时的“别乱报错”清单：真正被禁止的服务一律抛错，这里仅放行 JS 内部会摸的元属性。
+  var META_PROPS = ['then', 'toJSON', 'constructor', 'valueOf', 'toString', 'inspect', 'nodeType', '$$typeof', 'length', 'name', 'prototype']
+
+  function errorText(e) {
+    if (!e) return String(e)
+    if (typeof e === 'string') return e
+    var msg = typeof e.message === 'string' ? e.message : String(e)
+    var code = typeof e.code === 'string' && msg.indexOf(e.code) < 0 ? ' [' + e.code + ']' : ''
+    return msg + code
+  }
+
+  function stackHead(e, n) {
+    var s = e && e.stack ? String(e.stack) : ''
+    return s.split('\n').slice(0, n || 3).join('\n')
+  }
+
+  /** 和宿主半侧（dsh-host.mjs）一样的 inject 归一化：数组 / {required, optional} / {服务: bool} */
+  function normalizeInject(value) {
+    if (value === undefined || value === null) return { required: [], optional: [] }
+    if (typeof value === 'string') return { required: [value], optional: [] }
+    if (Array.isArray(value)) {
+      return { required: value.filter(function (s) { return typeof s === 'string' }), optional: [] }
+    }
+    if (typeof value === 'object') {
+      if (Array.isArray(value.required) || Array.isArray(value.optional)) {
+        return {
+          required: Array.isArray(value.required) ? value.required.filter(function (s) { return typeof s === 'string' }) : [],
+          optional: Array.isArray(value.optional) ? value.optional.filter(function (s) { return typeof s === 'string' }) : []
+        }
+      }
+      var required = []
+      var optional = []
+      Object.keys(value).forEach(function (key) {
+        var spec = value[key]
+        var isRequired = (spec && typeof spec === 'object') ? spec.required !== false : Boolean(spec)
+        if (isRequired) required.push(key)
+        else optional.push(key)
+      })
+      return { required: required, optional: optional }
+    }
+    return { required: [], optional: [] }
+  }
+
+  function titleText(t, fallback) {
+    if (typeof t === 'function') {
+      try {
+        var v = t()
+        if (typeof v === 'string' && v) return v
+      } catch (e) { /* 标题函数抛错不该拦住宿主 */ }
+    }
+    if (typeof t === 'string' && t) return t
+    return fallback
+  }
+
+  function isComponent(v) {
+    return typeof v === 'function' || (v !== null && typeof v === 'object' && v.$$typeof !== undefined)
+  }
+
+  /**
+   * 创建宿主。env：{ React, ReactDOM, primitives, stage, doc, post, log, global }
+   * 纯逻辑（inject 判定、注册收集、视图映射）不依赖 DOM，便于在 Node 测试里跑。
+   */
+  function createHost(env) {
+    env = env || {}
+    var React = env.React || null
+    var ReactDOM = env.ReactDOM || null
+    var primitives = env.primitives || {}
+    var globalObj = env.global || global
+    var doc = env.doc !== undefined ? env.doc : globalObj.document
+    var stage = env.stage !== undefined ? env.stage : (globalObj.document ? globalObj.document.getElementById('stage') : null)
+    var post = typeof env.post === 'function' ? env.post : function () {}
+    var log = typeof env.log === 'function' ? env.log : function () {}
+
+    var state = freshState()
+    var loader = null
+
+    function freshState() {
+      return {
+        plugin: null,
+        moduleShape: '',
+        exportsKeys: [],
+        declaredInject: [],
+        skippedInjects: [],
+        slots: [],
+        tabs: [],
+        openTabRequests: [],
+        events: [],
+        notes: [],
+        views: [],
+        disposers: [],
+        activeView: '',
+        root: null,
+        applied: false,
+        seq: 0
+      }
+    }
+
+    function note(text) {
+      if (!text) return
+      if (state.notes.indexOf(text) < 0) state.notes.push(text)
+      log('· ' + text)
+    }
+
+    // MARK: 清理
+
+    function teardown() {
+      if (state.root) {
+        try { state.root.unmount() } catch (e) { /* ignore */ }
+        state.root = null
+      }
+      var ds = state.disposers.slice().reverse()
+      state.disposers = []
+      ds.forEach(function (d) {
+        try { if (typeof d === 'function') d() } catch (e) { /* 插件的清理函数抛错不该拦住宿主 */ }
+      })
+      clearStage()
+      try { delete globalObj.__ModuleLoader__ } catch (e) { globalObj.__ModuleLoader__ = undefined }
+      loader = null
+      state = freshState()
+    }
+
+    function clearStage() {
+      if (stage && typeof stage.replaceChildren === 'function') {
+        try { stage.replaceChildren() } catch (e) { /* ignore */ }
+      } else if (stage) {
+        try { stage.innerHTML = '' } catch (e) { /* ignore */ }
+      }
+    }
+
+    // MARK: 模块加载
+
+    function installLoader() {
+      var capture = { called: false, module: null }
+      globalObj.__ModuleLoader__ = {
+        load: function (m) {
+          capture.called = true
+          capture.module = m
+        }
+      }
+      return capture
+    }
+
+    function createRequire() {
+      var jsx = function (type, props, key) {
+        var p = props || {}
+        if (key !== undefined && key !== null) {
+          p = Object.assign({}, p, { key: key })
+        }
+        return React.createElement(type, p)
+      }
+      var jsxRuntime = { jsx: jsx, jsxs: jsx, jsxDEV: jsx, Fragment: React ? React.Fragment : undefined }
+      var deps = {
+        'react': React,
+        'react/jsx-runtime': jsxRuntime,
+        'react/jsx-dev-runtime': jsxRuntime,
+        'react-dom': ReactDOM,
+        'react-dom/client': ReactDOM,
+        '@deepseek-ai/dsh-client-ui-primitives': primitives
+      }
+      return function require(name) {
+        if (Object.prototype.hasOwnProperty.call(deps, name) && deps[name] !== undefined) return deps[name]
+        throw new Error("Cannot find module '" + String(name) +
+          "'（Lumo 的网页端运行时只提供 react / react-dom / @deepseek-ai/dsh-client-ui-primitives）")
+      }
+    }
+
+    function normalizeLoaderModule(loaded, fallbackId) {
+      if (typeof loaded === 'function') return { id: fallbackId, factory: loaded }
+      if (!loaded || typeof loaded !== 'object') return { id: fallbackId, factory: null }
+      var factory = typeof loaded.factory === 'function' ? loaded.factory : null
+      return { id: typeof loaded.id === 'string' ? loaded.id : fallbackId, factory: factory }
+    }
+
+    function pickPageComponent(out) {
+      if (typeof out === 'function') return out
+      if (!out || typeof out !== 'object') return null
+      var keys = ['Page', 'App', 'default']
+      for (var i = 0; i < keys.length; i += 1) {
+        if (isComponent(out[keys[i]])) return out[keys[i]]
+      }
+      return null
+    }
+
+    // MARK: 客户端服务
+
+    function createSlots() {
+      return {
+        register: function (meta, component) {
+          if (!meta || typeof meta !== 'object') throw new Error('slots.register 需要 meta 对象')
+          if (!isComponent(component)) throw new Error('slots.register 需要一个 React 组件（第二个参数）')
+          var rec = {
+            name: typeof meta.name === 'string' ? meta.name : '',
+            key: meta.key === undefined || meta.key === null ? '' : String(meta.key),
+            order: typeof meta.order === 'number' ? meta.order : 0,
+            select: typeof meta.select === 'function' ? meta.select : null,
+            inject: typeof meta.inject === 'function' ? meta.inject : null,
+            meta: meta,
+            component: component
+          }
+          if (!rec.name) throw new Error('slots.register 的 meta.name 不能为空')
+          state.slots.push(rec)
+          log('注册插槽 ' + rec.name + (rec.key ? '（key=' + rec.key + '）' : ''))
+          return function () {
+            var i = state.slots.indexOf(rec)
+            if (i >= 0) state.slots.splice(i, 1)
+          }
+        },
+        inject: function (slotName, cb) {
+          // 真实 DSH 里是“等这个插槽容器出现再注册”。Lumo 的插槽表一直在，所以立即执行回调。
+          if (typeof cb !== 'function') throw new Error('slots.inject 需要回调函数')
+          var dispose = cb()
+          return typeof dispose === 'function' ? dispose : function () {}
+        },
+        list: function () {
+          return state.slots.map(function (s) { return s.name + (s.key ? '#' + s.key : '') })
+        },
+        has: function (name) {
+          return state.slots.some(function (s) { return s.name === name })
+        }
+      }
+    }
+
+    function createSidebarRightTabs() {
+      return {
+        register: function (spec) {
+          if (!spec || typeof spec !== 'object') throw new Error('sidebarRightTabs.register 需要 spec 对象')
+          var id = typeof spec.id === 'string' && spec.id ? spec.id : (typeof spec.kind === 'string' ? spec.kind : '')
+          if (!id) throw new Error('sidebarRightTabs.register 需要 id 或 kind')
+          var dup = state.tabs.filter(function (t) { return t.id === id })
+          if (dup.length > 0) throw new Error('tab type "' + id + '" already registered')
+          var rec = {
+            id: id,
+            kind: typeof spec.kind === 'string' && spec.kind ? spec.kind : id,
+            title: titleText(spec.title, id),
+            guide: Array.isArray(spec.guide) ? spec.guide.length : 0,
+            spec: spec
+          }
+          state.tabs.push(rec)
+          log('注册右侧栏标签类型 ' + rec.kind + '（' + rec.title + '）')
+          return function () {
+            var i = state.tabs.indexOf(rec)
+            if (i >= 0) state.tabs.splice(i, 1)
+          }
+        },
+        list: function () {
+          return state.tabs.map(function (t) { return t.kind })
+        }
+      }
+    }
+
+    function createSidebarRight() {
+      return {
+        openTab: function (kind) {
+          var k = String(kind === undefined || kind === null ? '' : kind)
+          state.openTabRequests.push(k)
+          log('插件请求打开右侧栏标签 ' + k)
+          post({ type: 'open_tab', text: k })
+          // 已经载入且只有这一个标签页时，插件明确要打开它，就直接切过去（不 pretend 一个不存在的侧栏）。
+          var view = null
+          for (var i = 0; i < state.views.length; i += 1) {
+            var v = state.views[i]
+            if (v.kind === 'pane' && v.openable && (v.tabKind === k || v.tabID === k)) { view = v; break }
+          }
+          if (view && state.activeView !== view.id) {
+            try { openView(view.id) } catch (e) { /* ignore */ }
+          }
+          return true
+        },
+        activeTab: function () {
+          return state.openTabRequests.length ? state.openTabRequests[state.openTabRequests.length - 1] : ''
+        }
+      }
+    }
+
+    var services = {
+      slots: null,
+      sidebarRight: null,
+      sidebarRightTabs: null
+    }
+
+    // MARK: ctx（Cordis 风格：没 inject 就取服务属性 → 抛错）
+
+    function createCtx(allowed) {
+      var allow = {}
+      ;(allowed || []).forEach(function (s) { allow[s] = true })
+      var core = {
+        effect: function (fn, label) {
+          if (typeof fn !== 'function') return function () {}
+          try {
+            var r = fn()
+            if (typeof r === 'function') {
+              state.disposers.push(r)
+              return r
+            }
+          } catch (e) {
+            note('ctx.effect' + (label ? '（' + label + '）' : '') + ' 抛错：' + errorText(e))
+          }
+          return function () {}
+        },
+        inject: function (deps, cb) {
+          var req = normalizeInject(deps)
+          var missing = req.required.filter(function (s) { return AVAILABLE_SERVICES.indexOf(s) < 0 })
+          if (missing.length > 0) {
+            missing.forEach(function (s) { if (state.skippedInjects.indexOf(s) < 0) state.skippedInjects.push(s) })
+            note('未满足的 ctx.inject 依赖：' + missing.join('、') + '（对应回调没有执行）')
+            return function () {}
+          }
+          if (typeof cb !== 'function') return function () {}
+          var child = createCtx(req.required)
+          try {
+            var r = cb(child)
+            if (typeof r === 'function') {
+              state.disposers.push(r)
+              return r
+            }
+          } catch (e) {
+            note('ctx.inject 回调抛错：' + errorText(e))
+          }
+          return function () {}
+        },
+        on: function (event) {
+          state.events.push(String(event))
+          return function () {}
+        },
+        once: function (event) { return core.on(event) },
+        emit: function () {},
+        plugin: function () {
+          note('插件调用了 ctx.plugin()：Lumo 不加载子插件，已忽略')
+          return function () {}
+        },
+        dispose: function () {
+          var ds = state.disposers.splice(0)
+          ds.forEach(function (d) { try { d() } catch (e) {} })
+        },
+        get: function () {},
+        set: function () {}
+      }
+
+      var target = {
+        pluginName: state.plugin ? state.plugin.id : ''
+      }
+
+      var proxy = new Proxy(target, {
+        get: function (t, prop) {
+          if (typeof prop === 'symbol') return undefined
+          if (META_PROPS.indexOf(prop) >= 0) {
+            if (prop === 'then') return undefined
+            if (prop === 'toString' || prop === 'valueOf' || prop === 'constructor') return Object.prototype[prop]
+            if (prop === 'name') return 'dsh-client-ctx'
+            return undefined
+          }
+          if (Object.prototype.hasOwnProperty.call(core, prop)) return core[prop]
+          if (AVAILABLE_SERVICES.indexOf(prop) >= 0) {
+            if (allow[prop]) {
+              if (!services[prop]) services[prop] = makeService(prop)
+              return services[prop]
+            }
+            // 和真实 Cordis 一致：没在 inject 里声明就取服务，会直接报错，而不是悄悄给 undefined。
+            throw new Error('cannot get property "' + prop + '" without inject')
+          }
+          throw new Error('DSH 客户端服务 "' + String(prop) + '" 不可用：Lumo 的网页端宿主只提供 ' +
+            AVAILABLE_SERVICES.join(' / '))
+        },
+        set: function (t, prop, value) {
+          try { t[prop] = value } catch (e) {}
+          return true
+        }
+      })
+      return proxy
+    }
+
+    function makeService(name) {
+      if (name === 'slots') return createSlots()
+      if (name === 'sidebarRight') return createSidebarRight()
+      if (name === 'sidebarRightTabs') return createSidebarRightTabs()
+      throw new Error('DSH 客户端服务 "' + name + '" 不可用')
+    }
+
+    // MARK: 视图（页面调起）
+
+    function buildViews() {
+      var views = []
+      var seen = {}
+
+      function add(v) {
+        if (seen[v.id]) return
+        seen[v.id] = true
+        views.push(v)
+      }
+
+      // 1) 真实 DSH 网页端插件：右侧栏标签类型 + sidebar.right.pane.tab 插槽正文
+      var usedSlots = []
+      state.tabs.forEach(function (tab) {
+        var pane = null
+        state.slots.forEach(function (s) {
+          if (s.name !== 'sidebar.right.pane.tab') return
+          if (pane) return
+          if (s.key && (s.key === tab.id || s.key === tab.kind)) pane = s
+        })
+        if (pane) usedSlots.push(pane)
+        add({
+          id: 'tab:' + tab.kind,
+          kind: 'pane',
+          title: tab.title || tab.kind,
+          tabKind: tab.kind,
+          tabID: tab.id,
+          slotRecord: pane,
+          component: pane ? pane.component : null,
+          openable: Boolean(pane),
+          reason: pane ? '' : '注册了侧栏标签「' + tab.id + '」，但没有注册对应的 sidebar.right.pane.tab 正文插槽'
+        })
+      })
+
+      // 2) 没有匹配标签类型的 pane 插槽也列出来（插件可能自己 openTab）
+      state.slots.forEach(function (s) {
+        if (s.name !== 'sidebar.right.pane.tab') return
+        if (!s.key) return
+        if (usedSlots.indexOf(s) >= 0) return
+        add({
+          id: 'tab:' + s.key,
+          kind: 'pane',
+          title: s.key,
+          tabKind: s.key,
+          tabID: s.key,
+          slotRecord: s,
+          component: s.component,
+          openable: true,
+          reason: ''
+        })
+      })
+
+      // 3) 其它插槽：需要 DSH 页面传进来的数据（如 pendingInteraction），不能伪造，只能如实列出
+      state.slots.forEach(function (s) {
+        if (s.name === 'sidebar.right.pane.tab') return
+        var id = 'slot:' + s.name + (s.key ? '#' + s.key : '')
+        add({
+          id: id,
+          kind: 'slot',
+          title: s.name,
+          slotRecord: s,
+          component: s.component,
+          openable: false,
+          reason: '插槽 ' + s.name + ' 需要 DSH 页面传入的数据（例如会话里的 pendingInteraction），' +
+            'Lumo 没有 DSH 对话宿主，不能伪造这些数据独立渲染；它只在 DSH 页面里才会显示'
+        })
+      })
+
+      return views
+    }
+
+    function findView(id) {
+      for (var i = 0; i < state.views.length; i += 1) {
+        if (state.views[i].id === id) return state.views[i]
+      }
+      return null
+    }
+
+    function safeInject(rec) {
+      if (!rec || typeof rec.inject !== 'function') return {}
+      try {
+        var v = rec.inject()
+        return (v && typeof v === 'object') ? v : {}
+      } catch (e) {
+        note('插槽 ' + rec.name + ' 的 inject() 抛错：' + errorText(e))
+        return {}
+      }
+    }
+
+    function makeBoundary(view) {
+      return class DshRenderBoundary extends React.Component {
+        constructor(props) {
+          super(props)
+          this.state = { error: null }
+        }
+        static getDerivedStateFromError(err) {
+          return { error: err }
+        }
+        componentDidCatch(err) {
+          var text = '页面渲染出错：' + errorText(err)
+          post({ type: 'view_error', view: view ? view.id : '', text: text })
+          log('✗ ' + text)
+        }
+        render() {
+          if (this.state.error) {
+            return React.createElement('pre', { className: 'dsh-render-error' }, '页面渲染出错：' + errorText(this.state.error))
+          }
+          return this.props && this.props.children !== undefined ? this.props.children : null
+        }
+      }
+    }
+
+    function renderInto(el) {
+      if (!ReactDOM || typeof ReactDOM.createRoot !== 'function') {
+        throw new Error('react-dom 没有 createRoot（本地 react-dom.js 没加载成功）')
+      }
+      if (!stage) throw new Error('页面里没有 #stage 容器')
+      if (state.root) {
+        try { state.root.unmount() } catch (e) { /* ignore */ }
+        state.root = null
+      }
+      clearStage()
+      var root = ReactDOM.createRoot(stage)
+      state.root = root
+      root.render(el)
+    }
+
+    function tabInfoFor(view) {
+      return function () {
+        return {
+          tab: {
+            id: view.tabID || view.id,
+            kind: view.tabKind || '',
+            title: view.title,
+            actions: {
+              close: function () { closeView() }
+            }
+          }
+        }
+      }
+    }
+
+    function openView(rawId) {
+      var id = String(rawId === undefined || rawId === null ? '' : rawId)
+      var view = findView(id)
+      if (!view) {
+        var list = state.views.map(function (v) { return v.id }).join(', ')
+        return {
+          ok: false, view: id,
+          error: '插件没有注册视图 ' + (id || '（空）') + '。已注册：' + (list || '（无）')
+        }
+      }
+      if (!view.openable || !view.component) {
+        return { ok: false, view: id, error: view.reason || '这个视图不能独立渲染' }
+      }
+      if (!React) return { ok: false, view: id, error: 'React 没加载，无法渲染' }
+      var props = safeInject(view.slotRecord || {})
+      if (view.kind === 'pane') props.useTabInfo = tabInfoFor(view)
+      var Boundary = makeBoundary(view)
+      try {
+        renderInto(React.createElement(Boundary, null, React.createElement(view.component, props)))
+      } catch (e) {
+        var msg = '渲染失败：' + errorText(e)
+        post({ type: 'view_error', view: id, text: msg })
+        return { ok: false, view: id, error: msg }
+      }
+      state.activeView = id
+      post({ type: 'view_opened', view: id, text: view.title })
+      log('已打开视图 ' + view.title + '（' + id + '）')
+      return { ok: true, view: id, kind: view.kind, title: view.title }
+    }
+
+    function closeView() {
+      if (state.root) {
+        try { state.root.unmount() } catch (e) { /* ignore */ }
+        state.root = null
+      }
+      if (!state.activeView) return { ok: true, closed: false }
+      state.activeView = ''
+      clearStage()
+      renderChooser()
+      post({ type: 'view_closed', text: '' })
+      return { ok: true, closed: true }
+    }
+
+    // MARK: 没有可自动打开的视图时，用原生 DOM 列出注册到的视图（页面调起入口）
+
+    function renderChooser() {
+      if (!doc || !stage) return
+      if (typeof doc.createElement !== 'function') return
+      if (state.root) {
+        try { state.root.unmount() } catch (e) { /* ignore */ }
+        state.root = null
+      }
+      clearStage()
+      var wrap = doc.createElement('div')
+      wrap.className = 'dsh-chooser'
+      var head = doc.createElement('div')
+      head.className = 'dsh-chooser-head'
+      head.textContent = state.views.length
+        ? '这个插件注册了 ' + state.views.length + ' 处界面。点一个打开：'
+        : '这个插件没有注册可显示的界面。'
+      wrap.appendChild(head)
+      state.views.forEach(function (v) {
+        var row = doc.createElement('button')
+        row.className = 'dsh-chooser-row' + (v.openable ? '' : ' dim')
+        row.textContent = (v.openable ? '▸ ' : '· ') + v.title + ' — ' + v.id
+        row.disabled = !v.openable
+        row.onclick = function () {
+          if (!v.openable) return
+          openView(v.id)
+        }
+        wrap.appendChild(row)
+        if (!v.openable && v.reason) {
+          var why = doc.createElement('div')
+          why.className = 'dsh-chooser-why'
+          why.textContent = v.reason
+          wrap.appendChild(why)
+        }
+      })
+      stage.appendChild(wrap)
+    }
+
+    // MARK: 载入一个插件
+
+    function fail(message, stack, needs) {
+      post({ type: 'module_error', text: message })
+      return snapshot(false, message, stack, needs)
+    }
+
+    function snapshot(okFlag, error, stack, needs) {
+      return {
+        ok: okFlag,
+        id: state.plugin ? state.plugin.id : '',
+        title: state.plugin ? state.plugin.title : '',
+        module: state.moduleShape,
+        exports: state.exportsKeys.slice(),
+        services: AVAILABLE_SERVICES.slice(),
+        declaredInject: state.declaredInject.slice(),
+        skippedInjects: state.skippedInjects.slice(),
+        tabs: state.tabs.map(function (t) { return { id: t.id, kind: t.kind, title: t.title } }),
+        slots: state.slots.map(function (s) { return { name: s.name, key: s.key } }),
+        views: state.views.map(function (v) {
+          return { id: v.id, kind: v.kind, title: v.title, openable: Boolean(v.openable), reason: v.reason || '' }
+        }),
+        notes: state.notes.slice(),
+        events: state.events.slice(),
+        openTabs: state.openTabRequests.slice(),
+        error: error || '',
+        stack: stack || '',
+        needs: needs || [],
+        applied: state.applied,
+        activeView: state.activeView
+      }
+    }
+
+    async function loadSource(payload) {
+      var id = payload && payload.id ? String(payload.id) : ''
+      var title = payload && payload.title ? String(payload.title) : id
+      state.plugin = {
+        id: id,
+        title: title,
+        entry: payload && payload.entry ? String(payload.entry) : '',
+        hostState: payload && payload.hostState ? String(payload.hostState) : ''
+      }
+      if (!React || !ReactDOM) {
+        return fail('网页端的 React 没加载成功（Resources/plugin-runtime 里的 react.js / react-dom.js 缺失）')
+      }
+      var source = payload && typeof payload.source === 'string' ? payload.source : ''
+      if (!source) return fail('插件网页端文件是空的')
+
+      log('开始载入 ' + id + (state.plugin.entry ? '（' + state.plugin.entry + '）' : ''))
+      var capture = installLoader()
+      try {
+        // 间接 eval：在全局作用域执行打包产物（和真实 DSH 网页端一样由 __ModuleLoader__ 收模块）。
+        ;(0, eval)(source)
+      } catch (e) {
+        var msg = errorText(e)
+        if (e && e.name === 'SyntaxError') {
+          if (/(^|\n)\s*(export|import)\s/.test(source)) {
+            msg = '文件是 ESM 模块（含 import/export 语句），不是 DSH 网页端的 __ModuleLoader__ 打包产物；' +
+              'Lumo 不做打包/转译：' + msg
+          } else {
+            msg = '语法错误：' + msg
+          }
+        }
+        return fail('插件网页端代码执行失败：' + msg, stackHead(e))
+      }
+      if (!capture.called) {
+        return fail('脚本没有调用 window.__ModuleLoader__.load(...)，不是 DSH 网页端插件包')
+      }
+      var mod = normalizeLoaderModule(capture.module, id)
+      if (!mod.factory) return fail('__ModuleLoader__.load 传进来的模块没有 factory 函数')
+
+      var out
+      try {
+        out = mod.factory(createRequire())
+      } catch (e) {
+        return fail('模块 factory 执行失败：' + errorText(e), stackHead(e))
+      }
+      if (out === undefined || out === null) out = {}
+      state.exportsKeys = Object.keys(out)
+
+      if (out && typeof out.apply === 'function') {
+        return await applyModule(out, mod)
+      }
+      var page = pickPageComponent(out)
+      if (page) {
+        state.moduleShape = 'react-page'
+        state.views = [{
+          id: 'page', kind: 'page', title: '页面', component: page, openable: true, reason: '', slotRecord: null
+        }]
+        state.applied = true
+        log('✓ 已载入 React 页面组件（导出：' + (state.exportsKeys.join(', ') || 'default') + '）')
+        return snapshot(true, '', '', [])
+      }
+      return fail('模块既没有导出 apply(ctx)（DSH 网页端插件），也没有可渲染的 React 组件（Page / App / default）。导出：' +
+        (state.exportsKeys.join(', ') || '（空）'))
+    }
+
+    async function applyModule(out, mod) {
+      state.moduleShape = 'apply'
+      var declared = normalizeInject(out.inject)
+      state.declaredInject = declared.required.slice()
+      var missing = declared.required.filter(function (s) { return AVAILABLE_SERVICES.indexOf(s) < 0 })
+      if (missing.length > 0) {
+        state.skippedInjects = missing.slice()
+        return fail('插件声明需要客户端服务 ' + missing.join('、') + '；Lumo 的网页端宿主只提供 ' +
+          AVAILABLE_SERVICES.join(' / ') + '，没有调用 apply(ctx)', '', missing)
+      }
+      var ctx = createCtx(declared.required)
+      try {
+        var ret = out.apply(ctx)
+        if (ret && typeof ret.then === 'function') await ret
+      } catch (e) {
+        return fail('apply(ctx) 抛错：' + errorText(e), stackHead(e))
+      }
+      state.applied = true
+      state.views = buildViews()
+      log('✓ ' + (mod.id || state.plugin.id) + ' 已 apply：注册 ' + state.slots.length + ' 个插槽、' +
+        state.tabs.length + ' 个标签类型、' + state.views.length + ' 个视图' +
+        (state.exportsKeys.length ? '（导出 ' + state.exportsKeys.join(', ') + '）' : ''))
+      return snapshot(true, '', '', [])
+    }
+
+    async function openPlugin(payload) {
+      teardown()
+      payload = payload || {}
+      var result = await loadSource(payload)
+      if (!result.ok) return JSON.stringify(result)
+      var wanted = payload.view ? String(payload.view) : ''
+      var auto = wanted
+        ? wanted
+        : (function () {
+          var open = state.views.filter(function (v) { return v.openable && v.component })
+          return open.length === 1 ? open[0].id : ''
+        })()
+      if (auto) {
+        var opened = openView(auto)
+        if (opened.ok) {
+          result.activeView = opened.view
+        } else {
+          result.viewError = opened.error
+          post({ type: 'view_error', view: auto, text: opened.error })
+        }
+      } else {
+        renderChooser()
+      }
+      return JSON.stringify(result)
+    }
+
+    return {
+      version: VERSION,
+      services: AVAILABLE_SERVICES.slice(),
+      openPlugin: openPlugin,
+      openSource: function (payload) {
+        payload = payload || {}
+        return openPlugin({ id: payload.id, title: payload.title || payload.id, entry: '', source: payload.source, view: payload.view })
+      },
+      openView: function (id) { return JSON.stringify(openView(id)) },
+      closeView: function () { return JSON.stringify(closeView()) },
+      dispose: teardown,
+      viewer: function () { return doc && stage ? true : false }
+    }
+  }
+
+  global.DSHWebRuntime = {
+    version: VERSION,
+    services: AVAILABLE_SERVICES.slice(),
+    normalizeInject: normalizeInject,
+    errorText: errorText,
+    createHost: createHost
+  }
+
+  // MARK: - 浏览器里自启动
+
+  var isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined'
+  if (isBrowser && window.React && window.ReactDOM) {
+    var $ = function (id) { return window.document.getElementById(id) }
+    var logEl = $('log')
+    var stageEl = $('stage')
+    var dotEl = $('dot')
+    var stateEl = $('state')
+
+    var uiLog = function (text, cls) {
+      if (!logEl) return
+      var span = window.document.createElement('span')
+      if (cls) span.className = cls
+      span.textContent = String(text) + '\n'
+      logEl.appendChild(span)
+    }
+    var uiSet = function (text, cls) {
+      if (stateEl) stateEl.textContent = text
+      if (dotEl) dotEl.className = cls || ''
+    }
+    var postToHost = function (message) {
+      try {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.dsh) {
+          window.webkit.messageHandlers.dsh.postMessage(message)
+        }
+      } catch (e) { /* 宿主不在也不影响页面自身 */ }
+    }
+
+    window.DSHWeb = createHost({
+      React: window.React,
+      ReactDOM: window.ReactDOM,
+      primitives: window.DSHPrimitives || {},
+      stage: stageEl,
+      doc: window.document,
+      global: window,
+      post: postToHost,
+      log: function (text) { uiLog(text) }
+    })
+
+    // 老接口（6d 的兼容预览用的 window.DSH.load）保留，内部走同一套真实加载。
+    window.DSH = {
+      ready: true,
+      load: function (id, src) {
+        return window.DSHWeb.openSource({ id: String(id || ''), title: String(id || ''), source: String(src || '') })
+      }
+    }
+
+    var primCount = 0
+    try { primCount = Object.keys(window.DSHPrimitives || {}).length } catch (e) { primCount = 0 }
+    uiSet('网页运行时 ' + VERSION + ' 就绪', 'ok')
+    uiLog('✓ react ' + (window.React.version || '?') + ' / react-dom ' + (window.ReactDOM.version || '?'), 'ok')
+    uiLog('✓ 客户端服务：slots / sidebarRight / sidebarRightTabs；primitives 导出 ' + primCount + ' 项', 'ok')
+    uiLog('✓ 界面原语是本地兼容实现，不是 @deepseek-ai/dsh-client-ui-primitives 真包', 'dim')
+    postToHost({ type: 'ready', text: String(VERSION) })
+  } else if (isBrowser) {
+    var failPost = function (text) {
+      try {
+        window.webkit.messageHandlers.dsh.postMessage({ type: 'error', text: text })
+      } catch (e) { /* ignore */ }
+      var el = window.document.getElementById('state')
+      if (el) el.textContent = text
+      var dd = window.document.getElementById('dot')
+      if (dd) dd.className = 'bad'
+    }
+    failPost('网页运行时缺少 React / ReactDOM（Resources/plugin-runtime 资源没打进 App？）')
+  }
+})(typeof window !== 'undefined' ? window : globalThis)

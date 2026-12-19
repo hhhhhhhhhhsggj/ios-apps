@@ -34,7 +34,10 @@ struct MinisKitApp: App {
                         Task { await RenewalScheduler.checkOnForeground() }
                     } else if p == .background {
                         RenewalScheduler.scheduleNext()
+                        AppState.shared.saveCurrentMessages()
+                        AppState.shared.saveConversations()
                         AppState.shared.saveMessages()
+                        CodeSessionStore.shared.flush()
                         KeepAlive.shared.extendOnBackground()
                     }
                 }
@@ -136,17 +139,6 @@ struct TabBarGlass: ViewModifier {
 
 import UIKit
 
-@MainActor
-enum OrientationLock {
-    /// 桌面主题强制横屏，回到普通手机界面恢复全部方向
-    static func apply(landscape: Bool) {
-        guard let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene }).first else { return }
-        let m: UIInterfaceOrientationMask = landscape ? .landscape : .allButUpsideDown
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: m)) { _ in }
-    }
-}
-
 struct RootTabView: View {
     @EnvironmentObject var st: AppState
     /// 开发者选项里的强制外观
@@ -159,6 +151,20 @@ struct RootTabView: View {
     }
 
     @State private var tab = 0
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var showRunWarning = false
+    @State private var started = false
+    private var selectedTab: Binding<Int> {
+        Binding(get: { tab }, set: { new in
+            if st.isRunningContext && ((tab == 4) != (new == 4)) {
+                showRunWarning = true
+                return
+            }
+            if new == 4 { st.enterCode() }
+            else if tab == 4 { st.leaveCode() }
+            tab = new
+        })
+    }
     @AppStorage("dev.editMode") private var editMode = false
     @StateObject private var browser = BrowserBus.shared
     @StateObject private var prefs = Prefs.shared
@@ -200,7 +206,10 @@ struct RootTabView: View {
 
     var body: some View {
         Group {
-            if theme.theme == .pseudo {
+            // iPhone 竖屏使用手机布局，键盘弹出不触发桌面切换。
+            if verticalSizeClass != .compact || tab == 4 {
+                phoneTabs
+            } else if theme.theme == .pseudo {
                 PseudoSystemView()
             } else if theme.theme == .macos {
                 MacShell()
@@ -213,6 +222,19 @@ struct RootTabView: View {
             } else {
                 phoneTabs
             }
+        }
+        .onAppear {
+            guard !started else { return }
+            started = true
+            if st.isCodeConversation { tab = 4 }
+            Wallpaper.shared.load()
+            PluginWatcher.shared.seedConfigIfNeeded()
+            PluginWatcher.shared.start()
+            CreativeSession.shared.autoBackup()
+        }
+        .modifier(DSHWebPresenter())
+        .alert("请先停止正在运行的任务，再切换编程会话", isPresented: $showRunWarning) {
+            Button("知道了", role: .cancel) {}
         }
         .overlay {
             if browser.isOpen { FloatingBrowser() }
@@ -230,7 +252,7 @@ struct RootTabView: View {
     }
 
     private var phoneTabs: some View {
-        TabView(selection: $tab) {
+        TabView(selection: selectedTab) {
             Group {
                 if editMode {
                     NavigationStack { CreativePage() }
@@ -268,30 +290,8 @@ struct RootTabView: View {
                 .tag(5)
 
         }
-        .onChange(of: tab) { old, new in
-            if new == 4 { st.enterCode() }
-            else if old == 4 { st.leaveCode() }
-        }
-        .onAppear { OrientationLock.apply(landscape: theme.theme != .standard) }
-        .onChange(of: theme.theme) { _, t in OrientationLock.apply(landscape: t != .standard) }
         .tint(wallpaper.image == nil ? Color.accentColor : wallpaper.accent)
-        .onAppear {
-            Wallpaper.shared.load()
-            PluginWatcher.shared.seedConfigIfNeeded()
-            PluginWatcher.shared.start()
-            CreativeSession.shared.autoBackup()
-        }
         .modifier(TabBarGlass())
         .preferredColorScheme(devScheme ?? prefs.colorScheme)
-        .sheet(item: activeSheet) { item in
-            switch item {
-            case .ask(let q):
-                AskCard(q: q)
-            case .share(let url):
-                ShareSheet(url: url)
-            case .browser:
-                WebSheet()
-            }
-        }
     }
 }

@@ -1,220 +1,135 @@
 import SwiftUI
 import WebKit
 
-/// DSH 页面类插件：在 WebView 里跑插件的 client.js
-@MainActor
-final class PluginPageSession: NSObject, ObservableObject {
-    static let shared = PluginPageSession()
-
-    @Published var ready = false
-    @Published var currentName = ""
-    @Published var lastResult = ""
-
-    private var web: WKWebView?
-    private var seq = 0
-
-    func attach(_ w: WKWebView) { ready = false; lastResult = ""; web = w }
-
-    fileprivate func onMessage(_ body: Any) {
-        guard let d = body as? [String: Any],
-              let type = d["type"] as? String else { return }
-        if type == "ready" { ready = true }
-        if type == "result" || type == "error", let t = d["text"] as? String { lastResult = t }
-    }
-
-    private func eval(_ js: String) async -> String {
-        guard let web else { return "error: 无 webview" }
-        return await withCheckedContinuation { c in
-            web.evaluateJavaScript(js) { r, e in
-                if let s = r as? String { c.resume(returning: s) }
-                else { c.resume(returning: e?.localizedDescription ?? "") }
-            }
-        }
-    }
-
-    func fetchClient(_ name: String) async -> String? {
-        let paths = ["lib/client.js", "client.js", "dist/client.js", "lib/index.js"]
-        let enc = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
-        for p in paths {
-            guard let u = URL(string: "https://cdn.jsdelivr.net/npm/\(enc)/\(p)") else { continue }
-            var req = URLRequest(url: u)
-            req.timeoutInterval = 30
-            if let (d, resp) = try? await URLSession.shared.data(for: req),
-               (resp as? HTTPURLResponse)?.statusCode == 200,
-               let s = String(data: d, encoding: .utf8),
-               s.contains("__ModuleLoader__") || s.contains("factory") {
-                return s
-            }
-        }
-        return nil
-    }
-
-    func load(name: String) async -> String {
-        currentName = name
-        guard let code = await fetchClient(name) else {
-            lastResult = "找不到浏览器端代码（这个插件可能只有 Node 部分）"
-            return lastResult
-        }
-        return await render(name: name, code: code)
-    }
-
-    func preview(_ plugin: DSHPluginStatus) async {
-        let root = DSHBridge.shared.pluginsDir.resolvingSymlinksInPath().standardizedFileURL
-        let folder = URL(fileURLWithPath: plugin.dir).resolvingSymlinksInPath().standardizedFileURL
-        let url = folder.appendingPathComponent(plugin.clientEntry).resolvingSymlinksInPath().standardizedFileURL
-        guard folder.path.hasPrefix(root.path + "/"), url.path.hasPrefix(folder.path + "/"),
-              ["js", "mjs"].contains(url.pathExtension),
-              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8_388_608,
-              let code = try? String(contentsOf: url, encoding: .utf8) else {
-            lastResult = "找不到本地客户端文件、路径无效或文件超过 8 MB"; return
-        }
-        _ = await render(name: plugin.packageName, code: code)
-    }
-
-    private func render(name: String, code: String) async -> String {
-        currentName = name
-        seq += 1
-
-        guard let d = try? JSONSerialization.data(withJSONObject: [code]),
-              let arr = String(data: d, encoding: .utf8) else {
-            return "error: 编码失败"
-        }
-        let lit = String(arr.dropFirst().dropLast())
-
-        let js = "window.DSH.load(\(jsLit(name)), \(lit))"
-        let out = await eval(js)
-        lastResult = out
-        return out
-    }
-
-    private func jsLit(_ s: String) -> String {
-        let d = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data()
-        let a = String(data: d, encoding: .utf8) ?? "[\"\"]"
-        return String(a.dropFirst().dropLast())
+/// 兼容旧名字：真正的 WKWebView 承载在 DSHWebBridge / DSHWebContainerView（Core/DSHWeb.swift）。
+/// 以前的「输入 npm 包名 → 从 CDN 拉 client.js」已经去掉：不再从网络取第三方脚本执行。
+struct PluginPageView: View {
+    var body: some View {
+        DSHWebContainerView()
     }
 }
 
-// MARK: - scheme
-
-@MainActor
-final class PluginPageScheme: NSObject, WKURLSchemeHandler {
-    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-        guard let url = task.request.url else {
-            task.didFailWithError(NSError(domain: "pl", code: -1))
-            return
-        }
-        var rel = url.path
-        if rel.hasPrefix("/") { rel = String(rel.dropFirst()) }
-        if rel.isEmpty { rel = "index.html" }
-
-        guard let root = Bundle.main.url(forResource: "plugin-runtime", withExtension: nil) else {
-            task.didFailWithError(NSError(domain: "pl", code: 404))
-            return
-        }
-        let file = root.appendingPathComponent(rel)
-        guard let data = try? Data(contentsOf: file) else {
-            let r = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1",
-                                    headerFields: ["Content-Type": "text/plain"])
-            if let r {
-                task.didReceive(r); task.didReceive(Data("404".utf8)); task.didFinish()
-            }
-            return
-        }
-
-        var mime = "text/plain; charset=utf-8"
-        switch file.pathExtension.lowercased() {
-        case "html": mime = "text/html; charset=utf-8"
-        case "js": mime = "application/javascript; charset=utf-8"
-        case "json": mime = "application/json; charset=utf-8"
-        default: break
-        }
-        let headers = ["Content-Type": mime, "Content-Length": "\(data.count)",
-                       "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"]
-        if let r = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
-                                   headerFields: headers) {
-            task.didReceive(r); task.didReceive(data); task.didFinish()
-        } else {
-            task.didFailWithError(NSError(domain: "pl", code: 500))
-        }
-    }
-
-    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
-}
-
-// MARK: - UI
-
-struct PluginPageView: UIViewRepresentable {
-    @ObservedObject private var s = PluginPageSession.shared
-
-    func makeUIView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration()
-        cfg.setURLSchemeHandler(PluginPageScheme(), forURLScheme: "lumo-plugin-page")
-        cfg.userContentController.add(PluginPageHandler { body in
-            Task { @MainActor in PluginPageSession.shared.onMessage(body) }
-        }, name: "dsh")
-
-        let w = WKWebView(frame: .zero, configuration: cfg)
-        w.isOpaque = false
-        w.backgroundColor = .clear
-        if let u = URL(string: "lumo-plugin-page://app/index.html") {
-            w.load(URLRequest(url: u))
-        }
-        s.attach(w)
-        return w
-    }
-
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
-}
-
-private final class PluginPageHandler: NSObject, WKScriptMessageHandler {
-    private let cb: (Any) -> Void
-    init(_ cb: @escaping (Any) -> Void) { self.cb = cb }
-    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-        cb(m.body)
-    }
-}
-
-/// 插件页面：输入 npm 包名 → 下载 client.js → 渲染
+/// 插件页面入口：只列 Documents/dsh/plugins 里已安装且启用的 DSH 网页端插件，
+/// 点一下交给 DSHWebBridge 在 WKWebView 里真实载入（会弹出全屏页面）。
 @MainActor
 struct PluginPageScreen: View {
-    @ObservedObject private var s = PluginPageSession.shared
-    @State private var name = ""
+    @ObservedObject private var bridge = DSHWebBridge.shared
+    @State private var plugins: [DSHWebPlugin] = []
+    @State private var scanned = false
+
+    /// 从「DSH 宿主」页某个插件点进来时带上它
     var installed: DSHPluginStatus? = nil
 
+    init(installed: DSHPluginStatus? = nil) {
+        self.installed = installed
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            if let installed {
-                Button("预览本地页面 · " + installed.packageName) {
-                    Task { await s.preview(installed) }
-                }.disabled(!s.ready).padding(10)
-            } else {
-            HStack(spacing: 8) {
-                TextField("npm 包名，如 dsh-plan-note", text: $name)
-                    .font(.system(size: 13))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color(.secondarySystemBackground),
-                                in: RoundedRectangle(cornerRadius: 8))
+        List {
+            if let installed { targetSection(installed) }
 
-                Button("加载") {
-                    let n = name.trimmingCharacters(in: .whitespaces)
-                    guard !n.isEmpty else { return }
-                    Task { _ = await s.load(name: n) }
+            Section {
+                if plugins.isEmpty {
+                    Text(scanned
+                         ? "没有可打开的 DSH 网页端插件。只有「已安装 + 未被关闭 + 带 web 客户端入口」的插件会出现在这里。"
+                         : "正在读取已安装的插件…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
-                .font(.footnote.weight(.medium))
+                ForEach(plugins) { p in
+                    Button {
+                        DSHWebBridge.shared.requestOpen(pluginID: p.id, viewID: nil)
+                    } label: {
+                        row(p)
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                Text("已安装且启用的网页端插件 (\(plugins.count))")
+            } footer: {
+                Text("打开后在 WKWebView 里运行插件自己的浏览器代码。Lumo 的网页端只提供 slots / sidebarRight / sidebarRightTabs 三个客户端服务，别的服务会如实报错；只靠 DSH 会话数据（如计划审批 pendingInteraction）显示的内容不会伪造出来。")
             }
-            .padding(10)
 
+            Section {
+                Text("插件代码只从 Documents/dsh/plugins 读取，读取前校验路径、后缀和大小；不从网络下载，也不接受任何来自对话的脚本。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("安全边界")
             }
-            if !s.lastResult.isEmpty {
-                Text(String(s.lastResult.prefix(500))).font(.caption).textSelection(.enabled).padding(8)
-            }
-            Divider()
-            PluginPageView()
         }
         .navigationTitle("插件页面")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { scan() }
+        .task { await DSHBridge.shared.fetchStatus(); scan() }
+    }
+
+    // MARK: 指定插件
+
+    @ViewBuilder
+    private func targetSection(_ p: DSHPluginStatus) -> some View {
+        Section {
+            if let web = plugins.first(where: { $0.id == p.name || $0.packageName == p.packageName }) {
+                Button {
+                    DSHWebBridge.shared.requestOpen(pluginID: web.id, viewID: nil)
+                } label: {
+                    Label("在网页端打开 \(web.displayName)", systemImage: "safari")
+                }
+            } else {
+                Text(whyNotOpenable(p))
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text("这个插件")
+        }
+    }
+
+    private func whyNotOpenable(_ p: DSHPluginStatus) -> String {
+        if p.state == "disabled" { return "\(p.packageName) 在插件页被关闭了（disabled.json），不能打开。" }
+        if !p.hasClient { return "\(p.packageName) 没有浏览器半侧入口（package.json 的 dsh.client / exports['./client']），只有宿主半侧。" }
+        if p.clientPlatform != "web" && !p.clientPlatform.isEmpty {
+            return "\(p.packageName) 的客户端入口是给 \(p.clientPlatform) 用的，不是网页端。"
+        }
+        return "\(p.packageName) 的网页入口 \(p.clientEntry) 不存在或不在插件目录里，不能打开。"
+    }
+
+    // MARK: 行
+
+    private func row(_ p: DSHWebPlugin) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(p.displayName)
+                    .font(.system(size: 14, weight: .medium))
+                    .lineLimit(1)
+                if !p.version.isEmpty {
+                    Text(p.version)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: p.entryExists ? "chevron.right" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.entryExists ? Color.secondary : Color.orange)
+            }
+            Text("入口 \(p.clientEntry) · 宿主半侧 \(p.hostLabel)" + (p.entryExists ? "" : " · 入口文件缺失"))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            if let o = bridge.outcomes[p.id] {
+                Text("上次网页端：" + o.shortState)
+                    .font(.system(size: 11))
+                    .foregroundStyle(o.ok ? .secondary : .orange)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+    }
+
+    private func scan() {
+        plugins = DSHWebRegistry.installed()
+        scanned = true
     }
 }

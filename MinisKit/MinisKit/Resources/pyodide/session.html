@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Lumo Python Session</title></head>
+<body>
+<!-- 独立运行 WebView 的引导页：持续会话 / 实时输出 / 可交互输入。
+     与 index.html（AI 一次性执行）分开，避免相互影响。 -->
+<script src="pyodide.js"></script>
+<script src="session.js"></script>
+<script>
+  window.LumoSession = LumoSessionFactory.createSession({
+    checkpoint: function () { return window.prompt("@@LUMO_POLL@@") === "run"; },
+    post: function (o) { window.webkit.messageHandlers.pySession.postMessage(o); },
+    // 原生 WKUIDelegate 会同步挂住 JS 线程直到用户输入（返回 null = EOF）
+    prompt: function (marked) { return window.prompt(marked); },
+    loadPyodide: function (cfg) { return loadPyodide(cfg); },
+    indexURL: "./",
+    log: function (m) { try { console.log("[lumo-session] " + m); } catch (e) {} }
+  });
+  window.LumoSession.boot();
+</script>
+</body>
+</html>

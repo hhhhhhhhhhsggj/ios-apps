@@ -77,8 +77,8 @@ final class CreativeSession: NSObject, ObservableObject {
         guard bag.isEmpty else { return }
         let st = AppState.shared
         st.$messages
-            .map(\.count)
-            .removeDuplicates()
+            .throttle(for: .milliseconds(120), scheduler: RunLoop.main, latest: true)
+            .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.push() }
             .store(in: &bag)
         st.$busy

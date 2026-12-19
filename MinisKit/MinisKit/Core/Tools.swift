@@ -31,8 +31,10 @@ actor ToolRunner {
                  parameters: ["path": ["type": "string", "description": "相对路径，默认 /"]],
                  required: []),
         ToolSpec(name: "fs_read",
-                 description: "读取文本文件内容。",
-                 parameters: ["path": ["type": "string", "description": "相对路径"]],
+                 description: "按行读取 work/、creative/、scripts/ 文本，长文件按返回提示续读。",
+                 parameters: ["path": ["type": "string", "description": "相对路径"],
+                              "offset": ["type": "integer", "description": "起始行，默认 1"],
+                              "lines": ["type": "integer", "description": "最多读取的行数，默认 300"]],
                  required: ["path"]),
         ToolSpec(name: "fs_write",
                  description: "写入文本文件，自动创建父目录。支持 work/、creative/ 及完全权限下的 scripts/。",
@@ -96,7 +98,7 @@ actor ToolRunner {
                     "title": ["type": "string", "description": "子任务简称"],
                     "prompt": ["type": "string", "description": "完整任务说明（子 agent 看不到当前对话）"],
                     "tools": ["type": "string", "description": "逗号分隔的允许工具名，留空=全部"],
-                    "max_rounds": ["type": "integer", "description": "最大轮数，默认 6"],
+
                     "wait": ["type": "boolean", "description": "是否阻塞等待，默认 true"]
                  ],
                  required: ["title", "prompt"]),
@@ -178,7 +180,7 @@ actor ToolRunner {
                  required: ["city"]),
 
         ToolSpec(name: "ai_say",
-                 description: "以「助手自己」的身份往对话里插入一条消息，用户会看到是你说的。用于角色扮演、剧情推进、模拟回复。",
+                 description: "在当前对话发一条可见的助手消息。适用于长任务进度或用户要求分条回复；不朗读，不代替工具结果，不重复发送。",
                  parameters: ["text": ["type": "string", "description": "要插入的内容"]],
                  required: ["text"]),
 
@@ -222,6 +224,7 @@ actor ToolRunner {
         all.append(askSpec)
         all += utilSpecs
         all += extraSpecs
+        all += DSHWebBridge.specs
         all += dshSpecs
         all += PluginRegistry.specs
 
@@ -231,6 +234,13 @@ actor ToolRunner {
         let out = all.filter { seen.insert($0.name).inserted }
         // 排序固定：DeepSeek 前缀缓存要求 tools 段每次逐字节相同
         return out.sorted { $0.name < $1.name }
+    }
+
+    // 简单计算保留为手动工具，模型使用 Python；避免冗余定义挤占请求。
+    static var modelSpecs: [ToolSpec] {
+        let manualOnly: Set<String> = ["random_pick", "split_bill", "countdown", "text_stats"]
+        let level = ToolAccess.level
+        return specs.filter { !manualOnly.contains($0.name) && ToolAccess.minimum($0.name) <= level }
     }
 
     // MARK: 带超时的执行
@@ -286,6 +296,9 @@ actor ToolRunner {
     }
 
     private func dispatch(_ name: String, _ args: [String: Any], arguments: String) async -> String {
+        if name.hasPrefix("dsh_web_") {
+            return await DSHWebBridge.shared.call(name, args: args)
+        }
         // DSH 插件工具
         if name.hasPrefix("dsh_") {
             return await DSHBridge.shared.call(name, args: args)
@@ -312,7 +325,7 @@ actor ToolRunner {
 
         case "fs_read":
             guard let p = args["path"] as? String else { return "error: 缺少 path" }
-            return read(p)
+            return read(p, offset: args["offset"] as? Int ?? 1, lines: args["lines"] as? Int ?? 300)
 
         case "fs_write":
             guard let p = args["path"] as? String,
@@ -438,8 +451,8 @@ actor ToolRunner {
             var code = args["code"] as? String ?? ""
             // 支持直接跑工作区里的 .py 文件：path 优先于 code
             if let p = args["path"] as? String, !p.isEmpty {
-                let src = read(p)
-                if src.hasPrefix("error:") { return src }
+                guard let url = resolve(p), url.pathExtension.lowercased() == "py",
+                      let src = try? String(contentsOf: url, encoding: .utf8) else { return "error: 不能读取 Python 文件 \(p)" }
                 code = src
             }
             guard !code.isEmpty else { return "error: 缺少 code 或 path" }
@@ -483,10 +496,17 @@ actor ToolRunner {
             return await weatherLookup(args["city"] as? String ?? "")
 
         case "ai_say":
-            let t = args["text"] as? String ?? ""
-            guard !t.isEmpty else { return "error: 缺少 text" }
-            await MainActor.run { AppState.shared.append(.assistant(t)) }
-            return "已插入（显示为助手发言）"
+            let t = ((args["text"] ?? args["message"]) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return "error: ai_say 需要非空 text" }
+            return await MainActor.run {
+                guard !Task.isCancelled else { return "error: 已取消，未发送" }
+                let st = AppState.shared
+                if let last = st.messages.last, last.role == .assistant, last.toolCalls.isEmpty, last.text == t {
+                    return "上条消息已显示相同内容，没有重复发送"
+                }
+                st.append(.assistant(t))
+                return "已发送到当前对话（\(t.count) 字），无需重复。"
+            }
 
         case "plugin_list":
             let list = await MainActor.run { PluginStore.shared.plugins }
@@ -622,12 +642,26 @@ actor ToolRunner {
         return out.joined(separator: "\n")
     }
 
-    func read(_ path: String) -> String {
+    func read(_ path: String, offset: Int = 1, lines: Int = 300) -> String {
         guard let u = resolve(path) else { return "error: 无效路径或符号链接" }
         guard let s = try? String(contentsOf: u, encoding: .utf8) else {
             return "error: 读取失败 \(path)"
         }
-        return s.count > 60000 ? String(s.prefix(60000)) + "\n…(截断)" : s
+        guard offset > 0, lines > 0 else { return "error: offset 和 lines 须从 1 开始" }
+        let rows = s.split(separator: "\n", omittingEmptySubsequences: false)
+        guard offset <= rows.count else { return "error: 起始行超过文件总行数 \(rows.count)" }
+        let page = rows.dropFirst(offset - 1).prefix(min(1000, lines))
+        var result = ""
+        var next = offset
+        for row in page {
+            if next > offset && result.utf8.count + row.utf8.count > 60000 { break }
+            if next > offset { result += "\n" }
+            result += row.prefix(60000)
+            if row.utf8.count > 60000 && row.count > 60000 { result += " …（超长单行截断）" }
+            next += 1
+        }
+        if next <= rows.count { result += "\n[共 \(rows.count) 行，续读 offset=\(next)]" }
+        return result
     }
 
     func write(_ path: String, _ content: String) -> String {
@@ -931,7 +965,7 @@ actor ToolRunner {
         let allowed = raw.split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        let rounds = args["max_rounds"] as? Int ?? 6
+        let rounds = ToolRounds.configured
         let wait = args["wait"] as? Bool ?? true
 
         var t = SubTask(title: title, prompt: prompt)

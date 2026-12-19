@@ -9,6 +9,7 @@ final class ChatEngine: ObservableObject {
     @Published var running = false
     private var task: Task<Void, Never>?
     private var cancelled = false
+    private var runID = UUID()
     /// 摘要缓存：key 是"被压缩的消息条数"，避免每轮重复总结
     private var summaryCache: [String: String] = [:]
 
@@ -70,8 +71,13 @@ final class ChatEngine: ObservableObject {
         if #available(iOS 16.1, *) {
             LumoLive.start(title: String(text.prefix(20)), model: p.model)
         }
+        let token = UUID()
+        runID = token
         task = Task {
+            guard !Task.isCancelled, self.runID == token else { return }
             await loop(st, provider: p)
+            guard self.runID == token else { return }
+            st.statusText = ""
             st.busy = false
             running = false
             task = nil
@@ -96,8 +102,13 @@ final class ChatEngine: ObservableObject {
         st.busy = true
         running = true
         cancelled = false
+        let token = UUID()
+        runID = token
         task = Task {
+            guard !Task.isCancelled, self.runID == token else { return }
             await loop(st, provider: p)
+            guard self.runID == token else { return }
+            st.statusText = ""
             st.busy = false
             running = false
             task = nil
@@ -123,8 +134,13 @@ final class ChatEngine: ObservableObject {
         st.busy = true
         running = true
         cancelled = false
+        let token = UUID()
+        runID = token
         task = Task {
+            guard !Task.isCancelled, self.runID == token else { return }
             await loop(st, provider: p)
+            guard self.runID == token else { return }
+            st.statusText = ""
             st.busy = false
             running = false
             task = nil
@@ -132,13 +148,22 @@ final class ChatEngine: ObservableObject {
     }
 
     func runExternal(_ st: AppState, provider p: Provider) async {
+        guard !running else { return }
         cancelled = false
+        running = true
+        let token = UUID()
+        runID = token
         await loop(st, provider: p)
+        if token == runID { running = false; st.statusText = "" }
     }
 
     /// 打断当前任务
     func stop(_ st: AppState) {
+        guard running else { return }
         cancelled = true
+        runID = UUID()
+        st.statusText = ""
+        if AskBus.shared.pending != nil { AskBus.shared.cancel() }
         task?.cancel()
         task = nil
         running = false
@@ -166,7 +191,7 @@ final class ChatEngine: ObservableObject {
         let limit = dev.bool(forKey: "dev.alwaysCompact")
             ? 6_000
             : (dev.object(forKey: "pref.ctxTokens") as? Int ?? 128_000)
-        let current = TokenEstimate.of(msgs)
+        let current = await Task.detached(priority: .userInitiated) { TokenEstimate.of(msgs) }.value
         guard current > Int(Double(limit) * 0.8) else { return msgs }
 
         // 从尾部往回装，装到约上限的 1/3 为止
@@ -176,9 +201,10 @@ final class ChatEngine: ObservableObject {
         for m in msgs.reversed() {
             let t = TokenEstimate.of([m])
             if used + t > budget, !recent.isEmpty { break }
-            recent.insert(m, at: 0)
+            recent.append(m)
             used += t
         }
+        recent.reverse()
         // 不能以 tool / assistant 开头
         while let first = recent.first, first.role == .tool || first.role == .assistant {
             recent.removeFirst()
@@ -186,7 +212,7 @@ final class ChatEngine: ObservableObject {
         guard recent.count < msgs.count else { return msgs }
 
         let older = Array(msgs.prefix(msgs.count - recent.count))
-        let cacheKey = "n\(older.count)"
+        let cacheKey = "\(older.first?.id.uuidString ?? ""):\(older.last?.id.uuidString ?? ""):\(older.count)"
 
         if let cached = summaryCache[cacheKey] {
             return [.system("【此前对话摘要 · 约 \(current) tokens 已压缩】\n\(cached)")] + recent
@@ -222,6 +248,7 @@ final class ChatEngine: ObservableObject {
             summary = "（较早的 \(older.count) 条消息已省略）"
         }
 
+        if summaryCache.count >= 12 { summaryCache.removeAll() }
         summaryCache[cacheKey] = summary
         return [.system("【此前对话摘要 · 已压缩 \(older.count) 条】\n\(summary)")] + recent
     }
@@ -232,29 +259,31 @@ final class ChatEngine: ObservableObject {
     private func loop(_ st: AppState, provider p: Provider) async {
         let key = st.apiKey(for: p)
 
+        let token = runID
+        let destination = st.currentID
         func bail() -> Bool {
-            if cancelled || Task.isCancelled { return true }
+            if runID != token || st.currentID != destination || cancelled || Task.isCancelled { return true }
             return false
         }
         let dev = UserDefaults.standard
-        var maxRounds = dev.object(forKey: "pref.maxRounds") as? Int ?? 8
-        if maxRounds < 0 { maxRounds = 99999 }   // -1 = 无限制
-        if dev.bool(forKey: "dev.singleRound") { maxRounds = 1 }
-        if let custom = dev.object(forKey: "dev.maxRounds") as? Int, custom > 0 {
-            maxRounds = custom
-        }
-
+        let maxRounds = Prefs.shared.maxRounds
         let devSys = dev.string(forKey: "dev.systemOverride") ?? ""
         let personaPrompt = PersonaStore.shared.active?.prompt ?? ""
-        let sysPrompt: String
+        var sysPrompt: String
         if !personaPrompt.isEmpty {
             sysPrompt = personaPrompt
         } else {
             sysPrompt = devSys.isEmpty ? Self.systemPrompt : devSys
         }
-        let noTools = dev.bool(forKey: "dev.noTools")
-        let specs = noTools ? [] : ToolRunner.specs
-        for round in 0..<max(1, maxRounds) {
+        if st.isCodeConversation {
+            sysPrompt += "\n这是持久化编程会话。根目录 work/。先用 fs_list、fs_search、fs_read 核实上下文，修改用 fs_edit 或 fs_write，验证用 python_exec、js_eval 或 console_exec。不要假设命令行与原生工作区共享文件；说明实际验证结果。"
+        }
+        sysPrompt += "\n网页插件请先 dsh_web_list 查可用 ID，用户要求打开时用 dsh_web_open；状态以 dsh_web_status 为准。无工具时直接回复，不能声称执行过操作。"
+        var round = 0
+        while !bail() {
+            let mayCall = ToolRounds.canCall(round, limit: maxRounds)
+            let specs: [ToolSpec] = mayCall ? await Task.detached { ToolRunner.modelSpecs }.value : []
+            let prompt = mayCall || round == 0 ? sysPrompt : sysPrompt + "\n本次工具额度已用完。根据现有结果总结，明确未完成项，不再调用工具。"
             if bail() { return }
             if #available(iOS 16.1, *) {
                 LumoLive.update(status: round == 0 ? "正在思考" : "调用工具中",
@@ -265,8 +294,10 @@ final class ChatEngine: ObservableObject {
                 // 请求历史要在插占位之前取，否则会把占位自己也发出去
                 let history = await contextWindow(st.messages,
                                                   provider: p, key: key)
+                guard !bail() else { return }
                 st.append(.assistant(""))
                 let idx = st.messages.count - 1
+                let messageID = st.messages[idx].id
                 st.statusText = round == 0 ? "思考中…" : "工具轮次 \(round)…"
 
                 let reply: LLMReply
@@ -277,38 +308,33 @@ final class ChatEngine: ObservableObject {
                     if !streamingOn || dev.bool(forKey: "dev.noStream") {
                         reply = try await LLMService.shared.chat(
                             provider: p, key: key,
-                            system: sysPrompt,
+                            system: prompt,
                             messages: history,
                             tools: specs)
-                        st.busy = false
                     } else {
                     reply = try await LLMService.shared.streamChat(
                         provider: p, key: key,
-                        system: sysPrompt,
+                        system: prompt,
                         messages: history,
                         tools: specs
                     ) { text, reasoning in
-                        guard !text.isEmpty || !reasoning.isEmpty else { return }
-                        Task { @MainActor in
-                            guard idx < st.messages.count else { return }
-                            if !text.isEmpty {
-                                st.messages[idx].text += text
-                            }
-                            if !reasoning.isEmpty {
-                                st.messages[idx].reasoning =
-                                    (st.messages[idx].reasoning ?? "") + reasoning
-                            }
-                        }
+                        guard self.runID == token, st.currentID == destination,
+                              st.messages.indices.contains(idx), st.messages[idx].id == messageID else { return }
+                        var m = st.messages[idx]
+                        m.text += text
+                        if !reasoning.isEmpty { m.reasoning = (m.reasoning ?? "") + reasoning }
+                        st.messages[idx] = m
                     }
                     }
                 } catch {
                     // 失败时把空占位收掉，避免留个空气泡
-                    if idx < st.messages.count, st.messages[idx].text.isEmpty {
+                    if !bail(), idx < st.messages.count, st.messages[idx].id == messageID, st.messages[idx].text.isEmpty {
                         st.messages.remove(at: idx)
                     }
                     throw error
                 }
 
+                guard !bail(), st.messages.indices.contains(idx), st.messages[idx].id == messageID else { return }
                 if !reply.usage.isEmpty {
                     TokenStats.shared.record(UsageEntry(
                         provider: p.name, model: p.model,
@@ -317,26 +343,37 @@ final class ChatEngine: ObservableObject {
                         cached: reply.usage.cached))
                 }
 
-                if idx < st.messages.count {
-                    st.messages[idx].text = reply.text
-                    st.messages[idx].reasoning = reply.reasoning.isEmpty ? nil : reply.reasoning
-                    st.messages[idx].toolCalls = reply.toolCalls
+                var finished = st.messages[idx]
+                finished.text = reply.text
+                finished.reasoning = reply.reasoning.isEmpty ? nil : reply.reasoning
+                finished.toolCalls = specs.isEmpty ? [] : reply.toolCalls
+                if finished.text.isEmpty && finished.toolCalls.isEmpty {
+                    finished.text = reply.toolCalls.isEmpty ? "⚠️ 模型没有返回正文或工具调用。" : "当前未开放工具调用，未执行模型请求的操作。"
                 }
+                st.messages[idx] = finished
+                if finished.toolCalls.isEmpty { break }
 
-                if reply.text.isEmpty && reply.toolCalls.isEmpty {
-                    if idx < st.messages.count { st.messages.remove(at: idx) }
-                    break
-                }
-                if reply.toolCalls.isEmpty { break }
-
-                for tc in reply.toolCalls {
+                // 工具结果必须紧跟请求。ai_say 和用户插话可即时显示，但不能切断协议组。
+                var insertion = idx + 1
+                for tc in finished.toolCalls {
+                    guard !bail() else { return }
                     st.statusText = "执行 \(tc.name)…"
-                    let out = await ToolRunner.shared.runWithTimeout(
-                        name: tc.name, arguments: tc.arguments)
-                    st.append(ChatMessage(role: .tool, text: out,
-                                          toolName: tc.name, toolCallID: tc.id))
+                    let out: String
+                    if specs.contains(where: { $0.name == tc.name }) {
+                        out = await ToolRunner.shared.runWithTimeout(name: tc.name, arguments: tc.arguments)
+                    } else { out = "error: 当前没有授权 \(tc.name)" }
+                    guard !bail(), st.messages.indices.contains(idx), st.messages[idx].id == messageID,
+                          insertion <= st.messages.count else { return }
+                    let result = ChatMessage(role: .tool, text: out.isEmpty ? "（无文本输出）" : out,
+                                             toolName: tc.name, toolCallID: tc.id)
+                    st.messages.insert(result, at: insertion)
+                    insertion += 1
+                    st.scheduleSave()
                 }
+                round += 1
+                await Task.yield()
             } catch {
+                guard !bail() else { return }
                 let raw = error.localizedDescription
                 var hint = "出错了"
                 if raw.contains("400") {
@@ -350,12 +387,7 @@ final class ChatEngine: ObservableObject {
                 break
             }
         }
-        st.statusText = ""
-
-        // 轮次跑完但没有收尾，明确告诉用户而不是干停
-        if let last = st.messages.last, last.role == .tool {
-            st.append(.assistant("（工具轮次用完了。要我继续就说一声，或者把需求切小一点。）"))
-        }
+        if !bail() { st.statusText = "" }
     }
 }
 
@@ -363,14 +395,15 @@ final class ChatEngine: ObservableObject {
 struct ChatView: View {
     @EnvironmentObject var st: AppState
     @AppStorage("pref.permLevel") private var permLevel = 1
-    @StateObject private var engine = ChatEngine()
+    @ObservedObject private var engine = ChatEngine.shared
     @FocusState private var focused: Bool
-    @State private var showTools = false
     @ObservedObject private var browser = BrowserBus.shared
     @ObservedObject private var wallpaper = Wallpaper.shared
     @ObservedObject private var voice = VoiceInput.shared
     @EnvironmentObject private var themeStore: ThemeStore
-    private var theme: ThemeStyle { themeStore.style }
+    @Environment(\.verticalSizeClass) private var verticalClass
+    private var activeTheme: AppTheme { verticalClass == .compact ? themeStore.theme : .standard }
+    private var theme: ThemeStyle { activeTheme.style }
     @AppStorage("creative.spacing") private var creativeSpacing = 14.0
     @AppStorage("creative.fontSize") private var creativeFont = 16.0
     @State private var voiceBase = ""
@@ -458,7 +491,7 @@ struct ChatView: View {
                     }
                     if st.busy {
                         HStack(spacing: 8) {
-                            if themeStore.theme == .standard {
+                            if activeTheme == .standard {
                                 LumoThinkingDots()
                             } else {
                                 ProgressView()
@@ -469,7 +502,7 @@ struct ChatView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                         .background {
-                            if themeStore.theme == .standard {
+                            if activeTheme == .standard {
                                 Capsule()
                                     .fill(onDark ? AnyShapeStyle(Color.black.opacity(0.32))
                                                  : AnyShapeStyle(Material.ultraThinMaterial))
@@ -484,6 +517,7 @@ struct ChatView: View {
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
@@ -511,7 +545,7 @@ struct ChatView: View {
                             .opacity(wallpaper.dim)
                             .ignoresSafeArea()
                     }
-                } else if themeStore.theme == .standard {
+                } else if activeTheme == .standard {
                     LumoAuraBackground(onDark: onDark).ignoresSafeArea()
                 } else {
                     Color(.systemBackground).ignoresSafeArea()
@@ -519,7 +553,7 @@ struct ChatView: View {
             }
             .onTapGesture { focused = false }
             .onChange(of: st.messages.count) { _, _ in
-                withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
@@ -616,11 +650,6 @@ struct ChatView: View {
                     } label: {
                         Label("工具箱", systemImage: "square.grid.2x2.fill")
                     }
-                    Button {
-                        showTools = true
-                    } label: {
-                        Label("工具清单", systemImage: "wrench.and.screwdriver")
-                    }
                     if !st.messages.isEmpty {
                         Text("已保存 \(st.messages.count) 条")
                             .font(.caption2)
@@ -674,31 +703,9 @@ struct ChatView: View {
         .sheet(isPresented: $showModels) {
             ModelPickerSheet().environmentObject(st)
         }
-        .sheet(isPresented: $showTools) {
-            NavigationStack {
-                List(ToolRunner.specs) { t in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(t.name).font(.system(.body, design: .monospaced))
-                        Text(t.description).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .onAppear {
-            st.leaveCode()
-            if let t = st.incomingFileText {
-                pendingFileText = t
-                pendingFileName = st.incomingFileName
-                st.incomingFileText = nil
-                st.incomingFileName = nil
-            }
-            if let d = st.incomingImage {
-                pendingImage = d
-                st.incomingImage = nil
-            }
-        }
-        .navigationTitle("\(ToolRunner.specs.count) 个工具")
-                .navigationBarTitleDisplayMode(.inline)
-            }
-        }
+        .onAppear { receiveAttachments() }
+        .onChange(of: st.incomingFileText) { _, _ in receiveAttachments() }
+        .onChange(of: st.incomingImage) { _, _ in receiveAttachments() }
         .alert("编辑这条消息", isPresented: Binding(
             get: { editingMsg != nil },
             set: { if !$0 { editingMsg = nil } }
@@ -714,11 +721,15 @@ struct ChatView: View {
         } message: {
             Text("修改后，从这条开始重新生成")
         }
-        .onChange(of: st.messages.count) { _, _ in
-            // 每条新消息落地一次，避免退出后对话丢失
-            st.saveCurrentMessages()
-            st.saveConversations()
+    }
+
+    private func receiveAttachments() {
+        guard !st.isCodeConversation else { return }
+        if let text = st.incomingFileText {
+            pendingFileText = text; pendingFileName = st.incomingFileName
+            st.incomingFileText = nil; st.incomingFileName = nil
         }
+        if let data = st.incomingImage { pendingImage = data; st.incomingImage = nil }
     }
 
     // MARK: 空状态
@@ -768,7 +779,7 @@ struct ChatView: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 7)
         .background {
-            if themeStore.theme == .standard {
+            if activeTheme == .standard {
                 Capsule().fill(Color.primary.opacity(0.055))
                     .overlay {
                         Capsule().strokeBorder(LumoTheme.violet.opacity(0.16), lineWidth: 0.6)
@@ -789,7 +800,7 @@ struct ChatView: View {
     /// 背景是深色时要换成浅色文字，否则看不清
     private var onDark: Bool {
         // Linux 终端主题：深色底，文字一律浅色
-        if themeStore.theme == .linux { return true }
+        if activeTheme == .linux { return true }
         if wallpaper.style == "custom" { return true }
         if wallpaper.style != "none" { return true }
         if wallpaper.image != nil { return wallpaper.isDark }
@@ -815,7 +826,7 @@ struct ChatView: View {
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
                                     .background {
-                                        if themeStore.theme == .standard {
+                                        if activeTheme == .standard {
                                             Capsule().fill(Color.primary.opacity(0.055))
                                                 .overlay {
                                                     Capsule().strokeBorder(LumoTheme.violet.opacity(0.15),
@@ -874,7 +885,7 @@ struct ChatView: View {
                 .padding(.vertical, 10)
                 .padding(.horizontal, 11)
                 .background {
-                    if themeStore.theme == .standard {
+                    if activeTheme == .standard {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(.ultraThinMaterial)
                             .overlay {
@@ -892,7 +903,7 @@ struct ChatView: View {
                     }
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: themeStore.theme == .standard ? 16 : 12,
+                    RoundedRectangle(cornerRadius: activeTheme == .standard ? 16 : 12,
                                      style: .continuous)
                         .strokeBorder(LinearGradient(colors: [LumoTheme.violet.opacity(0.38),
                                                               LumoTheme.blue.opacity(0.20)],
@@ -937,7 +948,7 @@ struct ChatView: View {
                         Label("工作区文件", systemImage: "internaldrive")
                     }
                 } label: {
-                    if themeStore.theme == .standard {
+                    if activeTheme == .standard {
                         Image(systemName: "plus")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(.white)
@@ -966,7 +977,7 @@ struct ChatView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .background {
-                    if themeStore.theme == .standard {
+                    if activeTheme == .standard {
                         RoundedRectangle(cornerRadius: 19, style: .continuous)
                             .fill(onDark ? AnyShapeStyle(Color.white.opacity(0.10))
                                          : AnyShapeStyle(Material.ultraThinMaterial))
@@ -976,7 +987,7 @@ struct ChatView: View {
                     }
                 }
                 .overlay {
-                    if themeStore.theme == .standard {
+                    if activeTheme == .standard {
                         RoundedRectangle(cornerRadius: 19, style: .continuous)
                             .strokeBorder(
                                 LinearGradient(
@@ -1003,7 +1014,7 @@ struct ChatView: View {
                     }
                 }
             } label: {
-                if themeStore.theme == .standard {
+                if activeTheme == .standard {
                     Image(systemName: voice.recording ? "waveform" : "mic.fill")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(voice.recording ? Color.white : Color.secondary)
@@ -1052,7 +1063,7 @@ struct ChatView: View {
                 pendingFileName = nil
             } label: {
                 Group {
-                    if themeStore.theme == .standard {
+                    if activeTheme == .standard {
                         Image(systemName: st.busy ? "stop.fill" : "arrow.up")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(.white)
@@ -1097,7 +1108,7 @@ struct ChatView: View {
             .padding(.vertical, 8)
             .background(.ultraThinMaterial)
             .overlay(alignment: .top) {
-                if themeStore.theme == .standard {
+                if activeTheme == .standard {
                     Rectangle()
                         .fill(LinearGradient(colors: [LumoTheme.blue.opacity(0.40),
                                                       LumoTheme.violet.opacity(0.40),
@@ -1272,7 +1283,7 @@ struct ChatView: View {
             Button("管理配置…") { showModels = true }
         } label: {
             HStack(spacing: 3) {
-                if themeStore.theme == .standard {
+                if activeTheme == .standard {
                     Image(systemName: "sparkle")
                         .font(.system(size: 7, weight: .bold))
                         .foregroundStyle(LumoTheme.violet)
@@ -1284,10 +1295,10 @@ struct ChatView: View {
                     .font(.system(size: 6, weight: .bold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, themeStore.theme == .standard ? 7 : 0)
-            .padding(.vertical, themeStore.theme == .standard ? 1.5 : 0)
+            .padding(.horizontal, activeTheme == .standard ? 7 : 0)
+            .padding(.vertical, activeTheme == .standard ? 1.5 : 0)
             .background {
-                if themeStore.theme == .standard {
+                if activeTheme == .standard {
                     Capsule().fill(LumoTheme.violet.opacity(0.11))
                         .overlay {
                             Capsule().strokeBorder(LumoTheme.violet.opacity(0.16),
@@ -1443,7 +1454,9 @@ struct MessageRow: View {
     var onDark: Bool = false
     var onBookmark: ((ChatMessage) -> Void)? = nil
     @EnvironmentObject private var themeStore: ThemeStore
-    private var theme: ThemeStyle { themeStore.style }
+    @Environment(\.verticalSizeClass) private var verticalClass
+    private var activeTheme: AppTheme { verticalClass == .compact ? themeStore.theme : .standard }
+    private var theme: ThemeStyle { activeTheme.style }
     /// 创造模式覆盖了就用它
     private var bubbleR: CGFloat {
         creativeRadius < 0 ? theme.bubbleRadius : CGFloat(creativeRadius)
@@ -1454,13 +1467,14 @@ struct MessageRow: View {
     @State private var speaking = false
 
     /// 只有「iOS 默认」主题走新的蓝紫光感样式，其它主题保持原样
-    private var plain: Bool { themeStore.theme == .standard }
+    private var plain: Bool { activeTheme == .standard }
 
     var body: some View {
         switch msg.role {
         case .user:
             HStack {
-                Spacer(minLength: 50)
+                Spacer(minLength: 24)
+                VStack(alignment: .trailing, spacing: 6) {
                 if let data = msg.imageData, let ui = UIImage(data: data) {
                     Image(uiImage: ui)
                         .resizable()
@@ -1471,7 +1485,7 @@ struct MessageRow: View {
                 if let ft = msg.fileText {
                     HStack(spacing: 5) {
                         Image(systemName: "doc.text.fill").font(.system(size: 10))
-                        Text(msg.fileName ?? "文件").font(.system(size: 11))
+                        Text(msg.fileName ?? "文件").font(.system(size: 11)).lineLimit(2)
                         Text("(\(ft.count) 字)").font(.system(size: 10)).opacity(0.7)
                     }
                     .foregroundStyle(.white.opacity(0.9))
@@ -1506,6 +1520,7 @@ struct MessageRow: View {
                         }
                     }
                     .textSelection(.enabled)
+                }
             }
 
         case .assistant:
@@ -1567,7 +1582,7 @@ struct MessageRow: View {
                 }
 
                 if !msg.text.isEmpty {
-                    HStack(spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 5)], alignment: .leading, spacing: 7) {
                         actionChip("复制", "doc.on.doc") {
                             UIPasteboard.general.string = msg.text
                         }
@@ -1597,7 +1612,6 @@ struct MessageRow: View {
                             try? md.write(to: u, atomically: true, encoding: .utf8)
                             ShareBus.shared.share(u)
                         }
-                        Spacer(minLength: 0)
                         if let at = msg.at {
                             Text(at, style: .time)
                                 .font(.system(size: 10))
@@ -1608,7 +1622,7 @@ struct MessageRow: View {
                 }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background {
@@ -1665,9 +1679,9 @@ struct MessageRow: View {
                         Image(systemName: "terminal").font(.system(size: 9))
                         Text(msg.toolName ?? "tool")
                             .font(.system(size: 11, weight: .medium))
-                        Text("结果")
+                        Text(msg.text.hasPrefix("error:") ? "失败" : "结果")
                             .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(msg.text.hasPrefix("error:") ? Color.red : Color.secondary)
                     }
                     .foregroundStyle(rowSubColor)
                 }

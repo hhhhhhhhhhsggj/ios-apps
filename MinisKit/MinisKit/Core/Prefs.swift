@@ -2,6 +2,39 @@ import SwiftUI
 import Combine
 import PhotosUI
 
+/// -1 不限工具轮数；0 仍发送正常的无工具请求。到达上限后只作一次无工具收尾。
+enum ToolRounds {
+    static let steps = [0, 5, 8, -1]
+    static func normalize(_ value: Int) -> Int {
+        switch value {
+        case 0: return 0
+        case 1...5: return 5
+        case 6...8: return 8
+        default: return -1
+        }
+    }
+    static var configured: Int {
+        let d = UserDefaults.standard
+        if d.bool(forKey: "dev.noTools") { return 0 }
+        return normalize(d.object(forKey: "pref.maxRounds") as? Int ?? -1)
+    }
+    static func label(_ n: Int) -> String { n < 0 ? "无限制" : String(n) }
+    static func canCall(_ completed: Int, limit: Int) -> Bool { limit < 0 || completed < limit }
+}
+
+@MainActor
+struct ToolRoundPicker: View {
+    @ObservedObject private var prefs = Prefs.shared
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("最大工具轮数")
+            Picker("最大工具轮数", selection: $prefs.maxRounds) {
+                ForEach(ToolRounds.steps, id: \.self) { n in Text(ToolRounds.label(n)).tag(n) }
+            }.pickerStyle(.segmented)
+        }
+    }
+}
+
 /// 用户可调偏好，存 UserDefaults
 @MainActor
 final class Prefs: ObservableObject {
@@ -48,7 +81,10 @@ final class Prefs: ObservableObject {
         appearance = d.object(forKey: "pref.appearance") as? Int ?? 0
         chatFontSize = d.object(forKey: "pref.chatFont") as? Double ?? 16
         codeFontSize = d.object(forKey: "pref.codeFont") as? Double ?? 12.5
-        maxRounds = d.object(forKey: "pref.maxRounds") as? Int ?? 8
+        let savedRounds = ToolRounds.configured
+        maxRounds = savedRounds
+        d.set(savedRounds, forKey: "pref.maxRounds")
+        for key in ["dev.maxRounds", "dev.noTools", "dev.singleRound"] { d.removeObject(forKey: key) }
         autoOpenWeb = d.object(forKey: "pref.autoWeb") as? Bool ?? true
         dismissAfterSend = d.object(forKey: "pref.dismissAfterSend") as? Bool ?? true
         consoleFontSize = d.object(forKey: "pref.consoleFont") as? Double ?? 12
@@ -67,7 +103,7 @@ final class Prefs: ObservableObject {
         appearance = 0
         chatFontSize = 16
         codeFontSize = 12.5
-        maxRounds = 8
+        maxRounds = -1
         autoOpenWeb = true
         dismissAfterSend = true
         consoleFontSize = 12
@@ -250,8 +286,7 @@ struct PreferencesView: View {
             }
 
             Section {
-                Stepper("工具最多 \(prefs.maxRounds < 0 ? "无限制" : "\(prefs.maxRounds) 轮")",
-                        value: $prefs.maxRounds, in: -1...30)
+                ToolRoundPicker()
                 Toggle("模型打开网页时自动弹窗", isOn: $prefs.autoOpenWeb)
                 Toggle("发送后自动收起键盘", isOn: $prefs.dismissAfterSend)
                 Toggle("后台保活（播放静音音频）", isOn: $prefs.keepAlive)
@@ -259,7 +294,7 @@ struct PreferencesView: View {
                 Text("对话行为")
             } footer: {
                 Text("""
-                工具轮数越多，模型能连续执行的步骤越多，但耗时和 token 也越多。
+                0 表示只聊天。5 / 8 轮后自动总结，多个并列调用算一轮。无限制会持续消耗额度，可手动停止。
 
                 后台保活通过播放静音音频让 App 在后台不被挂起，代价是每小时约 2–5% 电量。AI 跑长任务时再开。
                 """)

@@ -124,13 +124,43 @@ final class PythonRunner: NSObject, ObservableObject {
             let js = "void runCode(\(id), \(payload), \(argvJSON), \(stdinJSON))"
             w.evaluateJavaScript(js, completionHandler: nil)
             // 超时保护
-            Task {
+            Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                guard let self = self, !Task.isCancelled else { return }
                 if let cont = self.waits.removeValue(forKey: id) {
+                    // 超时说明页面里的 JS 线程很可能卡在死循环里：这条 result 回不来，
+                    // 后面所有调用也会被一起堵死。直接换掉 WebView，下次 ensure() 重新加载。
+                    self.recycle("执行超时 \(Int(timeout))s")
                     cont.resume(returning: "error: 执行超时 \(Int(timeout))s")
                 }
             }
         }
+    }
+
+    /// 给独立会话（PythonSession）让内存：AI 这边的运行器空闲时先把它释放掉，
+    /// 免得两个 Pyodide 实例同时驻留。下次 run/ensure 会按需重新加载，接口不变。
+    func releaseIfIdle() {
+        guard waits.isEmpty else { return }
+        guard case .ready = state else { return }
+        recycle("为会话让出内存")
+    }
+
+    /// 丢弃当前 WebView，WebKit 自行回收 WebContent 进程，把还在排队的调用一起放掉，
+    /// 下次 ensure() 会重新加载。用在超时之后：Python 在页面里同步执行，
+    /// 不换掉 WebView 的话后续调用会被一个死循环永远堵住。
+    private func recycle(_ reason: String) {
+        let pending = waits
+        waits.removeAll()
+        pending.values.forEach { $0.resume(returning: "error: 运行器已重置（\(reason)）") }
+        flushBoot(false)
+        if let w = web {
+            w.stopLoading()
+            w.uiDelegate = nil
+            w.configuration.userContentController.removeScriptMessageHandler(forName: "py")
+            w.removeFromSuperview()
+        }
+        web = nil
+        state = .idle
     }
 
     /// 把 work/ 里的文本文件同步到 Pyodide 的 /work

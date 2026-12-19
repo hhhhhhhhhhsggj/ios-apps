@@ -1,18 +1,29 @@
 import SwiftUI
 
 /// 脚本文件夹：Documents/scripts/ 下的 .py .js .sh .html
+///
+/// `.py` 走 `PythonSession` 持续会话：实时输出、随时输入、可中断；
+/// 其它类型保持原来的一次性执行。
 @MainActor
 struct ScriptsView: View {
     @ObservedObject private var store = ScriptStore.shared
+    @ObservedObject private var session = PythonSession.shared
+
     @State private var selected: String?
     @State private var code = ""
-    @State private var output = ""
+    @State private var output = ""          // 非 py 的输出
     @State private var running = false
     @State private var newName = ""
     @State private var showNew = false
     @State private var runArgs = ""
     @State private var runStdin = ""
     @State private var showOpts = false
+
+    private var isPy: Bool {
+        (selected ?? "").lowercased().hasSuffix(".py")
+    }
+
+    private var busy: Bool { isPy ? session.isActive : running }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -21,7 +32,11 @@ struct ScriptsView: View {
                     Label(n, systemImage: icon(n)).tag(n)
                 }
                 .onChange(of: selected) { _, n in
-                    if let n = n { code = store.read(n); output = "" }
+                    if let n = n {
+                        code = store.read(n)
+                        output = ""
+                        if n.lowercased().hasSuffix(".py") { session.prewarm() }
+                    }
                 }
                 HStack(spacing: 8) {
                     TextField("新脚本名.py", text: $newName)
@@ -51,14 +66,26 @@ struct ScriptsView: View {
                         } label: {
                             Image(systemName: "slider.horizontal.3")
                         }
-                        Button {
-                            Task { await run() }
-                        } label: {
-                            Label(running ? "运行中…" : "运行", systemImage: "play.fill")
-                                .font(.system(size: 13, weight: .semibold))
+                        if busy && isPy {
+                            // 中断：丢弃解释器所在的 WebView
+                            Button {
+                                session.stop()
+                            } label: {
+                                Label("停止", systemImage: "stop.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                        } else {
+                            Button {
+                                Task { await run() }
+                            } label: {
+                                Label("运行", systemImage: "play.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(running || busy)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(running)
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
@@ -68,7 +95,7 @@ struct ScriptsView: View {
                         TextField("参数（空格分隔）", text: $runArgs)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
-                        TextField("stdin 输入", text: $runStdin)
+                        TextField(isPy ? "预设输入（按行排队）" : "stdin 输入", text: $runStdin)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
                     }
@@ -83,20 +110,33 @@ struct ScriptsView: View {
                     }
 
                 Divider()
-                ScrollView {
-                    Text(output.isEmpty ? "输出会显示在这里" : output)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(output.isEmpty ? .secondary : .primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .textSelection(.enabled)
+                if isPy {
+                    PythonSessionOutput(session: session,
+                                        placeholder: "输出会实时显示在这里")
+                        .frame(height: 150)
+                    PythonSessionInputBar(session: session)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color(.secondarySystemBackground))
+                } else {
+                    ScrollView {
+                        Text(output.isEmpty ? "输出会显示在这里" : output)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(output.isEmpty ? .secondary : .primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .textSelection(.enabled)
+                    }
+                    .frame(height: 150)
+                    .background(Color(.secondarySystemBackground))
                 }
-                .frame(height: 150)
-                .background(Color(.secondarySystemBackground))
             }
         }
         .navigationTitle("脚本")
-        .onAppear { store.reload() }
+        .onAppear {
+            store.reload()
+            if isPy { session.prewarm() }
+        }
     }
 
     private func icon(_ n: String) -> String {
@@ -111,8 +151,18 @@ struct ScriptsView: View {
 
     private func run() async {
         guard let n = selected else { return }
-        running = true
         let args = runArgs.split(separator: " ").map(String.init)
+        if n.lowercased().hasSuffix(".py") {
+            guard !session.isActive else { return }
+            // 用编辑器里的最新内容（和 store 同步写回的）
+            let src = code.isEmpty ? store.read(n) : code
+            if !runStdin.isEmpty { session.enqueuePrefill(runStdin) }
+            // argv 沿用原有约定：PythonRunner 里 sys.argv = ['main.py'] + argv
+            let res = await session.run(code: src, name: n, argv: [n] + args, timeout: 0)
+            if res.hasPrefix("error: ") { output = res }
+            return
+        }
+        running = true
         output = await store.run(n, args: args, stdin: runStdin)
         running = false
     }

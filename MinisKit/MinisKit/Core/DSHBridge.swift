@@ -285,6 +285,11 @@ final class DSHBridge: ObservableObject {
     /// 调用插件工具。out 是插件 `output.render` 渲染出的模型可读文本（没有 render 时退回 JSON）。
     /// 失败一律以 `error: ` 开头，并说清真实原因（未运行 / 未知工具 / 参数不合法 / 插件抛错 / 超时）。
     func call(_ rawName: String, args: [String: Any]) async -> String {
+        // 网页端插件桥的工具（dsh_web_*）由 DSHWebBridge 负责：
+        // Tools.swift 把所有 dsh_ 前缀都先送到这里，这里再按名字分流，不用改 Tools.swift。
+        if rawName.hasPrefix("dsh_web_") {
+            return await DSHWebBridge.shared.call(rawName, args: args)
+        }
         let name = rawName.hasPrefix("dsh_") ? String(rawName.dropFirst(4)) : rawName
 
         if !NodeHost.shared.running {

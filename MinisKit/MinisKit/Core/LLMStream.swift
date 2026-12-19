@@ -3,12 +3,12 @@ import Foundation
 /// 流式对话：OpenAI 兼容走 SSE 增量；其余协议回退一次性返回
 extension LLMService {
 
-    /// 逐块返回正文与思考。onDelta 在后台线程调用，调用方负责跳主线程。
+    /// 逐块返回正文与思考。SSE 在服务 actor 合并，最多约 20 次/秒回到 MainActor，末尾强制冲刷。
     func streamChat(provider p: Provider, key: String,
                     system: String,
                     messages: [ChatMessage],
                     tools: [ToolSpec],
-                    onDelta: @escaping (String, String) -> Void) async throws -> LLMReply {
+                    onDelta: @escaping @MainActor (String, String) -> Void) async throws -> LLMReply {
 
         guard !key.isEmpty else { throw LLMError.noKey }
 
@@ -18,8 +18,8 @@ extension LLMService {
         guard p.kind == .openAI else {
             let r = try await chat(provider: p, key: key, system: system,
                                    messages: messages, tools: tools)
-            if !r.reasoning.isEmpty { onDelta("", r.reasoning) }
-            if !r.text.isEmpty { onDelta(r.text, "") }
+            if !r.reasoning.isEmpty { await onDelta("", r.reasoning) }
+            if !r.text.isEmpty { await onDelta(r.text, "") }
             return r
         }
 
@@ -30,7 +30,7 @@ extension LLMService {
 
     private func openAIStream(_ p: Provider, _ key: String, _ system: String,
                               _ msgs: [ChatMessage], _ tools: [ToolSpec],
-                              _ onDelta: @escaping (String, String) -> Void) async throws -> LLMReply {
+                              _ onDelta: @escaping @MainActor (String, String) -> Void) async throws -> LLMReply {
         guard let url = LLMService.openAIEndpoint(p.baseURL) else {
             throw LLMError.badURL
         }
@@ -75,6 +75,8 @@ extension LLMService {
         }
 
         var reply = LLMReply()
+        var buffered = "", thoughts = ""
+        var lastUpdate: TimeInterval = 0
         var acc: [Int: (id: String, name: String, args: String)] = [:]
 
         for try await line in bytes.lines {
@@ -98,16 +100,21 @@ extension LLMService {
             let delta = ch["delta"] as? [String: Any] ?? [:]
             if let c = delta["content"] as? String, !c.isEmpty {
                 reply.text += c
-                onDelta(c, "")
+                buffered += c
             }
             if let rc = delta["reasoning_content"] as? String, !rc.isEmpty {
                 reply.reasoning += rc
-                onDelta("", rc)
+                thoughts += rc
             } else if let rc = delta["reasoning"] as? String, !rc.isEmpty {
                 reply.reasoning += rc
-                onDelta("", rc)
+                thoughts += rc
             }
 
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastUpdate >= 0.05, !buffered.isEmpty || !thoughts.isEmpty {
+                await onDelta(buffered, thoughts)
+                buffered = ""; thoughts = ""; lastUpdate = now
+            }
             if let tcs = delta["tool_calls"] as? [[String: Any]] {
                 for tc in tcs {
                     let i = tc["index"] as? Int ?? 0
@@ -122,6 +129,8 @@ extension LLMService {
             }
         }
 
+        try Task.checkCancellation()
+        if !buffered.isEmpty || !thoughts.isEmpty { await onDelta(buffered, thoughts) }
         reply.toolCalls = acc.keys.sorted().compactMap { k in
             guard let v = acc[k], !v.name.isEmpty else { return nil }
             return ToolCall(id: v.id.isEmpty ? UUID().uuidString : v.id,
