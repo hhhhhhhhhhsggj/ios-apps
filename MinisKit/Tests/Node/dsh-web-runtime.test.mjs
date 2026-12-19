@@ -89,7 +89,7 @@ test('真实 DSH 网页端插件的契约：__ModuleLoader__ + apply(ctx) + inje
   assert.equal(r.ok, true, r.error)
   assert.equal(r.module, 'apply')
   assert.deepEqual(r.declaredInject, ['slots', 'sidebarRight', 'sidebarRightTabs'])
-  assert.deepEqual(r.services, ['slots', 'sidebarRight', 'sidebarRightTabs'])
+  assert.deepEqual(r.services, ['slots', 'sidebarRight', 'sidebarRightTabs', 'locale', 'layout'])
   // 注册收集：一个右侧栏标签类型 + 两个插槽
   assert.equal(r.tabs.length, 1)
   assert.equal(r.tabs[0].kind, 'plan-note')
@@ -112,6 +112,66 @@ test('真实 DSH 网页端插件的契约：__ModuleLoader__ + apply(ctx) + inje
   // 只有一个可打开视图 → 载入后自动调起它（真实加载后直接把界面显示出来）
   assert.equal(r.activeView, 'tab:plan-note')
   assert.ok(messages.some((m) => m.type === 'view_opened' && m.view === 'tab:plan-note'))
+})
+
+test('面板型插件（dsh-cyberegg 0.1.8 的注册形状）：locale + main 面板 + 侧栏入口 → 可直接打开', async () => {
+  const { runtime, win } = makeRuntime()
+  const { host, messages } = makeHost(runtime, win)
+  const r = await load(host, 'web-panel-page')
+
+  assert.equal(r.ok, true, r.error)
+  assert.deepEqual(r.declaredInject, ['slots', 'locale'])
+  assert.deepEqual(r.localeNamespaces, ['fixture-panel'])
+
+  // main 插槽 → 可打开的整页面，标题来自 sidebar.panellist 的 label()（由插件自己的文案给出）
+  const page = r.views.find((v) => v.id === 'page:panel-fixture')
+  assert.ok(page, JSON.stringify(r.views))
+  assert.equal(page.kind, 'page')
+  assert.equal(page.title, '面板')
+  assert.equal(page.openable, true)
+
+  // sidebar.panellist 只是入口按钮：识别为入口，并指向对应的 main 面板
+  const entry = r.views.find((v) => v.id === 'entry:panel-fixture')
+  assert.ok(entry, JSON.stringify(r.views))
+  assert.equal(entry.kind, 'entry')
+  assert.equal(entry.openable, true)
+
+  // 只有一个真正可渲染的页面 → 载入后自动调起它
+  assert.equal(r.activeView, 'page:panel-fixture')
+  assert.ok(messages.some((m) => m.type === 'view_opened' && m.view === 'page:panel-fixture'))
+
+  // 从侧栏入口也能调起同一个面板（别名解析）
+  const viaEntry = JSON.parse(host.openView('entry:panel-fixture'))
+  assert.equal(viaEntry.ok, true, viaEntry.error)
+  assert.equal(viaEntry.view, 'page:panel-fixture')
+  assert.equal(viaEntry.kind, 'page')
+  assert.equal(viaEntry.title, '面板')
+})
+
+test('locale / layout：t() 只用插件自己的文案，缺文案原样返回；selectPanel(null) 表示返回对话', async () => {
+  const { runtime, win } = makeRuntime()
+  const { host, messages } = makeHost(runtime, win)
+  const source = `
+    window.__ModuleLoader__.load({ id: 'svc', factory(require) {
+      const React = require('react')
+      return {
+        inject: ['locale', 'layout'],
+        apply(ctx) {
+          ctx.locale.register('ns', { zh: { hello: '你好 {name}', only: '只有中文' }, en: { hello: 'hi {name}' } })
+          const t = ctx.locale.bind('ns')
+          const unbound = ctx.locale.bind('not-registered')
+          window.__svcOut = [t('hello', { name: '世界' }), t('only'), t('nope'), unbound('nope')]
+          window.__layoutKind = typeof ctx.get('layout').selectPanel
+          ctx.get('layout').selectPanel(null)
+        }
+      }
+    }})`
+  const r = JSON.parse(await host.openPlugin({ id: 'svc', title: 'svc', entry: '', source, view: '' }))
+  assert.equal(r.ok, true, r.error)
+  assert.deepEqual(Array.from(win.__svcOut), ['你好 世界', '只有中文', 'nope', 'nope'])
+  assert.equal(win.__layoutKind, 'function')
+  assert.equal(r.selectedPanel, '')
+  assert.ok(messages.some((m) => m.type === 'panel_select' && m.text === ''))
 })
 
 test('页面调起：openView 渲染已注册视图，不可渲染的插槽如实报原因', async () => {

@@ -6,6 +6,9 @@ import SwiftUI
 /// `top / bottom / leading / trailing` 是安全区（刘海、灵动岛、Home 指示条）四边的内缩量。
 /// 各桌面把 GeometryReader 直接放在安全区内，此时四项都是 0；
 /// 如果某个视图自己忽略了安全区，再把这四个值显式传进来即可。
+///
+/// `portrait` 为 true 时桌面进入竖屏单栏：窗口不按 `center / size` 摆放，而是铺满工作区（最大化），
+/// 模型里的横屏几何保持不变，横屏回来立刻恢复。缩放仍按安全区尺寸算，所以竖屏不会溢出。
 struct DesktopMetrics {
     let w: CGFloat
     let h: CGFloat
@@ -13,6 +16,8 @@ struct DesktopMetrics {
     let bottom: CGFloat
     let leading: CGFloat
     let trailing: CGFloat
+    /// 竖屏单栏（最大化）模式
+    let portrait: Bool
 
     static let baseW: CGFloat = 844
     static let baseH: CGFloat = 390
@@ -21,13 +26,15 @@ struct DesktopMetrics {
          top: CGFloat = 0,
          bottom: CGFloat = 0,
          leading: CGFloat = 0,
-         trailing: CGFloat = 0) {
+         trailing: CGFloat = 0,
+         portrait: Bool = false) {
         self.w = w.isFinite ? max(1, w) : 1
         self.h = h.isFinite ? max(1, h) : 1
         self.top = max(0, top)
         self.bottom = max(0, bottom)
         self.leading = max(0, leading)
         self.trailing = max(0, trailing)
+        self.portrait = portrait
     }
 
     // MARK: 安全区

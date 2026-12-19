@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor
 struct LinuxDesktop: View {
     @EnvironmentObject private var st: AppState
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var wins: [DesktopWindow] = []
     @State private var input = ""
@@ -42,7 +44,8 @@ struct LinuxDesktop: View {
 
     var body: some View {
         GeometryReader { geo in
-            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
+            let portrait = DesktopLayoutMode.portrait(verticalSizeClass)
+            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height, portrait: portrait)
             let inset = m.s(6)
             let work = CGRect(x: inset,
                               y: inset,
@@ -62,16 +65,18 @@ struct LinuxDesktop: View {
                         active: wins.desktopIsActive(w.id),
                         cascade: wins.firstIndex(where: { $0.id == w.id }) ?? 0,
                         onFocus: { wins.desktopFocus(w.id) },
-                        onClose: { withAnimation(.easeInOut(duration: 0.15)) { wins.desktopClose(w.id) } },
+                        onClose: { withAnimation(DesktopMotion.window(reduceMotion)) { wins.desktopClose(w.id) } },
                         onMove: { c in wins.desktopMove(w.id, to: c) },
                         onResize: { sz, c in wins.desktopResize(w.id, to: sz, center: c) },
-                        onZoom: { withAnimation(.easeInOut(duration: 0.15)) { wins.desktopZoom(w.id) } },
+                        onZoom: { withAnimation(DesktopMotion.window(reduceMotion)) { wins.desktopZoom(w.id) } },
                         onFont: { s in wins.desktopFont(w.id, scale: s) }
                     ) {
                         appContent(w)
                     }
                     .zIndex(wins.desktopZIndex(w.id) + 1)
-                    .transition(.scale(scale: 0.96).combined(with: .opacity))
+                    .desktopWindowSlot(active: wins.desktopIsActive(w.id), portrait: portrait)
+                    .transition(DesktopMotion.windowTransition(
+                        reduceMotion, insertion: .scale(scale: 0.96).combined(with: .opacity)))
                 }
 
                 exitButton(m: m)
@@ -79,6 +84,8 @@ struct LinuxDesktop: View {
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .coordinateSpace(name: "desktop")
+            .animation(DesktopMotion.layout(reduceMotion), value: portrait)
+            .animation(DesktopMotion.window(reduceMotion), value: wins.last?.id)
         }
         .background { bg.ignoresSafeArea() }
         .preferredColorScheme(.dark)
@@ -162,7 +169,7 @@ struct LinuxDesktop: View {
         log.append("lumo@iphone:~$ " + text)
         input = ""
         if let c = cmds.first(where: { $0.cmd == t }) {
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(DesktopMotion.window(reduceMotion)) {
                 wins.desktopOpen(c.kind, decor: c.decor)
             }
         } else if t == "clear" {

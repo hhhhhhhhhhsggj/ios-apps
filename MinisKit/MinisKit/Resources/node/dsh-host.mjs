@@ -278,6 +278,7 @@ export async function createDshHost(options) {
         hasClient: p.hasClient,
         clientPlatform: p.clientPlatform,
         clientEntry: p.clientEntry,
+        webOnly: p.webOnly === true,
         hasDshGo: p.hasDshGo,
         dir: p.dir,
       })),
@@ -523,6 +524,7 @@ export async function createDshHost(options) {
       hasClient: false,
       clientPlatform: '',
       clientEntry: '',
+      webOnly: false,
       hasDshGo: false,
       dshGoTitle: '',
       entry: '',
@@ -655,15 +657,24 @@ export async function createDshHost(options) {
 
     status.state = 'loaded'
     if (status.tools.length === 0) {
+      // 没有工具不等于坏了：很多真实插件（例如 dsh-cyberegg 0.1.8）的功能整个在浏览器半侧，
+      // 宿主半侧只挂 webServer 路由、不注册工具。这里如实说明，并指向能打开它网页界面的入口。
+      status.webOnly = status.hasClient
       status.reason = status.hasClient
-        ? `宿主半侧已载入，但没有注册工具（没有可用的 ctx.tools.register）。功能在浏览器半侧（${status.clientEntry}，dsh.client platform=${status.clientPlatform}），Lumo 不提供 DSH Web 客户端运行时。`
+        ? `没有注册宿主工具（正常：这是网页端插件，界面在浏览器半侧 ${status.clientEntry}）。` +
+          '用 App 的「插件 → 插件页」直接打开，或让 AI 调 dsh_web_open。' +
+          '注意：Lumo 没有 DSH 的 webServer，插件自己的 /plugins/… /api/… 宿主路由不提供。'
         : '宿主半侧已载入，但没有注册任何工具'
     }
     if (status.hasDshGo) {
       status.notes.push('插件带 dshGo 清单（dsh-go App 的原生插槽），Lumo 没有 dshGo 桥接，原生插槽不生效')
     }
     if (status.skippedInjects.length > 0) {
-      status.notes.push(`未满足的 ctx.inject 依赖：${status.skippedInjects.join('、')}（对应回调没有执行）`)
+      const lacksWebServer = status.skippedInjects.includes('webServer')
+      status.notes.push(
+        `未满足的 ctx.inject 依赖：${status.skippedInjects.join('、')}（对应回调没有执行）` +
+        (lacksWebServer ? '；Lumo 没有 DSH 的 webServer，插件的宿主 HTTP 路由不提供，浏览器半侧里读这些路由的功能会显示读不到' : '')
+      )
     }
     if (status.events.length > 0) {
       status.notes.push(`插件监听了事件 ${status.events.join('、')}；Lumo 不产生 DSH 的会话/引擎事件，这些回调不会触发`)
@@ -694,7 +705,7 @@ export async function createDshHost(options) {
           name: dirName, dir: join(pluginsDir, dirName), packageName: dirName, version: '', title: dirName,
           description: '', homepage: '', state: 'failed', reason: '宿主内部错误：' + errorText(e),
           tools: [], notes: [], needs: [], skippedInjects: [], events: [], hasClient: false,
-          clientPlatform: '', clientEntry: '', hasDshGo: false, dshGoTitle: '', entry: '',
+          clientPlatform: '', clientEntry: '', webOnly: false, hasDshGo: false, dshGoTitle: '', entry: '',
         }
       }
       plugins.push(status)

@@ -9,6 +9,10 @@ struct ToolInspector: View {
     @State private var running = false
     @State private var confirm = false
     @State private var copied = false
+    @State private var promptCopied = false
+    @AppStorage("tools.pinned") private var pins = ""
+    private var pinned: Bool { pins.split(separator: ",").contains(Substring(spec.name)) }
+    private var examples: [String: String] { ToolGuide.example(spec.name) }
 
     private var needed: Int { ToolAccess.minimum(spec.name, fields) }
     private var keys: [String] {
@@ -20,9 +24,24 @@ struct ToolInspector: View {
     var body: some View {
         Form {
             Section {
+                Text(spec.name).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                 Text(spec.description).textSelection(.enabled)
                 Label("最低权限：\(ToolAccess.labels[needed])", systemImage: "shield")
                     .foregroundStyle(needed > level ? Color.orange : Color.secondary)
+            }
+            Section("在对话里这样说") {
+                Text(ToolGuide.prompt(spec)).font(.callout).textSelection(.enabled)
+                Button { UIPasteboard.general.string = ToolGuide.prompt(spec); promptCopied = true } label: {
+                    Label(promptCopied ? "已复制，回到对话粘贴" : "复制指令", systemImage: promptCopied ? "checkmark" : "doc.on.doc")
+                }
+                if spec.name == "ai_say" {
+                    Text("它是发给你看的文字消息，不是语音；朗读请用 speak。请选标准或完全权限，工具轮数不能为 0。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if !examples.isEmpty {
+                    Button("填入示例参数", systemImage: "text.badge.plus") { fields = examples; output = nil }
+                        .disabled(running)
+                }
             }
             if !keys.isEmpty {
                 Section("参数") {
@@ -55,7 +74,16 @@ struct ToolInspector: View {
                 }
             }
         }
-        .navigationTitle(spec.name).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    var names = Set(pins.split(separator: ",").map(String.init))
+                    if pinned { names.remove(spec.name) } else { names.insert(spec.name) }
+                    pins = names.sorted().joined(separator: ",")
+                } label: { Label(pinned ? "取消常用" : "加入常用", systemImage: pinned ? "star.fill" : "star") }
+            }
+        }
+        .navigationTitle(ToolGuide.title(spec.name)).navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .confirmationDialog("确定执行 \(spec.name)？", isPresented: $confirm, titleVisibility: .visible) {
             Button("执行", role: spec.name == "fs_delete" ? .destructive : nil) { run() }

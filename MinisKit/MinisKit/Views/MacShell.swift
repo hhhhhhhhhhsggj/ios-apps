@@ -5,6 +5,9 @@ import SwiftUI
 @MainActor
 struct MacShell: View {
     @EnvironmentObject private var st: AppState
+    /// 竖屏单栏（窗口铺满工作区）/ 横屏多窗口，只由 size class 决定，不强制旋转
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showSidebar = true
     @State private var wins: [DesktopWindow] = []
     @State private var now = Date()
@@ -45,10 +48,14 @@ struct MacShell: View {
 
     var body: some View {
         GeometryReader { geo in
-            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
+            let portrait = DesktopLayoutMode.portrait(verticalSizeClass)
+            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height, portrait: portrait)
             let size = geo.size
-            let sideW = showSidebar ? min(max(150, m.s(200)), size.width * 0.34) : 0
-            let railW = iconRailWidth(m)
+            // 竖屏单栏：侧栏不占位（会话列表仍可从聊天页的会话入口打开），图标栏在有窗口时让位给最大化窗口
+            let sidebarOpen = showSidebar && !portrait
+            let sideW = sidebarOpen ? min(max(150, m.s(200)), size.width * 0.34) : 0
+            let railVisible = wins.desktopRailVisible(portrait: portrait)
+            let railW = railVisible ? iconRailWidth(m) : 0
             let dockClear = m.dockH + m.s(12)
             let topY = m.menuH + m.s(4)
             let work = CGRect(x: sideW + m.s(4),
@@ -57,8 +64,10 @@ struct MacShell: View {
                               height: max(120, size.height - topY - dockClear))
 
             ZStack(alignment: .topLeading) {
-                // 桌面图标（右上，避开菜单栏与 Dock）
-                iconRail(m: m, size: size)
+                // 桌面图标（右上，避开菜单栏与 Dock；竖屏没有窗口时居中当主屏）
+                if railVisible {
+                    iconRail(m: m, size: size, centered: portrait)
+                }
 
                 // 窗口
                 ForEach(wins) { w in
@@ -71,16 +80,18 @@ struct MacShell: View {
                         active: wins.desktopIsActive(w.id),
                         cascade: wins.firstIndex(where: { $0.id == w.id }) ?? 0,
                         onFocus: { wins.desktopFocus(w.id) },
-                        onClose: { withAnimation(.easeInOut(duration: 0.18)) { wins.desktopClose(w.id) } },
+                        onClose: { withAnimation(DesktopMotion.window(reduceMotion)) { wins.desktopClose(w.id) } },
                         onMove: { c in wins.desktopMove(w.id, to: c) },
                         onResize: { sz, c in wins.desktopResize(w.id, to: sz, center: c) },
-                        onZoom: { withAnimation(.easeInOut(duration: 0.18)) { wins.desktopZoom(w.id) } },
+                        onZoom: { withAnimation(DesktopMotion.window(reduceMotion)) { wins.desktopZoom(w.id) } },
                         onFont: { s in wins.desktopFont(w.id, scale: s) }
                     ) {
                         appContent(w)
                     }
                     .zIndex(wins.desktopZIndex(w.id) + 1)
-                    .transition(.asymmetric(
+                    .desktopWindowSlot(active: wins.desktopIsActive(w.id), portrait: portrait)
+                    .transition(DesktopMotion.windowTransition(
+                        reduceMotion,
                         insertion: .scale(scale: 0.92).combined(with: .opacity),
                         removal: .scale(scale: 0.94).combined(with: .opacity)))
                 }
@@ -95,16 +106,21 @@ struct MacShell: View {
                 .allowsHitTesting(true)
                 .zIndex(500)
 
-                // 会话侧栏 + 开关
-                if showSidebar {
+                // 会话侧栏 + 开关（横屏专属；竖屏单栏时不占空间）
+                if sidebarOpen {
                     sidebar(m: m, size: size)
                         .zIndex(900)
                 }
-                sidebarToggle(m: m)
-                    .zIndex(950)
+                if !portrait {
+                    sidebarToggle(m: m)
+                        .zIndex(950)
+                }
             }
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .coordinateSpace(name: "desktop")
+            // 横竖切换：窗口 / 图标栏 / 栏位平滑过渡；减弱动态时退化为短淡化
+            .animation(DesktopMotion.layout(reduceMotion), value: portrait)
+            .animation(DesktopMotion.window(reduceMotion), value: wins.last?.id)
         }
         .background { wallpaper.ignoresSafeArea() }
         .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
@@ -228,7 +244,7 @@ struct MacShell: View {
         return cell * CGFloat(railCols) + m.s(8) + m.s(10)
     }
 
-    private func iconRail(m: DesktopMetrics, size: CGSize) -> some View {
+    private func iconRail(m: DesktopMetrics, size: CGSize, centered: Bool = false) -> some View {
         let side = iconSide(m)
         let cell = iconCellWidth(side, m)
         let columns = Array(repeating: GridItem(.fixed(cell), spacing: m.s(2)), count: railCols)
@@ -256,14 +272,14 @@ struct MacShell: View {
         }
         .frame(width: railW, alignment: .trailing)
         .padding(.top, m.menuH + m.s(8))
-        .padding(.trailing, m.s(6))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(.trailing, centered ? 0 : m.s(6))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: centered ? .top : .topTrailing)
     }
 
     private func iconButton(_ a: MacApp, side: CGFloat, m: DesktopMetrics, bounds: CGRect) -> some View {
         let cell = iconCellWidth(side, m)
         return Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
+            withAnimation(DesktopMotion.window(reduceMotion)) {
                 wins.desktopOpen(a.kind, decor: a.decor)
             }
         } label: {
@@ -348,7 +364,7 @@ struct MacShell: View {
 
     private func dockIcon(_ title: String, _ img: String, dockSize: CGFloat) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
+            withAnimation(DesktopMotion.window(reduceMotion)) {
                 wins.desktopOpen(kindForDock(img), decor: "")
             }
         } label: {
@@ -464,7 +480,7 @@ struct MacShell: View {
             Spacer(minLength: 0)
             HStack(spacing: 0) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { showSidebar.toggle() }
+                    withAnimation(DesktopMotion.window(reduceMotion)) { showSidebar.toggle() }
                 } label: {
                     Image(systemName: showSidebar
                           ? "chevron.left.circle.fill" : "chevron.right.circle.fill")

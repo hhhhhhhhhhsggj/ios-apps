@@ -74,6 +74,7 @@ struct ChatMessage: Identifiable, Equatable, Codable {
     var toolCalls: [ToolCall] = []
     var toolName: String? = nil
     var toolCallID: String? = nil
+    var elapsedMS: Int? = nil
     /// 用户附带的图片（已压缩的 JPEG）
     var imageData: Data? = nil
     /// 模型这次的思考过程（仅展示，不参与上下文）

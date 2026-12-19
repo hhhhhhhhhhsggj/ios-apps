@@ -1,298 +1,422 @@
 import SwiftUI
+import UIKit
 
-/// 工作区文件树
-struct FileNode: Identifiable {
-    let id = UUID()
-    let url: URL
-    let isDir: Bool
-    var children: [FileNode] = []
-}
+// MARK: - 工作区
+//
+// work/ 目录的原生工作区：顶部摘要、快速搜索与排序、一键新建、空状态；
+// 每行给出「编辑（点行）/ 预览或运行（行尾按钮）/ 更多（菜单）」三个入口。
+// 文件仍存在原来的 Documents/work 目录，旧数据与运行、预览、分享、删除能力全部保留。
 
-/// 编辑器：浏览沙盒 work 目录、编辑源码、实时预览
 struct EditorView: View {
-    @State private var nodes: [FileNode] = []
-    @State private var currentPath: String?
-    @State private var text = ""
-    @State private var dirty = false
+    @State private var items: [WorkspaceItem] = []
+    @State private var query = ""
+    @State private var openRel: String?
+    @State private var showNew = false
+    @State private var newName = ""
+    @State private var pendingDelete: WorkspaceItem?
     @State private var showPreview = false
     @State private var previewSrc: WebView.Source = .html("")
     @State private var previewTitle = ""
-    @State private var showNewFile = false
-    @State private var newName = ""
-    @State private var showBrowser = false
-    @State private var showAPI = false
-    @AppStorage("pref.codeFont") private var codeFont: Double = 12.5
     @State private var runURL: URL?
     @State private var runRel = ""
+    @State private var showBrowser = false
+    @State private var showAPI = false
+    @AppStorage("pref.workSortKey") private var sortRaw = WorkspaceSort.name.rawValue
+    @AppStorage("pref.workSortAsc") private var sortAsc = true
+    @Environment(\.colorScheme) private var scheme
+
+    private var sortKey: WorkspaceSort { WorkspaceSort(rawValue: sortRaw) ?? .name }
+
+    private var files: [WorkspaceItem] { items.filter { !$0.isDir } }
+    private var folders: [WorkspaceItem] { items.filter { $0.isDir } }
+    private var totalSize: Int { files.reduce(0) { $0 + $1.size } }
+
+    private var shown: [WorkspaceItem] {
+        let k = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = k.isEmpty ? files : files.filter { $0.rel.lowercased().contains(k) }
+        return WorkspaceFiles.sort(base, by: sortKey, ascending: sortAsc)
+    }
 
     var body: some View {
-        Group {
-            List {
-                Section {
-                    if nodes.isEmpty {
-                        Text("工作区为空").foregroundStyle(.secondary)
-                    }
-                    ForEach(nodes) { n in row(n, depth: 0) }
-                } header: {
-                    HStack {
-                        Text("work/")
-                        Spacer()
-                        Button {
-                            newName = ""; showNewFile = true
-                        } label: { Image(systemName: "plus") }
-                    }
-                }
+        ZStack {
+            LumoAuraBackground().ignoresSafeArea()
 
-                if currentPath != nil {
-                    Section("编辑：\(currentPath!)") {
-                        TextEditor(text: $text)
-                            .font(.system(size: codeFont, design: .monospaced))
-                            .frame(minHeight: 320)
-                            .scrollContentBackground(.hidden)
-                            .padding(6)
-                            .background(Color(.secondarySystemBackground),
-                                        in: RoundedRectangle(cornerRadius: 10,
-                                                             style: .continuous))
-                            .onChange(of: text) { _, _ in dirty = true }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    summary
+
+                    if files.isEmpty && query.isEmpty {
+                        emptyWorkspace
+                    } else {
+                        searchRow
+                        if shown.isEmpty {
+                            filteredEmpty
+                        } else {
+                            listHeader
+                            listCard
+                        }
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 34)
             }
-            .navigationTitle("代码")
-            .toolbar {
-                KeyboardDoneBar { dismissKeyboard() }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            save()
-                        } label: { Label("保存", systemImage: "square.and.arrow.down") }
-                        Button {
-                            preview()
-                        } label: { Label("预览", systemImage: "safari") }
-                        Button {
-                            showBrowser = true
-                        } label: { Label("浏览器", systemImage: "globe") }
-                        Button {
-                            showAPI = true
-                        } label: { Label("API 调试", systemImage: "network") }
-                        Button {
-                            if let f = PreviewKit.formatJSON(text) {
-                                text = f
-                                dirty = true
-                            }
-                        } label: {
-                            Label("格式化 JSON", systemImage: "text.alignleft")
-                        }
-                        Button {
-                            UIPasteboard.general.string = text
-                        } label: {
-                            Label("复制全文", systemImage: "doc.on.doc")
-                        }
-                        Divider()
-                        Button {
-                            reload()
-                        } label: { Label("重新读取", systemImage: "arrow.clockwise") }
-                        if let p = currentPath {
-                            Button(role: .destructive) {
-                                deleteFile(p)
-                            } label: {
-                                Label("删除此文件", systemImage: "trash")
-                            }
-                        }
-                    } label: { Image(systemName: "ellipsis.circle") }
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable { reload() }
+        }
+        .navigationTitle("工作区")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        newName = ""
+                        showNew = true
+                    } label: { Label("新建文件", systemImage: "doc.badge.plus") }
+                    Button {
+                        reload()
+                    } label: { Label("重新扫描", systemImage: "arrow.clockwise") }
+                    Divider()
+                    Button {
+                        showBrowser = true
+                    } label: { Label("浏览器", systemImage: "globe") }
+                    Button {
+                        showAPI = true
+                    } label: { Label("API 调试", systemImage: "network") }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 15, weight: .medium))
                 }
+                .accessibilityLabel("工作区菜单")
             }
-            .onAppear(perform: reload)
-            .sheet(item: Binding(
-                get: { runURL.map { RunTarget(url: $0, rel: runRel) } },
-                set: { if $0 == nil { runURL = nil } })) { t in
+        }
+        .onAppear(perform: reload)
+        .navigationDestination(item: $openRel) { rel in
+            WorkspaceEditorView(rel: rel)
+        }
+        .alert("新建文件", isPresented: $showNew) {
+            TextField("index.html 或 pages/about.md", text: $newName)
+            Button("创建") { createFile() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("支持带子目录的路径，会自动建好目录与基础模板。")
+        }
+        .confirmationDialog(
+            "删除文件？",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingDelete
+        ) { item in
+            Button("删除 \(item.name)", role: .destructive) { delete(item) }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text("将从 work/ 移除 \(item.rel)，无法恢复。")
+        }
+        .sheet(isPresented: $showPreview) {
+            PreviewSheet(source: previewSrc, title: previewTitle)
+        }
+        .sheet(item: Binding(
+            get: { runURL.map { RunTarget(url: $0, rel: runRel) } },
+            set: { if $0 == nil { runURL = nil } })) { t in
                 RunSheet(file: t.url, relPath: t.rel)
             }
-            .sheet(isPresented: $showPreview) {
-                PreviewSheet(source: previewSrc, title: previewTitle)
-            }
-            .fullScreenCover(isPresented: $showAPI) {
-                APIDebugView()
-            }
-            .fullScreenCover(isPresented: $showBrowser) {
-                NavigationStack {
-                    BrowserView()
-                        .toolbar {
-                            ToolbarItem(placement: .topBarTrailing) {
-                                Button("完成") { showBrowser = false }
-                            }
+        .fullScreenCover(isPresented: $showAPI) {
+            APIDebugView()
+        }
+        .fullScreenCover(isPresented: $showBrowser) {
+            NavigationStack {
+                BrowserView()
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { showBrowser = false }
                         }
-                }
-            }
-            .alert("新建文件", isPresented: $showNewFile) {
-                TextField("index.html", text: $newName)
-                Button("创建") { createFile() }
-                Button("取消", role: .cancel) {}
+                    }
             }
         }
     }
 
-    // MARK: 行
+    // MARK: 顶部摘要
 
-    private func row(_ n: FileNode, depth: Int) -> AnyView {
-        if n.isDir {
-            return AnyView(
-                DisclosureGroup {
-                    AnyView(ForEach(n.children) { c in
-                        self.row(c, depth: depth + 1)
-                    })
-                } label: {
-                    Label(n.url.lastPathComponent, systemImage: "folder")
-                }
-            )
-        }
-        return AnyView(
-            Button {
-                open(n.url)
-            } label: {
-                HStack {
-                    Label(n.url.lastPathComponent, systemImage: icon(n.url))
-                        .font(.system(.body, design: .monospaced))
-                    Spacer()
-                    if currentPath == rel(n.url) {
-                        Image(systemName: "checkmark").foregroundStyle(.tint)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
+    private var summary: some View {
+        LumoSummaryCard(
+            symbol: "folder.fill",
+            colors: [LumoTheme.blue, LumoTheme.violet],
+            title: "work/",
+            subtitle: files.isEmpty
+                ? "工作区还没有文件，点上方的加号新建一个"
+                : "\(files.count) 个文件 · \(folders.count) 个文件夹 · 共 \(WorkspaceFiles.sizeText(totalSize))",
+            pill: files.isEmpty ? nil : "\(files.count)",
+            pillIcon: "doc.on.doc.fill",
+            trailing: AnyView(
                 Button {
-                    previewFile(n.url)
-                } label: {
-                    Label("预览", systemImage: "eye")
-                }
-                if canRun(n.url) {
-                    Button {
-                        runFile(n.url)
-                    } label: {
-                        Label("运行", systemImage: "play.fill")
-                    }
-                }
-                Button {
-                    ShareBus.shared.share(n.url)
-                } label: {
-                    Label("分享", systemImage: "square.and.arrow.up")
-                }
-                Divider()
-                Button(role: .destructive) {
-                    try? FileManager.default.removeItem(at: n.url)
                     reload()
                 } label: {
-                    Label("删除", systemImage: "trash")
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(LumoTheme.violet)
+                        .frame(width: 34, height: 34)
+                        .background(LumoTheme.violet.opacity(scheme == .dark ? 0.22 : 0.11),
+                                    in: Circle())
                 }
-            }
+                .buttonStyle(LumoPressStyle(scale: 0.92))
+                .accessibilityLabel("重新扫描工作区")
+            )
         )
+        .lumoAppear()
     }
 
-    private func icon(_ u: URL) -> String {
-        switch u.pathExtension.lowercased() {
-        case "html", "htm": return "chevron.left.forwardslash.chevron.right"
-        case "js":  return "curlybraces"
-        case "css": return "paintbrush"
-        case "json", "md", "txt": return "doc.text"
-        default: return "doc"
+    // MARK: 搜索 + 新建
+
+    private var searchRow: some View {
+        HStack(spacing: 9) {
+            LumoSearchField(placeholder: "搜索文件名或路径", text: $query)
+
+            Button {
+                newName = ""
+                showNew = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background {
+                        Circle().fill(LumoTheme.solidGradient)
+                            .shadow(color: LumoTheme.violet.opacity(0.32),
+                                    radius: 6, x: 0, y: 3)
+                    }
+            }
+            .buttonStyle(LumoPressStyle(scale: 0.93))
+            .accessibilityLabel("新建文件")
         }
     }
 
-    // MARK: 运行
-
-    private func canRun(_ u: URL) -> Bool {
-        ["py", "sh", "js"].contains(u.pathExtension.lowercased())
+    private var listHeader: some View {
+        HStack(spacing: 6) {
+            LumoSectionTitle(title: "文件 · \(shown.count)")
+            WorkspaceSortMenu()
+        }
     }
 
-    private func previewFile(_ u: URL) {
-        currentPath = rel(u)
-        text = (try? String(contentsOf: u, encoding: .utf8)) ?? ""
-        previewSrc = PreviewKit.source(for: currentPath ?? "", text: text)
-        previewTitle = u.lastPathComponent
-        showPreview = true
+    // MARK: 列表
+
+    private var listCard: some View {
+        VStack(spacing: 0) {
+            ForEach(shown) { item in
+                if item.id != shown.first?.id {
+                    LumoRowDivider(leading: 57)
+                }
+                fileRow(item)
+            }
+        }
+        .lumoCard(radius: 22, elevated: true)
+        .lumoAppear(delay: 0.04)
     }
 
-    private func runFile(_ u: URL) {
-        runRel = rel(u)
-        runURL = u
+    private func fileRow(_ item: WorkspaceItem) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                openRel = item.rel
+            } label: {
+                HStack(spacing: 11) {
+                    LumoIconTile(symbol: WorkspaceFiles.symbol(for: item.ext),
+                                 gradient: WorkspaceFiles.colors(for: item.ext), size: 30)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.name)
+                            .font(.system(.subheadline, design: .monospaced).weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(meta(item))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 13)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("编辑 \(item.rel)")
+
+            quickAction(item)
+
+            Menu {
+                Button {
+                    openRel = item.rel
+                } label: { Label("编辑", systemImage: "pencil") }
+                if WorkspaceFiles.isPreviewable(item.ext) {
+                    Button {
+                        preview(item)
+                    } label: { Label("预览", systemImage: "safari") }
+                }
+                if WorkspaceFiles.isRunnable(item.ext) {
+                    Button {
+                        run(item)
+                    } label: { Label("运行", systemImage: "play.fill") }
+                }
+                Button {
+                    ShareBus.shared.share(item.url)
+                } label: { Label("分享", systemImage: "square.and.arrow.up") }
+                Divider()
+                Button(role: .destructive) {
+                    pendingDelete = item
+                } label: { Label("删除", systemImage: "trash") }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(item.name) 的更多操作")
+            .padding(.trailing, 4)
+        }
     }
 
-    static func jsonStr(_ s: String) -> String {
-        let d = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data()
-        let a = String(data: d, encoding: .utf8) ?? "[\"\"]"
-        return String(a.dropFirst().dropLast())
+    @ViewBuilder
+    private func quickAction(_ item: WorkspaceItem) -> some View {
+        if WorkspaceFiles.isRunnable(item.ext) {
+            Button {
+                run(item)
+            } label: {
+                LumoRowAction(symbol: "play.fill", filled: true)
+                    .padding(.vertical, 9)
+                    .padding(.horizontal, 2)
+            }
+            .buttonStyle(LumoPressStyle(scale: 0.90))
+            .accessibilityLabel("运行 \(item.name)")
+        } else if WorkspaceFiles.isPreviewable(item.ext) {
+            Button {
+                preview(item)
+            } label: {
+                LumoRowAction(symbol: "eye.fill")
+                    .padding(.vertical, 9)
+                    .padding(.horizontal, 2)
+            }
+            .buttonStyle(LumoPressStyle(scale: 0.90))
+            .accessibilityLabel("预览 \(item.name)")
+        }
+    }
+
+    private func meta(_ item: WorkspaceItem) -> String {
+        "\(item.displayDirectory) · \(WorkspaceFiles.sizeText(item.size)) · \(WorkspaceFiles.timeText(item.modified))"
+    }
+
+    // MARK: 空状态
+
+    private var emptyWorkspace: some View {
+        LumoEmptyState(
+            icon: "folder.badge.plus",
+            title: "工作区是空的",
+            message: "点右上角加号新建文件，或者让 AI 生成文件后再回来编辑、预览、运行。"
+        ) {
+            VStack(spacing: 10) {
+                LumoGradientButton(title: "新建文件", icon: "plus") {
+                    newName = ""
+                    showNew = true
+                }
+                HStack(spacing: 8) {
+                    ForEach(["index.html", "note.md", "main.py"], id: \.self) { t in
+                        Button {
+                            newName = t
+                            createFile()
+                        } label: {
+                            Text(t)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(LumoTheme.violet)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(LumoTheme.violet.opacity(0.12), in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(LumoTheme.violet.opacity(0.22),
+                                                           lineWidth: 0.6)
+                                }
+                        }
+                        .buttonStyle(LumoPressStyle(scale: 0.95))
+                        .accessibilityLabel("新建 \(t)")
+                    }
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 4)
+        }
+        .lumoAppear(delay: 0.04)
+    }
+
+    private var filteredEmpty: some View {
+        LumoEmptyState(
+            icon: "sparkle.magnifyingglass",
+            title: "没有匹配的文件",
+            message: "没有找到包含「\(query)」的文件，换个更短的关键词试试。"
+        ) {
+            Button {
+                query = ""
+            } label: {
+                Text("清除搜索")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(LumoTheme.violet)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(LumoTheme.violet.opacity(0.12), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(LumoTheme.violet.opacity(0.22), lineWidth: 0.6)
+                    }
+            }
+            .buttonStyle(LumoPressStyle(scale: 0.95))
+        }
     }
 
     // MARK: 文件操作
 
     private func reload() {
-        nodes = scan(ToolRunnerWorkRoot.url)
-    }
-
-    private func scan(_ u: URL) -> [FileNode] {
-        let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(
-            at: u, includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]) else { return [] }
-
-        var out: [FileNode] = []
-        for i in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let isDir = (try? i.resourceValues(forKeys: [.isDirectoryKey]))?
-                .isDirectory ?? false
-            out.append(FileNode(url: i, isDir: isDir,
-                                children: isDir ? scan(i) : []))
-        }
-        return out
-    }
-
-    private func rel(_ u: URL) -> String {
-        let base = ToolRunnerWorkRoot.url.path
-        let p = u.path
-        return p.hasPrefix(base) ? String(p.dropFirst(base.count)) : p
-    }
-
-    private func deleteFile(_ path: String) {
-        let u = ToolRunnerWorkRoot.url.appendingPathComponent(
-            path.hasPrefix("/") ? String(path.dropFirst()) : path)
-        try? FileManager.default.removeItem(at: u)
-        currentPath = nil
-        text = ""
-        dirty = false
-        reload()
-        SideloadStore.shared.log(.info, "已删除 \(path)")
-    }
-
-    private func open(_ u: URL) {
-        currentPath = rel(u)
-        text = (try? String(contentsOf: u, encoding: .utf8)) ?? "（无法读取）"
-        dirty = false
-    }
-
-    private func save() {
-        guard let p = currentPath else { return }
-        let u = ToolRunnerWorkRoot.url.appendingPathComponent(
-            p.hasPrefix("/") ? String(p.dropFirst()) : p)
-        try? text.write(to: u, atomically: true, encoding: .utf8)
-        dirty = false
-    }
-
-    private func preview() {
-        guard let p = currentPath else { return }
-        previewSrc = PreviewKit.source(for: p, text: text)
-        previewTitle = (p as NSString).lastPathComponent
-        showPreview = true
+        items = WorkspaceFiles.scan(includeDirs: true)
     }
 
     private func createFile() {
-        guard !newName.isEmpty else { return }
-        let u = ToolRunnerWorkRoot.url.appendingPathComponent(newName)
-        try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(),
-                                                 withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: u.path) {
-            try? "".write(to: u, atomically: true, encoding: .utf8)
+        var rel = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        while rel.hasPrefix("/") { rel.removeFirst() }
+        guard !rel.isEmpty else { return }
+        let parts = rel.split(separator: "/")
+        guard !parts.contains(".."), !parts.isEmpty else { return }
+
+        let u = WorkspaceFiles.url(for: rel)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: u.deletingLastPathComponent(),
+                                withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: u.path) {
+            let ext = u.pathExtension.lowercased()
+            let seed = WorkspaceFiles.template(for: ext, name: u.lastPathComponent)
+            try? seed.write(to: u, atomically: true, encoding: .utf8)
+            SideloadStore.shared.log(.info, "新建 \(rel)")
         }
+        newName = ""
         reload()
-        open(u)
+        openRel = rel
+    }
+
+    private func delete(_ item: WorkspaceItem) {
+        try? FileManager.default.removeItem(at: item.url)
+        reload()
+        SideloadStore.shared.log(.info, "已删除 \(item.rel)")
+    }
+
+    private func preview(_ item: WorkspaceItem) {
+        let text = WorkspaceFiles.isBinary(item.ext)
+            ? ""
+            : ((try? String(contentsOf: item.url, encoding: .utf8)) ?? "")
+        previewSrc = WorkspaceFiles.source(for: item.rel, text: text, url: item.url)
+        previewTitle = item.name
+        showPreview = true
+    }
+
+    private func run(_ item: WorkspaceItem) {
+        runRel = item.rel
+        runURL = item.url
     }
 }
 
@@ -308,7 +432,19 @@ struct PreviewSheet: View {
         NavigationStack {
             ZStack {
                 WebView(source: source, loading: $loading)
-                if loading { ProgressView() }
+
+                if loading {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("加载中…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                    .background(.ultraThinMaterial,
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)

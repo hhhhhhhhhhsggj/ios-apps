@@ -151,7 +151,7 @@ struct RootTabView: View {
     }
 
     @State private var tab = 0
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showRunWarning = false
     @State private var started = false
     private var selectedTab: Binding<Int> {
@@ -204,25 +204,31 @@ struct RootTabView: View {
         )
     }
 
+    /// 桌面主题：竖屏用单栏最大化布局、横屏恢复多窗口，两套布局都在主题内部完成，不按方向换掉整套界面
+    private var isDesktopTheme: Bool { theme.theme != .standard }
+
+    /// 桌面主题显示桌面；「编程」会话仍走手机原生 tab（保证编程会话上下文绑定）
+    private var showsDesktop: Bool { isDesktopTheme && tab != 4 }
+
     var body: some View {
-        Group {
-            // iPhone 竖屏使用手机布局，键盘弹出不触发桌面切换。
-            if verticalSizeClass != .compact || tab == 4 {
+        ZStack {
+            // 桌面主题常驻挂载：横竖切换只改桌面内部的单栏 / 多窗口布局；
+            // 临时去「编程」tab 时也只是变透明，回来时已打开的窗口还在
+            if isDesktopTheme {
+                desktopRoot
+                    .opacity(showsDesktop ? 1 : 0)
+                    .allowsHitTesting(showsDesktop)
+                    .accessibilityHidden(!showsDesktop)
+            }
+            // 手机原生 tab 只在需要时挂载，避免和桌面里的聊天窗口重复渲染
+            if !showsDesktop {
                 phoneTabs
-            } else if theme.theme == .pseudo {
-                PseudoSystemView()
-            } else if theme.theme == .macos {
-                MacShell()
-            } else if theme.theme == .win95 || theme.theme == .winxp {
-                WinDesktop(xp: theme.theme == .winxp)
-            } else if theme.theme == .linux {
-                LinuxDesktop()
-            } else if theme.theme == .material {
-                MaterialDesktop()
-            } else {
-                phoneTabs
+                    .transition(.opacity)
             }
         }
+        // 桌面 ↔ 手机原生界面、主题之间的切换只做交叉淡化；减弱动态时更短
+        .animation(DesktopMotion.fade(reduceMotion), value: showsDesktop)
+        .animation(DesktopMotion.fade(reduceMotion), value: theme.theme)
         .onAppear {
             guard !started else { return }
             started = true
@@ -251,6 +257,20 @@ struct RootTabView: View {
         }
     }
 
+    /// 各主题桌面：同一个视图在竖屏 / 横屏都保持挂载，所以已打开的窗口状态不会因旋转丢失
+    @ViewBuilder
+    private var desktopRoot: some View {
+        switch theme.theme {
+        case .pseudo:   PseudoSystemView()
+        case .macos:    MacShell()
+        case .win95:    WinDesktop(xp: false)
+        case .winxp:    WinDesktop(xp: true)
+        case .linux:    LinuxDesktop()
+        case .material: MaterialDesktop()
+        case .standard: EmptyView()
+        }
+    }
+
     private var phoneTabs: some View {
         TabView(selection: selectedTab) {
             Group {
@@ -273,7 +293,7 @@ struct RootTabView: View {
 
             NavigationStack { EditorView() }
                 .tabItem {
-                    Label("代码", systemImage: "chevron.left.forwardslash.chevron.right")
+                    Label("工作区", systemImage: "chevron.left.forwardslash.chevron.right")
                 }
                 .tag(3)
 

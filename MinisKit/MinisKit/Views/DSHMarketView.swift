@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// DeepSeek Harness 插件市场：搜索、查看、复制安装命令
+/// DSH 插件市场：搜索、看说明、装到 Lumo 里，或复制到电脑上 dsh 的安装命令。
 @MainActor
 struct DSHMarketView: View {
     @ObservedObject private var market = DSHMarket.shared
@@ -32,18 +32,33 @@ struct DSHMarketView: View {
 
     var body: some View {
         List {
-            if !market.plugins.isEmpty {
-                Section {
-                    Text("DSH 插件是 Node 模块，宿主半侧在 Lumo 的 NodeMobile 里跑（同一个常驻 Node 进程）。只有用 ctx.tools.register 注册工具的插件才能在对话里用；需要 webServer、commands 或子进程的插件会在「DSH 宿主」页写明原因。也可以在电脑上的 dsh 里装。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            Section {
+                noteCard
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
 
             if let e = market.error {
                 Section {
-                    Text(e).font(.footnote).foregroundStyle(.orange)
-                    Button("重试") { Task { await market.refresh() } }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(e)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button("重试") { Task { await market.refresh() } }
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .lumoCard(radius: 14, tint: Color.orange, elevated: false)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 }
             }
 
@@ -52,43 +67,29 @@ struct DSHMarketView: View {
                     Button {
                         selected = p
                     } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(p.name)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                if p.onNpm {
-                                    Text("npm")
-                                        .font(.system(size: 9))
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(Color.accentColor.opacity(0.15),
-                                                    in: Capsule())
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            if !p.desc.isEmpty {
-                                Text(p.desc)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .padding(.vertical, 2)
+                        row(p)
                     }
+                    .buttonStyle(LumoPressStyle())
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 }
             } header: {
                 HStack {
-                    Text("\(filtered.count) 个插件")
+                    Text("\(filtered.count) 个插件" + (category.isEmpty ? "" : " · " + DSHMarket.categoryLabel(category)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     if market.loading { ProgressView().scaleEffect(0.7) }
                 }
+                .textCase(nil)
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(LumoAuraBackground(intensity: 0.85))
         .searchable(text: $query, prompt: "搜插件名、说明")
-        .navigationTitle("DSH 市场")
+        .navigationTitle("插件市场")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -132,113 +133,263 @@ struct DSHMarketView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                .padding(18)
+                .lumoCard(radius: 16)
             }
         }
         .task { await market.loadIfNeeded() }
+    }
+
+    private var noteCard: some View {
+        HStack(alignment: .top, spacing: 10) {
+            LumoIconTile(symbol: "shippingbox.fill", gradient: [LumoTheme.violet, LumoTheme.indigo], size: 30)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("装进 Lumo 的 Node 宿主")
+                    .font(.subheadline.weight(.semibold))
+                Text("能注册工具的插件会以 dsh_ 前缀出现在对话里；只带网页界面的插件（如 dsh-cyberegg）装好后可直接在「插件页」打开。缺宿主服务的会在「DSH 宿主」写明缺什么。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(13)
+        .lumoCard(radius: 16, tint: LumoTheme.violet)
+    }
+
+    private func row(_ p: DSHPlugin) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 9) {
+                LumoIconTile(symbol: p.onNpm ? "shippingbox.fill" : "link",
+                             gradient: [LumoTheme.blue, LumoTheme.violet], size: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(p.title.isEmpty ? p.name : p.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(p.name)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if !p.version.isEmpty {
+                    Text(p.version)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if !p.desc.isEmpty {
+                Text(p.desc)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            HStack(spacing: 6) {
+                if !p.category.isEmpty {
+                    LumoPill(text: DSHMarket.categoryLabel(p.category), icon: nil, tint: LumoTheme.indigo)
+                }
+                LumoPill(text: p.onNpm ? "npm" : "GitHub", icon: nil,
+                         tint: p.onNpm ? LumoTheme.blue : Color.secondary)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lumoCard(radius: 16, tint: p.onNpm ? LumoTheme.blue : LumoTheme.indigo)
     }
 }
 
 // MARK: - 详情
 
+@MainActor
 struct DSHPluginDetail: View {
     let plugin: DSHPlugin
     @Environment(\.dismiss) private var dismiss
     @State private var installMsg = ""
     @State private var installing = false
+    @State private var installedWeb: DSHWebPlugin?
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    Button {
-                        Task { @MainActor in
-                            installing = true
-                            installMsg = "下载中…"
-                            installMsg = await PluginInstaller.install(plugin.name)
-                            installing = false
-                            // 宿主在跑的话立刻重扫一遍，新插件的状态/工具马上能看到
-                            await DSHBridge.shared.refreshIfRunning()
-                        }
-                    } label: {
-                        HStack {
-                            Label(installing ? "安装中…" : "安装到 Lumo",
-                                  systemImage: "arrow.down.circle.fill")
-                            if installing { ProgressView().scaleEffect(0.7) }
-                        }
-                    }
-                    .disabled(installing)
-
-                    if !installMsg.isEmpty {
-                        Text(installMsg)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("装进 Lumo")
-                } footer: {
-                    Text("装好去「设置 → 插件 → DSH 宿主」点启动/刷新。工具会以 dsh_ 前缀出现在对话里；跑不了的插件会在那一页写明原因（缺 webServer、缺 npm 依赖、只带网页界面等）。")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    headerCard
+                    installCard
+                    aboutCard
+                    linksCard
                 }
-
-                Section {
-                    Text(plugin.name)
-                        .font(.system(.body, design: .monospaced))
-                    if !plugin.desc.isEmpty {
-                        Text(plugin.desc).font(.footnote)
-                    }
-                } header: {
-                    Text("说明")
-                }
-
-                Section("信息") {
-                    row("分类", DSHMarket.categoryLabel(plugin.category))
-                    row("版本", plugin.version.isEmpty ? "—" : plugin.version)
-                    row("npm", plugin.onNpm ? "有" : "仅 GitHub")
-                }
-
-                Section {
-                    Text(plugin.installCommand)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
-                    Button {
-                        UIPasteboard.general.string = plugin.installCommand
-                    } label: {
-                        Label("复制安装命令", systemImage: "doc.on.doc")
-                    }
-                } header: {
-                    Text("在你电脑的 dsh 里装")
-                } footer: {
-                    Text("真实命令是按 profile 装：dsh plugin --profile web add <包名>。Lumo 没有 dsh 本体，装进 Lumo 走的是「Lumo 的 Node 宿主」（Documents/dsh/plugins），能跑的范围见「DSH 宿主」页。")
-                }
-
-                Section {
-                    if let u = URL(string: plugin.repo.isEmpty ? plugin.homepage : plugin.repo),
-                       !plugin.repo.isEmpty || !plugin.homepage.isEmpty {
-                        Link(destination: u) {
-                            Label("打开仓库", systemImage: "link")
-                        }
-                    }
-                    if let h = URL(string: plugin.homepage), !plugin.homepage.isEmpty {
-                        Link(destination: h) {
-                            Label("插件主页", systemImage: "safari")
-                        }
-                    }
-                }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 28)
             }
-            .navigationTitle(plugin.title)
+            .background(LumoAuraBackground(intensity: 0.85))
+            .navigationTitle(plugin.title.isEmpty ? plugin.name : plugin.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                 }
             }
+            .onAppear { refreshInstalled() }
         }
     }
 
-    private func row(_ k: String, _ v: String) -> some View {
-        HStack {
-            Text(k)
-            Spacer()
-            Text(v).foregroundStyle(.secondary)
+    private var headerCard: some View {
+        HStack(alignment: .top, spacing: 10) {
+            LumoIconTile(symbol: "shippingbox.fill", gradient: [LumoTheme.blue, LumoTheme.violet], size: 34)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(plugin.title.isEmpty ? plugin.name : plugin.title)
+                    .font(.headline)
+                Text(plugin.name)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                HStack(spacing: 6) {
+                    if !plugin.category.isEmpty {
+                        LumoPill(text: DSHMarket.categoryLabel(plugin.category), icon: nil, tint: LumoTheme.indigo)
+                    }
+                    LumoPill(text: plugin.onNpm ? "npm" : "仅 GitHub", icon: nil,
+                             tint: plugin.onNpm ? LumoTheme.blue : Color.secondary)
+                    if !plugin.version.isEmpty {
+                        LumoPill(text: plugin.version, icon: nil, tint: LumoTheme.violet)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
         }
+        .padding(14)
+        .lumoCard(radius: 18)
+        .lumoAppear()
+    }
+
+    private var installCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LumoSectionTitle(title: "装进 Lumo")
+            VStack(alignment: .leading, spacing: 9) {
+                Button {
+                    Task { @MainActor in
+                        installing = true
+                        installMsg = "下载中…"
+                        installMsg = await PluginInstaller.install(plugin.name)
+                        installing = false
+                        // 宿主在跑的话立刻重扫一遍，新插件的状态/工具马上能看到
+                        await DSHBridge.shared.refreshIfRunning()
+                        refreshInstalled()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Label(installing ? "安装中…" : "安装到 Lumo", systemImage: "arrow.down.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .foregroundStyle(.white)
+                            .background(LumoTheme.solidGradient, in: Capsule())
+                        if installing { ProgressView().scaleEffect(0.7) }
+                    }
+                }
+                .buttonStyle(LumoPressStyle())
+                .disabled(installing)
+
+                if !installMsg.isEmpty {
+                    Text(installMsg)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let w = installedWeb {
+                    Button {
+                        dismiss()
+                        DSHWebBridge.shared.requestOpen(pluginID: w.id, viewID: nil)
+                    } label: {
+                        Label(w.entryExists ? "打开网页端" : "已装，但网页入口文件缺失",
+                              systemImage: w.entryExists ? "safari" : "exclamationmark.triangle")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .foregroundStyle(w.entryExists ? LumoTheme.blue : Color.orange)
+                            .background((w.entryExists ? LumoTheme.blue : Color.orange).opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(LumoPressStyle())
+                    .disabled(!w.entryExists)
+                }
+
+                Text("装好后工具以 dsh_ 前缀出现在对话里；只带网页界面的插件在「插件页」直接打开。跑不了的插件会在「DSH 宿主」写明原因（缺 webServer、缺 npm 依赖等）。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .lumoCard(radius: 16, tint: LumoTheme.blue, elevated: false)
+        }
+    }
+
+    private var aboutCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LumoSectionTitle(title: "说明")
+            VStack(alignment: .leading, spacing: 8) {
+                if plugin.desc.isEmpty {
+                    Text("市场索引里没有这个插件的说明。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(plugin.desc)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Divider().opacity(0.5)
+                Text(plugin.installCommand)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    UIPasteboard.general.string = plugin.installCommand
+                } label: {
+                    Label("复制电脑端 dsh 的安装命令", systemImage: "doc.on.doc")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(LumoTheme.blue)
+                }
+                .buttonStyle(.plain)
+                Text("Lumo 没有 dsh 本体：装进 Lumo 走的是自己的 Node 宿主（Documents/dsh/plugins），能跑的范围见「DSH 宿主」页。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .lumoCard(radius: 16, tint: LumoTheme.violet, elevated: false)
+        }
+    }
+
+    private var linksCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LumoSectionTitle(title: "链接")
+            VStack(alignment: .leading, spacing: 10) {
+                if !plugin.repo.isEmpty, let u = URL(string: plugin.repo) {
+                    Link(destination: u) {
+                        Label("打开仓库", systemImage: "link")
+                            .font(.footnote)
+                    }
+                }
+                if let h = URL(string: plugin.homepage), !plugin.homepage.isEmpty {
+                    Link(destination: h) {
+                        Label("插件主页", systemImage: "safari")
+                            .font(.footnote)
+                    }
+                }
+                if plugin.repo.isEmpty && plugin.homepage.isEmpty {
+                    Text("索引里没有这个插件的链接。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .lumoCard(radius: 16, tint: LumoTheme.indigo, elevated: false)
+        }
+    }
+
+    private func refreshInstalled() {
+        installedWeb = DSHWebRegistry.lookup(plugin.name)
     }
 }

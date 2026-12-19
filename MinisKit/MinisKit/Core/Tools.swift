@@ -224,6 +224,7 @@ actor ToolRunner {
         all.append(askSpec)
         all += utilSpecs
         all += extraSpecs
+        all += PublicProjects.specs
         all += DSHWebBridge.specs
         all += dshSpecs
         all += PluginRegistry.specs
@@ -296,6 +297,9 @@ actor ToolRunner {
     }
 
     private func dispatch(_ name: String, _ args: [String: Any], arguments: String) async -> String {
+        if PublicProjects.specs.contains(where: { $0.name == name }) {
+            return await PublicProjects.run(name, args)
+        }
         if name.hasPrefix("dsh_web_") {
             return await DSHWebBridge.shared.call(name, args: args)
         }

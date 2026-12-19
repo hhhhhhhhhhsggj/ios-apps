@@ -10,6 +10,7 @@ import SwiftUI
 struct ToolCatalogView: View {
     /// 当前权限档位：0 只读 / 1 标准 / 2 完全
     @AppStorage("pref.permLevel") private var permLevel = 1
+    @AppStorage("tools.pinned") private var pins = ""
     @State private var query = ""
     @State private var category = "全部"
     @State private var entries: [Entry] = []
@@ -33,7 +34,7 @@ struct ToolCatalogView: View {
     }
 
     private var categories: [String] {
-        var ordered: [String] = ["全部"]
+        var ordered: [String] = ["全部", "常用"]
         for c in Self.categoryOrder where entries.contains(where: { $0.cat == c }) {
             ordered.append(c)
         }
@@ -42,10 +43,11 @@ struct ToolCatalogView: View {
 
     private var filtered: [Entry] {
         let k = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let favorites = Set(pins.split(separator: ",").map(String.init))
         return entries.filter { e in
-            guard category == "全部" || e.cat == category else { return false }
+            guard category == "全部" || e.cat == category || (category == "常用" && favorites.contains(e.id)) else { return false }
             guard !k.isEmpty else { return true }
-            return e.spec.name.lowercased().contains(k)
+            return ToolGuide.title(e.id).lowercased().contains(k) || e.spec.name.lowercased().contains(k)
                 || e.spec.description.lowercased().contains(k)
         }
     }
@@ -53,12 +55,13 @@ struct ToolCatalogView: View {
     // MARK: 分类
 
     private static let categoryOrder = [
-        "文件与素材", "执行与代码", "联网与浏览器",
+        "开源项目", "文件与素材", "执行与代码", "联网与浏览器",
         "设备与系统", "记忆与协作", "实用小工具", "插件", "其他"
     ]
 
     private static func category(of name: String) -> String {
         let n = name.lowercased()
+        if n.hasPrefix("github_") { return "开源项目" }
         if n.hasPrefix("fs_") || ["diff_text", "csv_preview", "image_info"].contains(n) {
             return "文件与素材"
         }
@@ -92,6 +95,7 @@ struct ToolCatalogView: View {
 
     private func symbol(for cat: String) -> String {
         switch cat {
+        case "开源项目":   return "chevron.left.forwardslash.chevron.right"
         case "文件与素材":   return "folder.fill"
         case "执行与代码":   return "chevron.left.forwardslash.chevron.right"
         case "联网与浏览器": return "globe"
@@ -288,7 +292,7 @@ struct ToolCatalogView: View {
             Text("没有匹配的工具")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
-            Text(query.isEmpty ? "换个分类看看" : "试试更短的关键词：\(query)")
+            Text(category == "常用" ? "点进工具，轻点星标即可添加到常用。" : "试试名称、用途或别的分类")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -308,6 +312,9 @@ struct ToolCatalogView: View {
                     LumoIconTile(symbol: symbol(for: e.cat), gradient: tint, size: 32)
 
                     VStack(alignment: .leading, spacing: 3) {
+                        if let title = ToolGuide.titles[e.id] {
+                            Text(title).font(.headline).foregroundStyle(.primary)
+                        }
                         Text(e.spec.name)
                             .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                             .foregroundStyle(.primary)
@@ -342,7 +349,7 @@ struct ToolCatalogView: View {
                         Spacer(minLength: 0)
                         Text("\(ToolAccess.labels[ToolAccess.minimum(e.id)]) · 查看参数")
                             .font(.system(size: 10))
-                            .foregroundStyle(.quaternary)
+                            .foregroundStyle(.secondary)
                     }
             }
             .padding(13)

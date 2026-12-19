@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor
 struct MaterialDesktop: View {
     @EnvironmentObject private var st: AppState
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("dev.glass") private var glass = 0
     @State private var wins: [DesktopWindow] = []
     @State private var query = ""
@@ -39,13 +41,17 @@ struct MaterialDesktop: View {
 
     var body: some View {
         GeometryReader { geo in
-            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
+            // 竖屏单栏：保留主题和已打开的窗口，前台窗口铺满；顶部细条常驻「退出桌面」入口
+            let portrait = DesktopLayoutMode.portrait(verticalSizeClass)
+            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height, portrait: portrait)
             let inset = m.s(6)
+            let hasWindow = !wins.isEmpty
+            let barH: CGFloat = (portrait && hasWindow) ? max(36, m.s(38)) : 0
             let work = CGRect(x: inset,
-                              y: inset,
+                              y: barH + inset,
                               width: max(180, geo.size.width - inset * 2),
-                              height: max(120, geo.size.height - inset * 2))
-            let cols = max(4, min(6, Int(geo.size.width / 140)))
+                              height: max(120, geo.size.height - barH - inset * 2))
+            let cols = portrait ? 4 : max(4, min(6, Int(geo.size.width / 140)))
 
             ZStack(alignment: .topLeading) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -57,7 +63,14 @@ struct MaterialDesktop: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
 
-                fab(m: m)
+                if !(portrait && hasWindow) {
+                    fab(m: m)
+                }
+
+                if barH > 0 {
+                    portraitBar(m: m, height: barH)
+                        .zIndex(500)
+                }
 
                 ForEach(wins) { w in
                     DesktopWindowFrame(
@@ -70,20 +83,24 @@ struct MaterialDesktop: View {
                         glass: glass,
                         cascade: wins.firstIndex(where: { $0.id == w.id }) ?? 0,
                         onFocus: { wins.desktopFocus(w.id) },
-                        onClose: { withAnimation(.easeInOut(duration: 0.15)) { wins.desktopClose(w.id) } },
+                        onClose: { withAnimation(DesktopMotion.window(reduceMotion)) { wins.desktopClose(w.id) } },
                         onMove: { c in wins.desktopMove(w.id, to: c) },
                         onResize: { sz, c in wins.desktopResize(w.id, to: sz, center: c) },
-                        onZoom: { withAnimation(.easeInOut(duration: 0.15)) { wins.desktopZoom(w.id) } },
+                        onZoom: { withAnimation(DesktopMotion.window(reduceMotion)) { wins.desktopZoom(w.id) } },
                         onFont: { s in wins.desktopFont(w.id, scale: s) }
                     ) {
                         appContent(w)
                     }
                     .zIndex(wins.desktopZIndex(w.id) + 2)
-                    .transition(.scale(scale: 0.95).combined(with: .opacity))
+                    .desktopWindowSlot(active: wins.desktopIsActive(w.id), portrait: portrait)
+                    .transition(DesktopMotion.windowTransition(
+                        reduceMotion, insertion: .scale(scale: 0.95).combined(with: .opacity)))
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
             .coordinateSpace(name: "desktop")
+            .animation(DesktopMotion.layout(reduceMotion), value: portrait)
+            .animation(DesktopMotion.window(reduceMotion), value: wins.last?.id)
         }
         .background { wallpaper.ignoresSafeArea() }
     }
@@ -112,6 +129,39 @@ struct MaterialDesktop: View {
                     .frame(width: 180, height: 180).blur(radius: 50).offset(x: -60, y: -150)
             }
         }
+    }
+
+    // MARK: 竖屏细条（窗口铺满时仍能一键退出桌面）
+
+    private func portraitBar(m: DesktopMetrics, height: CGFloat) -> some View {
+        HStack(spacing: m.s(8)) {
+            Text("Lumo")
+                .font(ThemeFonts.font(.material, size: max(15, m.s(17)), weight: .bold))
+                .foregroundStyle(ink)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                DesktopExit.leave()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                        .font(.system(size: max(10, m.smallFont), weight: .semibold))
+                    Text("退出桌面")
+                        .font(ThemeFonts.font(.material, size: max(10, m.smallFont), weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(glass == 1 ? Color.white : Color(red: 0.35, green: 0.28, blue: 0.78))
+                .padding(.horizontal, m.s(10))
+                .frame(height: max(26, height - m.s(10)))
+                .background(glass == 1 ? Color.white.opacity(0.22) : Color.white.opacity(0.85),
+                            in: Capsule())
+                .shadow(color: Color.black.opacity(0.08), radius: 4, y: 2)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, m.s(14))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: height)
     }
 
     // MARK: 顶栏
@@ -189,7 +239,7 @@ struct MaterialDesktop: View {
                          spacing: m.s(12)) {
             ForEach(filtered) { a in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { open(a) }
+                    withAnimation(DesktopMotion.window(reduceMotion)) { open(a) }
                 } label: {
                     VStack(spacing: max(5, m.s(7))) {
                         ZStack {
@@ -244,7 +294,7 @@ struct MaterialDesktop: View {
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) { open(apps[0]) }
+                    withAnimation(DesktopMotion.window(reduceMotion)) { open(apps[0]) }
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: max(18, m.s(22)), weight: .semibold))

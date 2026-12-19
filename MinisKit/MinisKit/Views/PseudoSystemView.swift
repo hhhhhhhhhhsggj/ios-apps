@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 struct PseudoSystemView: View {
     @EnvironmentObject private var st: AppState
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var launched: String? = nil
     @State private var launchedDecor: String? = nil
     @State private var now = Date()
@@ -44,12 +46,18 @@ struct PseudoSystemView: View {
         ZStack {
             if let name = launched {
                 launchedView(name: name)
+                    .transition(.opacity)
             } else if let d = launchedDecor {
                 decorView(d)
+                    .transition(.opacity)
             } else {
                 home
+                    .transition(.opacity)
             }
         }
+        // 横竖切换 / 主屏 ↔ 应用：交叉淡化，减弱动态时更短；不重建视图，已打开的应用状态保持不变
+        .animation(DesktopMotion.window(reduceMotion), value: launched)
+        .animation(DesktopMotion.window(reduceMotion), value: launchedDecor)
         .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
             now = Date()
         }
@@ -59,7 +67,8 @@ struct PseudoSystemView: View {
 
     private var home: some View {
         GeometryReader { geo in
-            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
+            let portrait = DesktopLayoutMode.portrait(verticalSizeClass)
+            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height, portrait: portrait)
             let cols = geo.size.width >= 760 ? 6 : (geo.size.width >= 540 ? 5 : 4)
             let rows = max(1, Int((Double(apps.count) / Double(cols)).rounded(.up)))
             let statusH = max(24, m.s(28))
@@ -94,10 +103,8 @@ struct PseudoSystemView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .background { wallpaper.ignoresSafeArea() }
-        .onAppear {
-            // 演示：进桌面时显示一次
-            launched = nil
-        }
+        // 不再在 onAppear 里重置 launched：横竖切换、前后台回来都保留已打开的应用
+        .animation(DesktopMotion.layout(reduceMotion), value: portrait)
     }
 
     private var wallpaper: some View {

@@ -39,7 +39,7 @@ async function createHost(root) {
 const find = (status, name) => status.plugins.find((p) => p.name === name)
 
 test('按真实协议加载插件：工具注册、inject 判定、失败原因、嵌套 tarball 布局', async () => {
-  const { base, root } = makeSandbox(['sample-tool', 'needs-web', 'client-only', 'broken-dep', 'throws-apply', 'nested-tarball'])
+  const { base, root } = makeSandbox(['sample-tool', 'needs-web', 'client-only', 'host-routes-only', 'broken-dep', 'throws-apply', 'nested-tarball'])
   try {
     const { host, logs } = await createHost(root)
     const status = await host.start()
@@ -66,6 +66,20 @@ test('按真实协议加载插件：工具注册、inject 判定、失败原因�
     assert.equal(clientOnly.hasClient, true)
     assert.equal(clientOnly.clientPlatform, 'web')
     assert.match(clientOnly.reason, /浏览器半侧/)
+
+    // 真实 dsh-cyberegg 0.1.8 的形态：宿主半侧只挂 webServer 路由、不注册工具，界面在浏览器半侧
+    const routesOnly = find(status, 'host-routes-only')
+    assert.equal(routesOnly.state, 'loaded', routesOnly.reason)
+    assert.equal(routesOnly.tools.length, 0)
+    assert.equal(routesOnly.webOnly, true)
+    assert.equal(routesOnly.hasClient, true)
+    assert.equal(routesOnly.clientEntry, './client.js')
+    // 旧提示（「Lumo 不提供 DSH Web 客户端运行时」）已经过时，不能再出现；要指出能打开网页界面的入口
+    assert.doesNotMatch(routesOnly.reason, /不提供 DSH Web 客户端运行时/)
+    assert.match(routesOnly.reason, /dsh_web_open/)
+    assert.match(routesOnly.reason, /插件页/)
+    assert.ok(routesOnly.skippedInjects.includes('webServer'))
+    assert.ok(routesOnly.notes.some((n) => /webServer/.test(n) && /宿主 HTTP 路由不提供/.test(n)), JSON.stringify(routesOnly.notes))
 
     // 缺 npm 依赖要说清是缺哪个包
     const broken = find(status, 'broken-dep')

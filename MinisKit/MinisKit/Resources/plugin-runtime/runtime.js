@@ -10,7 +10,9 @@
  *       ctx.sidebarRightTabs.register({ id, kind, title, guide }) / ctx.sidebarRight.openTab(kind)
  *     注册界面。
  *
- * 本运行时只提供 slots / sidebarRight / sidebarRightTabs 三个客户端服务：
+ * 本运行时提供 slots / sidebarRight / sidebarRightTabs / locale / layout 五个客户端服务：
+ *   - locale：register(ns,{zh,en}) / bind(ns) → t(key)，文案来自插件自己；缺文案时如实返回 key；
+ *   - layout：selectPanel(id)，id 为空表示「返回对话」（Lumo 里就是关掉网页端页面）；
  *   - 插件声明了别的服务 → 不调用 apply，直接如实报「缺客户端服务」；
  *   - 插件没声明就取某个服务属性 → 按 Cordis 语义抛 `cannot get property "x" without inject`；
  *   - 其它未提供的服务 → 抛错并说明 Lumo 没有这个服务。绝不伪造能力。
@@ -22,7 +24,7 @@
   'use strict'
 
   var VERSION = 1
-  var AVAILABLE_SERVICES = ['slots', 'sidebarRight', 'sidebarRightTabs']
+  var AVAILABLE_SERVICES = ['slots', 'sidebarRight', 'sidebarRightTabs', 'locale', 'layout']
   // 只是做属性访问时的“别乱报错”清单：真正被禁止的服务一律抛错，这里仅放行 JS 内部会摸的元属性。
   var META_PROPS = ['then', 'toJSON', 'constructor', 'valueOf', 'toString', 'inspect', 'nodeType', '$$typeof', 'length', 'name', 'prototype']
 
@@ -114,6 +116,8 @@
         views: [],
         disposers: [],
         activeView: '',
+        selectedPanel: '',
+        locales: {},
         root: null,
         applied: false,
         seq: 0
@@ -273,6 +277,62 @@
       }
     }
 
+    /** locale：插件自带文案表。没有被插件注册过的 key 一律原样返回，绝不编造文案。 */
+    function createLocale() {
+      var language = 'zh'
+      return {
+        register: function (ns, messages) {
+          if (typeof ns !== 'string' || !ns) throw new Error('locale.register 需要 namespace')
+          if (!messages || typeof messages !== 'object') throw new Error('locale.register 需要文案对象')
+          state.locales[ns] = messages
+          log('注册文案 ' + ns)
+          return function () {
+            try { delete state.locales[ns] } catch (e) { /* ignore */ }
+          }
+        },
+        bind: function (ns) {
+          var table = typeof ns === 'string' && ns ? ns : 'default'
+          var t = function (key, vars) {
+            var messages = state.locales[table] || {}
+            var pack = messages[language] || messages.zh || messages.en || {}
+            var value = pack[key]
+            if (value === undefined && messages.zh) value = messages.zh[key]
+            if (value === undefined) return String(key)
+            value = String(value)
+            if (vars && typeof vars === 'object') {
+              value = value.replace(/\{(\w+)\}/g, function (m, k) {
+                return vars[k] === undefined || vars[k] === null ? m : String(vars[k])
+              })
+            }
+            return value
+          }
+          t.locale = table
+          return t
+        },
+        language: function () { return language },
+        setLanguage: function (next) { language = next === 'en' ? 'en' : 'zh' },
+        namespaces: function () { return Object.keys(state.locales) }
+      }
+    }
+
+    /**
+     * layout：真实 DSH 壳里的「切面板」。
+     *   selectPanel(id)  切到某个面板（在 Lumo 里，插件页面本身就是它的面板，记下选择即可）；
+     *   selectPanel(null) 表示回到对话 → 在 Lumo 里就是关掉这个网页端页面，这是真实动作。
+     */
+    function createLayout() {
+      return {
+        selectPanel: function (id) {
+          var key = id === undefined || id === null ? '' : String(id)
+          state.selectedPanel = key
+          log('插件请求切换面板：' + (key || '返回对话'))
+          post({ type: 'panel_select', text: key })
+          return true
+        },
+        selectedPanel: function () { return state.selectedPanel || '' }
+      }
+    }
+
     function createSidebarRight() {
       return {
         openTab: function (kind) {
@@ -300,7 +360,9 @@
     var services = {
       slots: null,
       sidebarRight: null,
-      sidebarRightTabs: null
+      sidebarRightTabs: null,
+      locale: null,
+      layout: null
     }
 
     // MARK: ctx（Cordis 风格：没 inject 就取服务属性 → 抛错）
@@ -357,7 +419,13 @@
           var ds = state.disposers.splice(0)
           ds.forEach(function (d) { try { d() } catch (e) {} })
         },
-        get: function () {},
+        // Cordis 的 ctx.get(name) 是「有就拿、没有就 undefined」，不做 inject 强制。
+        get: function (name) {
+          if (typeof name !== 'string') return undefined
+          if (AVAILABLE_SERVICES.indexOf(name) < 0) return undefined
+          if (!services[name]) services[name] = makeService(name)
+          return services[name]
+        },
         set: function () {}
       }
 
@@ -398,6 +466,8 @@
       if (name === 'slots') return createSlots()
       if (name === 'sidebarRight') return createSidebarRight()
       if (name === 'sidebarRightTabs') return createSidebarRightTabs()
+      if (name === 'locale') return createLocale()
+      if (name === 'layout') return createLayout()
       throw new Error('DSH 客户端服务 "' + name + '" 不可用')
     }
 
@@ -454,9 +524,64 @@
         })
       })
 
+      // 2.5) 面板型插件（真实包 dsh-cyberegg 0.1.8 的注册方式：
+      //      inject = ['slots','locale']，注册 sidebar.panellist 入口 + main 面板正文）：
+      //      main 插槽带 key → 一个可打开的整页面；sidebar.panellist 只是侧栏入口按钮。
+      var panellist = []
+      state.slots.forEach(function (s) {
+        if (s.name !== 'sidebar.panellist') return
+        var meta = s.meta || {}
+        var pid = meta.id === undefined || meta.id === null || meta.id === '' ? '' : String(meta.id)
+        if (!pid) pid = s.key || 'panel'
+        panellist.push({ slot: s, id: pid, label: titleText(meta.label, pid), order: s.order || 0 })
+      })
+      panellist.sort(function (a, b) { return (a.order || 0) - (b.order || 0) })
+
+      var mainViews = {}
+      state.slots.forEach(function (s) {
+        if (s.name !== 'main') return
+        if (!s.key) return
+        var entry = null
+        panellist.forEach(function (p) { if (!entry && p.id === s.key) entry = p })
+        var viewID = 'page:' + s.key
+        var openable = isComponent(s.component)
+        add({
+          id: viewID,
+          kind: 'page',
+          title: entry ? entry.label : s.key,
+          tabKind: '',
+          tabID: s.key,
+          slotRecord: s,
+          component: s.component,
+          openable: openable,
+          reason: openable ? '' : 'main 插槽（key=' + s.key + '）没有可渲染的 React 组件'
+        })
+        mainViews[s.key] = viewID
+      })
+
+      panellist.forEach(function (p) {
+        var target = mainViews[p.id] || ''
+        add({
+          id: 'entry:' + p.id,
+          kind: 'entry',
+          title: p.label,
+          tabKind: '',
+          tabID: p.id,
+          slotRecord: p.slot,
+          component: null,
+          openable: Boolean(target),
+          alias: target,
+          reason: target
+            ? ''
+            : '侧栏入口按钮「' + p.label + '」：插件没有注册同 id 的 main 面板，Lumo 没有 DSH 的侧栏外壳，不能单独显示这个按钮'
+        })
+      })
+
       // 3) 其它插槽：需要 DSH 页面传进来的数据（如 pendingInteraction），不能伪造，只能如实列出
       state.slots.forEach(function (s) {
         if (s.name === 'sidebar.right.pane.tab') return
+        if (s.name === 'main') return
+        if (s.name === 'sidebar.panellist') return
         var id = 'slot:' + s.name + (s.key ? '#' + s.key : '')
         add({
           id: id,
@@ -554,6 +679,11 @@
           error: '插件没有注册视图 ' + (id || '（空）') + '。已注册：' + (list || '（无）')
         }
       }
+      // 侧栏入口（entry:xxx）指向它对应的 main 面板：直接调起真正的页面
+      if (view.alias) {
+        var target = findView(view.alias)
+        if (target) view = target
+      }
       if (!view.openable || !view.component) {
         return { ok: false, view: id, error: view.reason || '这个视图不能独立渲染' }
       }
@@ -569,9 +699,9 @@
         return { ok: false, view: id, error: msg }
       }
       state.activeView = id
-      post({ type: 'view_opened', view: id, text: view.title })
+      post({ type: 'view_opened', view: view.id, text: view.title })
       log('已打开视图 ' + view.title + '（' + id + '）')
-      return { ok: true, view: id, kind: view.kind, title: view.title }
+      return { ok: true, view: view.id, kind: view.kind, title: view.title }
     }
 
     function closeView() {
@@ -654,7 +784,9 @@
         stack: stack || '',
         needs: needs || [],
         applied: state.applied,
-        activeView: state.activeView
+        activeView: state.activeView,
+        selectedPanel: state.selectedPanel || '',
+        localeNamespaces: Object.keys(state.locales || {})
       }
     }
 
@@ -848,7 +980,7 @@
     try { primCount = Object.keys(window.DSHPrimitives || {}).length } catch (e) { primCount = 0 }
     uiSet('网页运行时 ' + VERSION + ' 就绪', 'ok')
     uiLog('✓ react ' + (window.React.version || '?') + ' / react-dom ' + (window.ReactDOM.version || '?'), 'ok')
-    uiLog('✓ 客户端服务：slots / sidebarRight / sidebarRightTabs；primitives 导出 ' + primCount + ' 项', 'ok')
+    uiLog('✓ 客户端服务：' + AVAILABLE_SERVICES.join(' / ') + '；primitives 导出 ' + primCount + ' 项', 'ok')
     uiLog('✓ 界面原语是本地兼容实现，不是 @deepseek-ai/dsh-client-ui-primitives 真包', 'dim')
     postToHost({ type: 'ready', text: String(VERSION) })
   } else if (isBrowser) {

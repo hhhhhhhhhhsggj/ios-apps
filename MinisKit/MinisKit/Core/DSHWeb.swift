@@ -6,7 +6,8 @@ import WebKit
 // MARK: - 模型
 
 /// 一个可以在网页端（WKWebView）打开的 DSH 插件。
-/// 来源只有 Documents/dsh/status.json：已安装、扫描过、没被关闭、带浏览器半侧入口的包。
+/// 来源：直接扫描 Documents/dsh/plugins 里的 package.json（已安装、没被关闭、带浏览器半侧入口的包）；
+/// status.json 只在有记录时补充宿主半侧状态。
 struct DSHWebPlugin: Identifiable, Hashable {
     /// 插件目录名（同时也是暴露给工具/模型的 ID）
     var id: String
@@ -24,15 +25,20 @@ struct DSHWebPlugin: Identifiable, Hashable {
     var clientPlatform: String
     var dirPath: String
     var homepage: String
+    /// package.json 里的 description（界面简介用）
+    var summary: String = ""
 
     var displayName: String { title.isEmpty ? packageName : title }
 
+    /// 宿主半侧标签。网页端能不能打开只看包里的浏览器入口，和这里无关。
     var hostLabel: String {
         switch hostState {
         case "loaded": return "已载入"
         case "needs": return "缺宿主服务"
         case "failed": return "载入失败"
         case "empty": return "无入口"
+        case "disabled": return "已关闭"
+        case "unknown": return "宿主未扫描"
         default: return hostState.isEmpty ? "未知" : hostState
         }
     }
@@ -47,7 +53,7 @@ struct DSHWebPlugin: Identifiable, Hashable {
 /// 网页端插件注册到的一处界面（页面调起的目标）。
 struct DSHWebViewInfo: Identifiable, Hashable {
     var id: String
-    /// page（模块导出的 React 页面）/ pane（右侧栏标签页正文）/ slot（其它插槽）
+    /// page（页面组件 / main 面板）/ pane（右侧栏标签页正文）/ entry（侧栏入口，指向它的面板）/ slot（其它插槽）
     var kind: String
     var title: String
     var openable: Bool
@@ -57,6 +63,7 @@ struct DSHWebViewInfo: Identifiable, Hashable {
         switch kind {
         case "page": return "页面组件"
         case "pane": return "侧栏标签页"
+        case "entry": return "侧栏入口"
         case "slot": return "插槽"
         default: return kind.isEmpty ? "视图" : kind
         }
@@ -134,7 +141,7 @@ struct DSHWebRequest: Identifiable, Equatable {
 
 // MARK: - 已安装插件登记（非隔离，工具清单 specs 也要用）
 
-/// 只从 Documents/dsh 读：status.json（宿主扫描结果）+ disabled.json（开关）+ 插件目录里的真实文件。
+/// 只从 Documents/dsh 读：plugins/*/package.json（真实文件）+ disabled.json（开关）+ status.json（宿主快照，可选）。
 /// 这里不做任何代码执行，只做路径/后缀/大小校验。
 enum DSHWebRegistry {
     static let maxSourceBytes = 4 * 1024 * 1024
@@ -158,39 +165,95 @@ enum DSHWebRegistry {
         url.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
-    /// 已安装且启用、带网页入口的插件（按目录名排序）。
-    static func installed() -> [DSHWebPlugin] {
-        let fm = FileManager.default
+    /// 从 package.json 解析浏览器半侧入口（exports['./client'] / dsh.client / lib/client.js）。
+    /// 只看文件，不执行任何代码。
+    static func clientEntryOf(pkg: [String: Any], dir: URL) -> (entry: String, platform: String)? {
+        let dsh = pkg["dsh"] as? [String: Any]
+        let client = dsh?["client"] as? [String: Any]
+        var platform = "web"
+        if let p = client?["platform"] as? String, !p.isEmpty { platform = p }
+
+        var declared = false
+        if client != nil { declared = true }
+
+        var entry: String?
+        if let exp = pkg["exports"] as? [String: Any] {
+            if let raw = exp["./client"] {
+                if let str = raw as? String { entry = str }
+                else if let dict = raw as? [String: Any] {
+                    entry = (dict["default"] as? String) ?? (dict["import"] as? String) ?? (dict["browser"] as? String)
+                }
+                if entry != nil { declared = true }
+            }
+        } else if let raw = pkg["exports"] as? String, raw.lowercased().contains("client") {
+            entry = raw
+            declared = true
+        }
+        if entry == nil, let c = client?["entry"] as? String, !c.isEmpty { entry = c }
+        if entry == nil, let c = pkg["client"] as? String, !c.isEmpty { entry = c; declared = true }
+
+        let fallback = "lib/client.js"
+        let fallbackURL = dir.appendingPathComponent(fallback)
+        let fallbackExists = FileManager.default.fileExists(atPath: fallbackURL.path)
+        if entry == nil && (declared || fallbackExists) { entry = fallback }
+
+        guard declared || fallbackExists, let e = entry, !e.isEmpty else { return nil }
+        var clean = e.trimmingCharacters(in: .whitespaces)
+        while clean.hasPrefix("./") { clean.removeFirst(2) }
+        guard !clean.isEmpty, !clean.hasPrefix("/") else { return nil }
+        return (clean, platform)
+    }
+
+    /// status.json 只是上次宿主运行的快照：只用来补充「宿主半侧」显示，不决定网页端能不能打开。
+    private static func hostStatusByName() -> [String: [String: Any]] {
         guard let data = try? Data(contentsOf: statusFile),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let raw = obj["plugins"] as? [[String: Any]] else { return [] }
+              let raw = obj["plugins"] as? [[String: Any]] else { return [:] }
+        var map: [String: [String: Any]] = [:]
+        for p in raw {
+            if let n = p["name"] as? String { map[n] = p }
+            if let pn = p["packageName"] as? String, map[pn] == nil { map[pn] = p }
+        }
+        return map
+    }
 
+    /// 已安装且启用、带网页入口的插件（按目录名排序）。
+    /// 直接扫描 Documents/dsh/plugins 里的 package.json：不依赖 status.json 这个旧缓存，
+    /// 所以宿主没启动过、或者 status.json 过期时，已装插件照样能直接打开。
+    static func installed() -> [DSHWebPlugin] {
+        let fm = FileManager.default
         let disabled = readDisabled()
         let rootReal = realPath(pluginsDir)
+        let hostMap = hostStatusByName()
+
+        let dirs = (try? fm.contentsOfDirectory(at: pluginsDir,
+                                               includingPropertiesForKeys: [.isDirectoryKey],
+                                               options: [.skipsHiddenFiles])) ?? []
         var out: [DSHWebPlugin] = []
 
-        for p in raw {
-            guard let name = p["name"] as? String, !name.isEmpty else { continue }
-            let packageName = (p["packageName"] as? String) ?? name
-            let state = (p["state"] as? String) ?? ""
-            if state == "disabled" { continue }
-            if disabled.contains(name) || disabled.contains(packageName) { continue }
-            guard (p["hasClient"] as? Bool) == true else { continue }
+        for dirURL in dirs {
+            let dirName = dirURL.lastPathComponent
+            guard (try? dirURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
 
-            let platform = (p["clientPlatform"] as? String) ?? ""
-            if !platform.isEmpty && platform != "web" { continue }
+            // npm tarball 里所有文件都在 package/ 下，PluginInstaller 按原路径解压，
+            // 所以 plugins/<name>/package/package.json 这种嵌套布局也要认。
+            var pkgRoot = dirURL
+            if !fm.fileExists(atPath: pkgRoot.appendingPathComponent("package.json").path) {
+                let nested = dirURL.appendingPathComponent("package", isDirectory: true)
+                if fm.fileExists(atPath: nested.appendingPathComponent("package.json").path) { pkgRoot = nested }
+            }
+            guard let pkgData = try? Data(contentsOf: pkgRoot.appendingPathComponent("package.json")),
+                  let pkg = try? JSONSerialization.jsonObject(with: pkgData) as? [String: Any] else { continue }
 
-            let entry = ((p["clientEntry"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
-            guard !entry.isEmpty, !entry.hasPrefix("/") else { continue }
+            let packageName = (pkg["name"] as? String) ?? dirName
+            if disabled.contains(dirName) || disabled.contains(packageName) { continue }
 
-            let dirString = (p["dir"] as? String) ?? ""
-            guard !dirString.isEmpty else { continue }
-            let dirURL = URL(fileURLWithPath: dirString)
-            let dirReal = realPath(dirURL)
-            // 包根必须在 Documents/dsh/plugins 里面（status.json 被改过也不认）
+            guard let client = clientEntryOf(pkg: pkg, dir: pkgRoot) else { continue }
+            if !client.platform.isEmpty && client.platform != "web" { continue }
+
+            let dirReal = realPath(pkgRoot)
             guard dirReal.hasPrefix(rootReal + "/") else { continue }
-
-            let candidate = dirURL.appendingPathComponent(entry).standardizedFileURL
+            let candidate = pkgRoot.appendingPathComponent(client.entry).standardizedFileURL
             let entryReal = realPath(candidate)
             let inside = entryReal.hasPrefix(dirReal + "/") && allowedExtensions.contains(candidate.pathExtension.lowercased())
             var exists = false
@@ -200,19 +263,29 @@ enum DSHWebRegistry {
                 exists = fm.fileExists(atPath: entryReal)
             }
 
+            let host = hostMap[dirName] ?? hostMap[packageName]
+            let hostState = (host?["state"] as? String) ?? "unknown"
+            var hostReason = (host?["reason"] as? String) ?? ""
+            if host == nil {
+                hostReason = "宿主还没扫描过这个插件；网页端只跑包里的浏览器入口，不需要宿主半侧"
+            }
+            if hostState == "disabled" { continue }
+
+            let pkgTitle = (pkg["title"] as? String) ?? ""
             out.append(DSHWebPlugin(
-                id: name,
+                id: dirName,
                 packageName: packageName,
-                title: (p["title"] as? String) ?? "",
-                version: (p["version"] as? String) ?? "",
-                hostState: state,
-                hostReason: (p["reason"] as? String) ?? "",
-                clientEntry: entry,
+                title: (host?["title"] as? String) ?? pkgTitle,
+                version: (pkg["version"] as? String) ?? (host?["version"] as? String) ?? "",
+                hostState: hostState,
+                hostReason: hostReason,
+                clientEntry: client.entry,
                 entryPath: entryReal,
                 entryExists: exists,
-                clientPlatform: platform.isEmpty ? "web" : platform,
+                clientPlatform: client.platform.isEmpty ? "web" : client.platform,
                 dirPath: dirReal,
-                homepage: (p["homepage"] as? String) ?? ""))
+                homepage: (pkg["homepage"] as? String) ?? (host?["homepage"] as? String) ?? "",
+                summary: (pkg["description"] as? String) ?? (host?["description"] as? String) ?? ""))
         }
         return out.sorted { $0.id < $1.id }
     }
@@ -286,12 +359,17 @@ final class DSHWebRuntimeScheme: NSObject, WKURLSchemeHandler {
         }
 
         guard let mime = Self.files[name] else {
+            // 插件（或它的依赖插件）想 fetch 自己的 /plugins/… 或 /api/… 路由。
+            // Lumo 没有 DSH 的 webServer 宿主服务，这些路由一律真实地不存在：
+            // 明确回 404 + 说清原因的 JSON。回 404 是有意的——真实市场插件把「依赖插件路由 404」
+            // 当作「那个插件没装」来降级显示，回 501 反而会被当成故障。
             let payload: [String: Any] = [
                 "ok": false,
-                "error": "Lumo 的网页端没有宿主 HTTP 路由（DSH 的 webServer 服务）：\(url.path) 不提供"
+                "code": "NO_WEB_SERVER",
+                "error": "Lumo 没有 DSH 的 webServer 服务，没有这条宿主路由：\(url.path)。需要宿主 HTTP 路由的插件功能（包括依赖插件提供的 /plugins/… /api/… 接口）在这里不可用。"
             ]
             let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
-            respond(task, url: url, status: 501, mime: "application/json; charset=utf-8", body: body)
+            respond(task, url: url, status: 404, mime: "application/json; charset=utf-8", body: body)
             return
         }
 
@@ -339,10 +417,12 @@ private final class DSHWebScriptHandler: NSObject, WKScriptMessageHandler {
 /// 收集它注册的界面（页面 / 侧栏标签页 / 插槽），让 App 和 AI 能把页面调起、读到真实的状态与失败原因。
 ///
 /// 边界（不伪造能力）：
-///   - 只打开 Documents/dsh/status.json 里已安装、没被关闭、带 web 入口的插件；
-///   - 只提供 slots / sidebarRight / sidebarRightTabs 三个客户端服务，别的按 Cordis 语义报错；
+///   - 只打开 Documents/dsh/plugins 里已安装、没被关闭、带 web 入口的插件（不依赖宿主是否启动）；
+///   - 客户端服务提供 slots / sidebarRight / sidebarRightTabs / locale / layout 五个，别的按 Cordis 语义报错；
+///   - 只提供浏览器半侧：没有 DSH 的 webServer，插件自己的 /plugins/… /api/… 路由一律 404（插件会显示成「未安装 / 读不到」）；
 ///   - 模型只能传插件 ID / 视图 ID，永远不能传 JS 代码；也没有任何「执行脚本」的工具；
-///   - 页面只加载本地 Resources/plugin-runtime，不拉任何远程脚本。
+///   - 页面只加载本地 Resources/plugin-runtime，不拉任何远程脚本；
+///   - 插件的 localStorage 走持久化 websiteDataStore：偏好、历史等在本机重启后仍在。
 @MainActor
 final class DSHWebBridge: NSObject, ObservableObject {
     static let shared = DSHWebBridge()
@@ -358,7 +438,7 @@ final class DSHWebBridge: NSObject, ObservableObject {
                      parameters: [:],
                      required: []),
             ToolSpec(name: "dsh_web_open",
-                     description: "[DSH 网页端] 在 App 的网页视图里真实载入并调起一个已安装且启用的 DSH 插件的网页界面（它自己的浏览器代码，注册右侧栏标签页/页面组件）。只接受 dsh_web_list 里的插件 ID 和它注册的视图 ID，不接受任何 JS 代码或脚本。",
+                     description: "[DSH 网页端] 在 App 的网页视图里真实载入并调起一个已安装且启用的 DSH 插件的网页界面（它自己的浏览器代码；页面组件、main 面板、侧栏标签页都算）。不需要先启动 Node 宿主。只接受 dsh_web_list 里的插件 ID 和它注册的视图 ID，不接受任何 JS 代码或脚本。",
                      parameters: [
                         "plugin": ["type": "string", "description": "插件 ID（dsh_web_list 里的 ID）"],
                         "view": ["type": "string", "description": "可选：视图 ID（如 tab:plan-note 或 page）。不填时：只有一个可打开视图会自动打开，否则列出可选视图"]
@@ -416,7 +496,8 @@ final class DSHWebBridge: NSObject, ObservableObject {
         if let webView { return webView }
         let cfg = WKWebViewConfiguration()
         cfg.setURLSchemeHandler(DSHWebRuntimeScheme(), forURLScheme: DSHWebRuntimeScheme.scheme)
-        cfg.websiteDataStore = .nonPersistent()
+        // 持久化：插件的偏好、ledger、历史都写在 localStorage 里，用 nonPersistent 会每次启动都清空。
+        cfg.websiteDataStore = .default()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         cfg.allowsInlineMediaPlayback = true
         let controller = WKUserContentController()
@@ -507,6 +588,15 @@ final class DSHWebBridge: NSObject, ObservableObject {
             append("已关闭视图")
         case "open_tab":
             append("插件请求打开侧栏标签 \(text)")
+        case "panel_select":
+            // layout.selectPanel(null)：插件里的「返回对话」按钮。Lumo 里对话就在这个页面后面，
+            // 所以真实动作就是关掉网页端页面，回到对话。
+            append(text.isEmpty ? "插件请求返回对话" : "插件请求切换到面板 \(text)")
+            if text.isEmpty {
+                dismiss()
+            } else if let cur = current, !cur.pluginID.isEmpty {
+                stageText = ""
+            }
         default:
             break
         }
@@ -772,30 +862,35 @@ final class DSHWebBridge: NSObject, ObservableObject {
         }
     }
 
+    /// Lumo 网页端真实提供/不提供的客户端能力（给模型看的固定说明，不随插件变）。
+    static let capabilityNote = "Lumo 的网页端提供客户端服务：slots / sidebarRight / sidebarRightTabs / locale / layout；没有 DSH 的 webServer（插件自己的 /plugins/… /api/… 宿主路由不可用），也没有对话/会话宿主。"
+
     private func listText() -> String {
         let plugins = DSHWebRegistry.installed()
         guard !plugins.isEmpty else {
-            return "本机没有已安装且启用的 DSH 网页端插件。请先在「设置 → 插件 → DSH 插件市场」安装，再到「DSH 宿主」启动或刷新一次；被关闭（disabled.json）或只带宿主半侧工具的插件不会出现在这里。"
+            return "本机 Documents/dsh/plugins 里没有已安装且启用的 DSH 网页端插件（带浏览器入口的包一个都没有）。去「DSH 插件市场」安装后再试。"
         }
-        var lines: [String] = ["已安装且启用的 DSH 网页端插件 \(plugins.count) 个（Documents/dsh/plugins）："]
+        var lines: [String] = ["已安装且启用的 DSH 网页端插件 \(plugins.count) 个（直接扫描 Documents/dsh/plugins 里的 package.json，不依赖宿主有没有启动）："]
         for (i, p) in plugins.enumerated() {
             var line = "\(i + 1). \(p.id)"
             if !p.version.isEmpty { line += " v\(p.version)" }
             line += " — \(p.displayName)"
-            line += " · 宿主半侧：\(p.hostLabel)"
-            line += " · 网页入口：\(p.clientEntry)"
-            if !p.entryExists { line += "（文件缺失，打不开）" }
+            line += " · 网页入口：\(p.clientEntry)" + (p.entryExists ? "" : "（文件缺失，打不开）")
+            line += " · 宿主半侧：\(p.hostLabel)（只影响 dsh_ 工具，不影响网页能不能打开）"
             if let o = outcomes[p.id] { line += " · 上次网页端：\(o.shortState)" }
             lines.append(line)
             if let o = outcomes[p.id], !o.ok {
                 lines.append("   原因：\(o.error)")
             }
             if let o = outcomes[p.id], o.ok, !o.views.isEmpty {
-                let viewList = o.views.map { v in v.id + (v.openable ? "" : "（不可独立渲染）") }.joined(separator: "、")
-                lines.append("   注册视图：\(viewList)")
+                let viewList = o.views.map { v in
+                    v.id + (v.openable ? "（\(v.kindLabel)）" : "（不可打开）")
+                }.joined(separator: "、")
+                lines.append("   视图：\(viewList)")
             }
         }
         lines.append("调起：dsh_web_open {plugin: <上面的 ID>[, view: <视图 ID>]}。只接受这些已安装启用的插件和它们自己注册的视图，不能执行任意 JS。")
+        lines.append(Self.capabilityNote)
         return lines.joined(separator: "\n")
     }
 
@@ -827,6 +922,7 @@ final class DSHWebBridge: NSObject, ObservableObject {
         }
         if !outcome.viewError.isEmpty { lines.append("视图错误：\(outcome.viewError)") }
         if !outcome.notes.isEmpty { lines.append("备注：" + outcome.notes.joined(separator: "；")) }
+        lines.append("边界：" + Self.capabilityNote + "插件页面里要宿主 HTTP 路由的数据会读不到（页面自己会显示未安装/读不到）。")
         lines.append("用 dsh_web_status 可读网页端最新反馈（渲染错误等）。")
         return lines.joined(separator: "\n")
     }
@@ -838,9 +934,10 @@ final class DSHWebBridge: NSObject, ObservableObject {
             }
             var lines = ["\(p.id)" + (p.version.isEmpty ? "" : " v\(p.version)") + " — \(p.displayName)",
                          "安装目录：\(p.dirPath)",
-                         "宿主半侧：\(p.hostLabel)" + (p.hostReason.isEmpty ? "" : " — \(p.hostReason)"),
-                         "网页入口：\(p.clientEntry)（\(p.entryExists ? "存在" : "文件缺失")）",
-                         "网页客户端平台：\(p.clientPlatform)"]
+                         "网页入口：\(p.clientEntry)（\(p.entryExists ? "存在" : "文件缺失")），平台 \(p.clientPlatform)",
+                         "网页端：独立于宿主半侧，可直接用 dsh_web_open 打开",
+                         "宿主/工具半侧：\(p.hostLabel)" + (p.hostReason.isEmpty ? "" : " — \(p.hostReason)"),
+                         "边界：" + Self.capabilityNote]
             if let o = outcomes[p.id] {
                 lines.append(contentsOf: o.detailLines)
             } else {
@@ -921,13 +1018,25 @@ extension DSHWebBridge: WKNavigationDelegate {
 }
 
 extension DSHWebBridge: WKUIDelegate {
-    /// 插件里 window.open / target=_blank 一律不开新窗口。
+    /// 插件里 window.open / target=_blank 不开应用内新窗口。
+    /// 只有用户点出来的 http(s) 外链（例如插件里的「官网 / 积分详情」按钮）交给系统浏览器打开，
+    /// 其余（javascript:、file:、自定义 scheme）一律忽略并记下来。
     func webView(_ webView: WKWebView,
                              createWebViewWith configuration: WKWebViewConfiguration,
                              for navigationAction: WKNavigationAction,
                              windowFeatures: WKWindowFeatures) -> WKWebView? {
-        Task { @MainActor [weak self] in
-            self?.append("已忽略插件的新窗口请求")
+        let url = navigationAction.request.url
+        let scheme = (url?.scheme ?? "").lowercased()
+        let allowed = (scheme == "https" || scheme == "http") && navigationAction.navigationType == .linkActivated
+        if allowed, let url {
+            Task { @MainActor [weak self] in
+                self?.append("在系统浏览器打开外部链接：\(String(url.absoluteString.prefix(120)))")
+                UIApplication.shared.open(url)
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.append("已忽略插件的新窗口请求：\(String((url?.absoluteString ?? "").prefix(120)))")
+            }
         }
         return nil
     }

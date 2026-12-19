@@ -6,6 +6,8 @@ import SwiftUI
 struct WinDesktop: View {
     let xp: Bool
     @EnvironmentObject private var st: AppState
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var wins: [DesktopWindow] = []
     @State private var now = Date()
@@ -41,12 +43,16 @@ struct WinDesktop: View {
 
     var body: some View {
         GeometryReader { geo in
-            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height)
+            let portrait = DesktopLayoutMode.portrait(verticalSizeClass)
+            let m = DesktopMetrics(w: geo.size.width, h: geo.size.height, portrait: portrait)
             let side = iconSide(m)
-            let railW = (side + m.s(26)) * 2 + m.s(10)
-            let work = CGRect(x: railW,
-                              y: m.s(4),
-                              width: max(180, geo.size.width - railW - m.s(4)),
+            // 竖屏有窗口时图标栏让位，窗口铺满任务栏以上的安全区
+            let railVisible = wins.desktopRailVisible(portrait: portrait)
+            let railW = railVisible ? (side + m.s(26)) * 2 + m.s(10) : 0
+            let inset = m.s(4)
+            let work = CGRect(x: railW + inset,
+                              y: inset,
+                              width: max(180, geo.size.width - railW - inset * 2),
                               height: max(120, geo.size.height - m.taskbarH - m.s(10)))
             let iconBounds = CGRect(x: m.s(6) + side / 2,
                                     y: m.s(6) + side / 2,
@@ -54,7 +60,10 @@ struct WinDesktop: View {
                                     height: max(20, geo.size.height - m.taskbarH - m.s(14) - side))
 
             ZStack(alignment: .topLeading) {
-                iconGrid(m: m, side: side, bounds: iconBounds)
+                if railVisible {
+                    // 竖屏没有窗口时图标栏居中当主屏，横屏保持左上角
+                    iconGrid(m: m, side: side, bounds: iconBounds, centered: portrait)
+                }
 
                 ForEach(wins) { w in
                     DesktopWindowFrame(
@@ -66,7 +75,7 @@ struct WinDesktop: View {
                         active: wins.desktopIsActive(w.id),
                         cascade: wins.firstIndex(where: { $0.id == w.id }) ?? 0,
                         onFocus: { wins.desktopFocus(w.id) },
-                        onClose: { withAnimation(.easeInOut(duration: 0.15)) { wins.desktopClose(w.id) } },
+                        onClose: { withAnimation(DesktopMotion.window(reduceMotion)) { wins.desktopClose(w.id) } },
                         onMove: { c in wins.desktopMove(w.id, to: c) },
                         onResize: { sz, c in wins.desktopResize(w.id, to: sz, center: c) },
                         onZoom: { wins.desktopZoom(w.id) },
@@ -75,7 +84,9 @@ struct WinDesktop: View {
                         appContent(w)
                     }
                     .zIndex(wins.desktopZIndex(w.id) + 1)
-                    .transition(.scale(scale: 0.94).combined(with: .opacity))
+                    .desktopWindowSlot(active: wins.desktopIsActive(w.id), portrait: portrait)
+                    .transition(DesktopMotion.windowTransition(
+                        reduceMotion, insertion: .scale(scale: 0.94).combined(with: .opacity)))
                 }
 
                 VStack(spacing: 0) {
@@ -87,6 +98,8 @@ struct WinDesktop: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .coordinateSpace(name: "desktop")
+            .animation(DesktopMotion.layout(reduceMotion), value: portrait)
+            .animation(DesktopMotion.window(reduceMotion), value: wins.last?.id)
         }
         .background { wallpaper.ignoresSafeArea() }
         .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
@@ -125,14 +138,14 @@ struct WinDesktop: View {
         return m.iconFit(height: avail, rows: max(rows, 1))
     }
 
-    private func iconGrid(m: DesktopMetrics, side: CGFloat, bounds: CGRect) -> some View {
+    private func iconGrid(m: DesktopMetrics, side: CGFloat, bounds: CGRect, centered: Bool = false) -> some View {
         let cell = side + m.s(26)
         let columns = [GridItem(.fixed(cell), spacing: m.s(2)),
                        GridItem(.fixed(cell), spacing: m.s(2))]
         return LazyVGrid(columns: columns, alignment: .leading, spacing: m.s(4)) {
             ForEach(apps) { a in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.15)) {
+                    withAnimation(DesktopMotion.window(reduceMotion)) {
                         open(a)
                     }
                 } label: {
@@ -145,9 +158,9 @@ struct WinDesktop: View {
             }
         }
         .frame(width: cell * 2 + m.s(2), alignment: .leading)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: centered ? .top : .topLeading)
         .padding(.top, m.s(6))
-        .padding(.leading, m.s(6))
+        .padding(.leading, centered ? 0 : m.s(6))
     }
 
     private func iconCell(_ a: WinApp, m: DesktopMetrics, side: CGFloat) -> some View {
@@ -279,7 +292,7 @@ struct WinDesktop: View {
         let active = wins.desktopIsActive(w.id)
         let r: CGFloat = xp ? 4 : 0
         return Button {
-            withAnimation(.easeInOut(duration: 0.12)) { wins.desktopFocus(w.id) }
+            withAnimation(DesktopMotion.window(reduceMotion)) { wins.desktopFocus(w.id) }
         } label: {
             Text(titleOf(w))
                 .font(ThemeFonts.font(theme, size: max(9, m.tinyFont), weight: active ? .bold : .regular))

@@ -322,8 +322,11 @@ struct DesktopWindowFrame<Content: View>: View {
         return min(1.3, max(0.9, window.fontScale))
     }
 
+    /// 铺满工作区：横屏时是「最大化」的窗口，竖屏单栏时是前台窗口（不写回模型，横屏几何保持不变）
+    private var fillsArea: Bool { m.portrait || window.zoomed }
+
     private var size: CGSize {
-        if window.zoomed {
+        if fillsArea {
             return m.clampWindowSize(workArea.size, in: workArea)
         }
         let want = window.size ?? m.defaultWindowSize(in: workArea)
@@ -332,7 +335,7 @@ struct DesktopWindowFrame<Content: View>: View {
 
     private var center: CGPoint {
         let area = workArea
-        if window.zoomed {
+        if fillsArea {
             return m.clampWindowCenter(CGPoint(x: area.midX, y: area.midY), size: size, in: area)
         }
         // 自动摆放时按窗口顺序错开一点，多窗口叠放时也能直接抓到后面的标题栏
@@ -361,7 +364,7 @@ struct DesktopWindowFrame<Content: View>: View {
         .clipShape(RoundedRectangle(cornerRadius: palette.corner, style: .continuous))
         .overlay { frameBorder }
         .overlay(alignment: .bottomTrailing) {
-            if !window.zoomed { resizeGrip }
+            if !fillsArea { resizeGrip }
         }
         .shadow(color: palette.shadowColor,
                 radius: palette.shadowRadius,
@@ -402,7 +405,7 @@ struct DesktopWindowFrame<Content: View>: View {
         .contentShape(Rectangle())
         .gesture(titleDrag)
         .simultaneousGesture(
-            TapGesture(count: 2).onEnded { onZoom() }
+            TapGesture(count: 2).onEnded { if !m.portrait { onZoom() } }
         )
     }
 
@@ -432,11 +435,13 @@ struct DesktopWindowFrame<Content: View>: View {
                          symbol: "xmark", action: onClose)
             TrafficLight(color: Color(red: 1.0, green: 0.74, blue: 0.18),
                          symbol: "textformat", action: stepFont)
-            TrafficLight(color: Color(red: 0.16, green: 0.80, blue: 0.25),
-                         symbol: window.zoomed
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "arrow.up.left.and.arrow.down.right",
-                         action: onZoom)
+            if !m.portrait {
+                TrafficLight(color: Color(red: 0.16, green: 0.80, blue: 0.25),
+                             symbol: window.zoomed
+                                ? "arrow.down.right.and.arrow.up.left"
+                                : "arrow.up.left.and.arrow.down.right",
+                             action: onZoom)
+            }
         }
     }
 
@@ -446,22 +451,28 @@ struct DesktopWindowFrame<Content: View>: View {
         case .win95, .winxp:
             HStack(spacing: max(2, m.s(3))) {
                 winButton("Aa", action: stepFont)
-                winButton(window.zoomed ? "❐" : "□", action: onZoom)
+                if !m.portrait {
+                    winButton(window.zoomed ? "❐" : "□", action: onZoom)
+                }
                 winButton("×", action: onClose)
             }
         case .linux:
             HStack(spacing: m.s(6)) {
                 linuxButton("[Aa]", color: Color(red: 0.55, green: 0.95, blue: 0.62), action: stepFont)
-                linuxButton("[+]", color: Color(red: 0.55, green: 0.95, blue: 0.62), action: onZoom)
+                if !m.portrait {
+                    linuxButton("[+]", color: Color(red: 0.55, green: 0.95, blue: 0.62), action: onZoom)
+                }
                 linuxButton("[x]", color: Color(red: 1.0, green: 0.48, blue: 0.45), action: onClose)
             }
         case .material:
             HStack(spacing: m.s(6)) {
                 roundButton("Aa", action: stepFont)
-                roundButton(window.zoomed
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "arrow.up.left.and.arrow.down.right",
-                            action: onZoom)
+                if !m.portrait {
+                    roundButton(window.zoomed
+                                ? "arrow.down.right.and.arrow.up.left"
+                                : "arrow.up.left.and.arrow.down.right",
+                                action: onZoom)
+                }
                 roundButton("xmark", action: onClose)
             }
         case .mac:
@@ -543,7 +554,7 @@ struct DesktopWindowFrame<Content: View>: View {
     private var titleDrag: some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: CoordinateSpace.named("desktop"))
             .onChanged { value in
-                guard !window.zoomed else { return }
+                guard !fillsArea else { return }
                 if dragBase == nil { dragBase = center }
                 let base = dragBase ?? center
                 let target = CGPoint(x: base.x + value.translation.width,
@@ -587,7 +598,7 @@ struct DesktopWindowFrame<Content: View>: View {
     private var resizeDrag: some Gesture {
         DragGesture(minimumDistance: 2, coordinateSpace: CoordinateSpace.named("desktop"))
             .onChanged { value in
-                guard !window.zoomed else { return }
+                guard !fillsArea else { return }
                 if resizeBase == nil {
                     resizeBase = size
                     resizeBaseCenter = center
