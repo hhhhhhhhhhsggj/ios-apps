@@ -238,6 +238,12 @@ struct RootTabView: View {
                 }
                 .tag(4)
 
+            NavigationStack { CreativePage() }
+                .tabItem {
+                    Label("创造", systemImage: "paintbrush.fill")
+                }
+                .tag(5)
+
         }
         .onChange(of: tab) { old, new in
             if new == 4 { st.enterCode() }
