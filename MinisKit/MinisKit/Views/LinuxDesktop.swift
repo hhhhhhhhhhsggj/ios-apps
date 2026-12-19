@@ -13,6 +13,8 @@ struct LinuxDesktop: View {
     }
     @State private var wins: [Win] = []
     @State private var dragBase: CGPoint?
+    @State private var winSize: CGSize = .zero
+    @State private var winSizeBase: CGSize?
     @State private var input = ""
     @State private var log: [String] = [
         "Welcome to Lumo Linux 1.0 (tty1)",
@@ -138,8 +140,8 @@ struct LinuxDesktop: View {
 
     private func windowView(_ w: Win, screen: CGSize) -> some View {
         let m = DesktopMetrics(w: screen.width, h: screen.height)
-        let width = min(screen.width - m.s(24), 600)
-        let height = screen.height - m.s(64)
+        let width = winSize.width > 0 ? min(winSize.width, screen.width - m.s(24)) : min(screen.width - m.s(24), 600)
+        let height = winSize.height > 0 ? min(winSize.height, screen.height - m.s(40)) : screen.height - m.s(64)
         let cx = screen.width / 2 + w.pos.x
         let cy = screen.height / 2 + w.pos.y
 
@@ -182,6 +184,19 @@ struct LinuxDesktop: View {
         .frame(width: width, height: height)
         .background(Color(red: 0.05, green: 0.055, blue: 0.06))
         .overlay(Rectangle().stroke(green.opacity(0.4), lineWidth: 1))
+        .overlay(alignment: .bottomTrailing) {
+            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(green)
+                .frame(width: 26, height: 22)
+                .contentShape(Rectangle())
+                .gesture(DragGesture().onChanged { v in
+                    if winSizeBase == nil { winSizeBase = CGSize(width: width, height: height) }
+                    let b = winSizeBase ?? CGSize(width: width, height: height)
+                    winSize = CGSize(width: max(m.s(260), b.width + v.translation.width),
+                                     height: max(m.s(200), b.height + v.translation.height))
+                }.onEnded { _ in winSizeBase = nil })
+        }
         .position(x: cx, y: cy)
         .zIndex(Double(wins.firstIndex { $0.id == w.id } ?? 0))
     }
