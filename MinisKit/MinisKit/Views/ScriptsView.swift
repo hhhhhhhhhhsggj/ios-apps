@@ -10,6 +10,9 @@ struct ScriptsView: View {
     @State private var running = false
     @State private var newName = ""
     @State private var showNew = false
+    @State private var runArgs = ""
+    @State private var runStdin = ""
+    @State private var showOpts = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -44,6 +47,11 @@ struct ScriptsView: View {
                     Spacer()
                     if selected != nil {
                         Button {
+                            showOpts.toggle()
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                        Button {
                             Task { await run() }
                         } label: {
                             Label(running ? "运行中…" : "运行", systemImage: "play.fill")
@@ -54,6 +62,18 @@ struct ScriptsView: View {
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
+
+                if showOpts {
+                    HStack(spacing: 8) {
+                        TextField("参数（空格分隔）", text: $runArgs)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                        TextField("stdin 输入", text: $runStdin)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                    .padding(.horizontal, 10).padding(.bottom, 6)
+                }
 
                 TextEditor(text: $code)
                     .font(.system(size: 13, design: .monospaced))
@@ -92,7 +112,8 @@ struct ScriptsView: View {
     private func run() async {
         guard let n = selected else { return }
         running = true
-        output = await store.run(n)
+        let args = runArgs.split(separator: " ").map(String.init)
+        output = await store.run(n, args: args, stdin: runStdin)
         running = false
     }
 }
