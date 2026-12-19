@@ -7,6 +7,7 @@ import UIKit
 /// 需要第三方包时用 micropip.install()。
 @MainActor
 final class PythonRunner: NSObject, ObservableObject {
+    fileprivate let promptDelegate = JSPromptDelegate()
     static let shared = PythonRunner()
 
     enum State: Equatable {
@@ -64,6 +65,7 @@ final class PythonRunner: NSObject, ObservableObject {
         let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1),
                           configuration: cfg)
         w.isHidden = true
+        w.uiDelegate = promptDelegate
         web = w
         attachToWindow(w)
 
@@ -261,6 +263,13 @@ final class PythonRunner: NSObject, ObservableObject {
               "import sys, io\n" +
               "sys.argv = ['main.py'] + [str(x) for x in __lumo_argv]\n" +
               "sys.stdin = io.StringIO(__lumo_stdin)\n");
+            try {
+              if (!py._lumoPromptHooked) {
+                py._lumoPromptHooked = true;
+                py.registerJsModule("lumo_ui", { prompt: function(p){ return window.prompt(String(p || "")); } });
+                await py.runPythonAsync("import builtins, lumo_ui\ndef _lumo_input(prompt=''):\n    r = lumo_ui.prompt(str(prompt))\n    if r is None: raise EOFError('用户取消了输入')\n    return r\nbuiltins.input = _lumo_input\n");
+              }
+            } catch (e) {}
 
             const r = await py.runPythonAsync(code);
             if (r !== undefined && r !== null) ret = String(r);
@@ -282,5 +291,31 @@ private final class WeakHandler: NSObject, WKScriptMessageHandler {
     func userContentController(_ c: WKUserContentController,
                                didReceive message: WKScriptMessage) {
         Task { @MainActor in target?.onMessage(message.body) }
+    }
+}
+
+
+/// 处理 Pyodide 里的 window.prompt()：给 Python 的 input() 提供实时交互输入
+@MainActor
+final class JSPromptDelegate: NSObject, WKUIDelegate {
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        guard let root = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene }).flatMap({ $0.windows })
+            .first(where: { $0.isKeyWindow })?.rootViewController else {
+            completionHandler(nil); return
+        }
+        var top = root
+        while let p = top.presentedViewController { top = p }
+        let alert = UIAlertController(title: "Python input()", message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.placeholder = defaultText ?? ""; $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text ?? "")
+        })
+        top.present(alert, animated: true)
     }
 }

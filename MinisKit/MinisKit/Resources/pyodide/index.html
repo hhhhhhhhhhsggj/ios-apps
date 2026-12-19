@@ -50,6 +50,25 @@ async function runCode(id, code, argvJson, stdinText){
       "sys.stdin = io.StringIO(__lumo_stdin)\n" +
               "if '/work' not in sys.path: sys.path.insert(0, '/work')\n"
     );
+    // 交互式 input()：没给 stdin 时用原生弹窗实时询问用户
+    try {
+      if (!py._lumoPromptHooked) {
+        py._lumoPromptHooked = true;
+        py.registerJsModule("lumo_ui", { prompt: function(p){ return window.prompt(String(p || "")); } });
+        await py.runPythonAsync(
+          "import builtins, sys, lumo_ui\n" +
+          "def _lumo_input(prompt=''):\n" +
+          "    try:\n" +
+          "        v = sys.stdin.readline()\n" +
+          "    except Exception:\n" +
+          "        v = ''\n" +
+          "    if v not in ('', None): return v.rstrip('\\n')\n" +
+          "    r = lumo_ui.prompt(str(prompt))\n" +
+          "    if r is None: raise EOFError('用户取消了输入')\n" +
+          "    return r\n" +
+          "builtins.input = _lumo_input\n");
+      }
+    } catch (e) {}
 
     const r = await py.runPythonAsync(code);
     if (r !== undefined && r !== null) ret = String(r);
