@@ -22,6 +22,7 @@ struct DeveloperView: View {
     @AppStorage("dev.simulateError")  private var simulateError = false
     @AppStorage("dev.logRequests")    private var logRequests = false
     @AppStorage("dev.editMode")        private var editMode = false
+    @AppStorage("dev.glass")           private var glass = 0
 
     @State private var confirmReset = false
     @State private var confirmKeychain = false
@@ -86,6 +87,18 @@ struct DeveloperView: View {
                 Text("危险")
             } footer: {
                 Text("模拟失败用来验证错误提示；清空对话不可恢复。")
+            }
+
+            Section {
+                Picker("桌面玻璃质感（Material 主题）", selection: $glass) {
+                    Text("液态玻璃").tag(0)
+                    Text("磨砂玻璃").tag(1)
+                    Text("纯净（无玻璃）").tag(2)
+                }
+            } header: {
+                Text("玻璃质感测试")
+            } footer: {
+                Text("液态玻璃：高光 + 折射光晕 + 半透明；磨砂玻璃：高斯模糊毛玻璃。切换后到 Material 主题桌面查看。")
             }
 
             Section {

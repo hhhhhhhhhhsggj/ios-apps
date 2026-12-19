@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 struct MaterialDesktop: View {
     @EnvironmentObject private var st: AppState
+    @AppStorage("dev.glass") private var glass = 0
 
     struct Win: Identifiable {
         let id = UUID()
@@ -32,13 +33,25 @@ struct MaterialDesktop: View {
         GeometryReader { geo in
             ZStack {
                 ZStack {
-                    LinearGradient(colors: [Color(red: 0.96, green: 0.95, blue: 1.0),
-                                            Color(red: 0.91, green: 0.89, blue: 1.0)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Circle().fill(Color(red: 0.55, green: 0.45, blue: 1.0).opacity(0.35))
-                        .frame(width: 260, height: 260).blur(radius: 70).offset(x: -140, y: -110)
-                    Circle().fill(Color(red: 0.35, green: 0.75, blue: 0.95).opacity(0.28))
-                        .frame(width: 240, height: 240).blur(radius: 70).offset(x: 150, y: 120)
+                    if glass == 1 {
+                        LinearGradient(colors: [Color(red: 0.30, green: 0.34, blue: 0.55),
+                                                Color(red: 0.55, green: 0.42, blue: 0.70),
+                                                Color(red: 0.20, green: 0.45, blue: 0.62)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                        Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
+                    } else {
+                        LinearGradient(colors: [Color(red: 0.96, green: 0.95, blue: 1.0),
+                                                Color(red: 0.91, green: 0.89, blue: 1.0)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                    }
+                    if glass == 0 {
+                        Circle().fill(Color(red: 0.55, green: 0.45, blue: 1.0).opacity(0.35))
+                            .frame(width: 260, height: 260).blur(radius: 70).offset(x: -140, y: -110)
+                        Circle().fill(Color(red: 0.35, green: 0.75, blue: 0.95).opacity(0.28))
+                            .frame(width: 240, height: 240).blur(radius: 70).offset(x: 150, y: 120)
+                        Circle().fill(Color.white.opacity(0.5))
+                            .frame(width: 180, height: 180).blur(radius: 50).offset(x: -60, y: -150)
+                    }
                 }
                 .ignoresSafeArea()
 
@@ -218,7 +231,8 @@ struct MaterialDesktop: View {
             content(w)
         }
         .frame(width: width, height: height)
-        .background(Color.white)
+        .background(glass == 2 ? AnyShapeStyle(Color.white)
+                    : glass == 1 ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.white.opacity(0.82)))
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .shadow(color: .black.opacity(0.22), radius: 22, y: 10)
         .overlay(alignment: .bottomTrailing) {
