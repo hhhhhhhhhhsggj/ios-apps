@@ -88,12 +88,51 @@ extension ToolRunner {
                  description: "统计文本：字符数、行数、词数、中文字数。写东西时看篇幅用。",
                  parameters: ["text": ["type": "string"]],
                  required: ["text"])
+
+        ToolSpec(name: "json_tool",
+                 description: "JSON 处理：format 美化 / minify 压缩 / get 按点路径取值（如 a.b.0.c）。模型手写 JSON 容易出错，处理 JSON 一律用它。",
+                 parameters: ["action": ["type": "string", "description": "format | minify | get"],
+                              "json": ["type": "string", "description": "JSON 文本"],
+                              "path": ["type": "string", "description": "action=get 时的路径，点号分隔"]],
+                 required: ["action", "json"]),
+
+        ToolSpec(name: "base64_tool",
+                 description: "Base64 编码或解码（UTF-8 文本）。",
+                 parameters: ["action": ["type": "string", "description": "encode | decode"],
+                              "text": ["type": "string"]],
+                 required: ["action", "text"]),
+
+        ToolSpec(name: "regex_find",
+                 description: "正则匹配提取文本。返回所有匹配项（含分组），适合从日志/网页/文本里批量抽字段。",
+                 parameters: ["pattern": ["type": "string", "description": "正则表达式"],
+                              "text": ["type": "string", "description": "被搜索文本"],
+                              "group": ["type": "integer", "description": "取第几个分组，默认 0（整个匹配）"],
+                              "limit": ["type": "integer", "description": "最多返回几条，默认 50"]],
+                 required: ["pattern", "text"]),
+
+        ToolSpec(name: "diff_text",
+                 description: "比较两段文本的行级差异（新增 / 删除）。改文件前预检、总结改动都用它。",
+                 parameters: ["a": ["type": "string", "description": "旧文本"],
+                              "b": ["type": "string", "description": "新文本"]],
+                 required: ["a", "b"]),
+
+        ToolSpec(name: "download_file",
+                 description: "把网络文件下载到工作区（work/ 或指定路径），返回大小和保存位置。下载图片、压缩包、数据文件时用。",
+                 parameters: ["url": ["type": "string"],
+                              "path": ["type": "string", "description": "保存路径，默认按 URL 文件名存到 work/"]],
+                 required: ["url"])
     ]
 
     // MARK: 分发
 
     func runUtil(_ name: String, _ args: [String: Any]) async -> String? {
         switch name {
+
+        case "json_tool":   return jsonTool(args)
+        case "base64_tool": return base64Tool(args)
+        case "regex_find":  return regexFind(args)
+        case "diff_text":   return diffText(args)
+        case "download_file": return await downloadFile(args)
         case "date_calc":       return dateCalc(args)
         case "currency":        return await currency(args)
         case "todo_add":        return todoAdd(args)
@@ -401,5 +440,100 @@ extension ToolRunner {
             return "error: 不认识的单位 \(from) 或 \(to)"
         }
         return String(format: "%.4g %@ = %.4g %@", v, from, v * a / b, to)
+    }
+
+
+    // MARK: 新增工具
+
+    private func jsonTool(_ args: [String: Any]) -> String {
+        let action = (args["action"] as? String ?? "format").lowercased()
+        let raw = args["json"] as? String ?? ""
+        guard let d = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: d, options: [.fragmentsAllowed]) else {
+            return "error: JSON 解析失败"
+        }
+        if action == "minify" {
+            guard let out = try? JSONSerialization.data(withJSONObject: obj, options: [.fragmentsAllowed]),
+                  let str = String(data: out, encoding: .utf8) else { return "error: 序列化失败" }
+            return str
+        }
+        if action == "get" {
+            let path = args["path"] as? String ?? ""
+            var cur: Any = obj
+            for key in path.split(separator: ".").map(String.init) {
+                if let arr = cur as? [Any], let i = Int(key), i < arr.count { cur = arr[i] }
+                else if let dict = cur as? [String: Any], let v = dict[key] { cur = v }
+                else { return "error: 路径 \(path) 不存在" }
+            }
+            if let s = cur as? String { return s }
+            if let d2 = try? JSONSerialization.data(withJSONObject: cur, options: [.fragmentsAllowed, .prettyPrinted]),
+               let str = String(data: d2, encoding: .utf8) { return str }
+            return "\(cur)"
+        }
+        guard let out = try? JSONSerialization.data(withJSONObject: obj, options: [.fragmentsAllowed, .prettyPrinted]),
+              let str = String(data: out, encoding: .utf8) else { return "error: 序列化失败" }
+        return str
+    }
+
+    private func base64Tool(_ args: [String: Any]) -> String {
+        let action = (args["action"] as? String ?? "encode").lowercased()
+        let text = args["text"] as? String ?? ""
+        if action == "encode" {
+            return Data(text.utf8).base64EncodedString()
+        }
+        guard let d = Data(base64Encoded: text, options: .ignoreUnknownCharacters),
+              let s = String(data: d, encoding: .utf8) else { return "error: Base64 解码失败" }
+        return s
+    }
+
+    private func regexFind(_ args: [String: Any]) -> String {
+        let pattern = args["pattern"] as? String ?? ""
+        let text = args["text"] as? String ?? ""
+        let group = args["group"] as? Int ?? 0
+        let limit = max(1, min(500, args["limit"] as? Int ?? 50))
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return "error: 正则不合法" }
+        let ns = text as NSString
+        let ms = re.matches(in: text, range: NSRange(location: 0, length: ns.length)).prefix(limit)
+        if ms.isEmpty { return "（没有匹配）" }
+        var out: [String] = []
+        for m in ms {
+            if group < m.numberOfRanges, let r = Range(m.range(at: group), in: text) {
+                out.append(String(text[r]))
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    private func diffText(_ args: [String: Any]) -> String {
+        let a = (args["a"] as? String ?? "").components(separatedBy: "\n")
+        let b = (args["b"] as? String ?? "").components(separatedBy: "\n")
+        let sa = Set(a), sb = Set(b)
+        var out: [String] = []
+        for l in a where !sb.contains(l) { out.append("- " + l) }
+        for l in b where !sa.contains(l) { out.append("+ " + l) }
+        return out.isEmpty ? "两份文本相同" : out.prefix(200).joined(separator: "\n")
+    }
+
+    private func downloadFile(_ args: [String: Any]) async -> String {
+        guard let raw = args["url"] as? String, let url = URL(string: raw) else { return "error: url 无效" }
+        do {
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else { return "error: HTTP \(code)" }
+            let fm = FileManager.default
+            let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            var dest: URL
+            if let p = args["path"] as? String, !p.isEmpty {
+                dest = p.hasPrefix("/") ? URL(fileURLWithPath: p) : docs.appendingPathComponent(p)
+            } else {
+                let name = url.lastPathComponent.isEmpty ? "download-\(Int(Date().timeIntervalSince1970))" : url.lastPathComponent
+                dest = docs.appendingPathComponent("work").appendingPathComponent(name)
+            }
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: dest)
+            return "已下载 \(data.count) 字节 → \(dest.path)"
+        } catch {
+            return "error: \(error.localizedDescription)"
+        }
     }
 }
