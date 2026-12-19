@@ -87,7 +87,7 @@ extension ToolRunner {
         ToolSpec(name: "text_stats",
                  description: "统计文本：字符数、行数、词数、中文字数。写东西时看篇幅用。",
                  parameters: ["text": ["type": "string"]],
-                 required: ["text"])
+                 required: ["text"]),
 
         ToolSpec(name: "json_tool",
                  description: "JSON 处理：format 美化 / minify 压缩 / get 按点路径取值（如 a.b.0.c）。模型手写 JSON 容易出错，处理 JSON 一律用它。",
