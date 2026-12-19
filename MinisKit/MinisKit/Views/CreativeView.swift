@@ -17,6 +17,12 @@ struct CreativePage: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 14) {
+                    NavigationLink {
+                        SettingsHubView()
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 14))
+                    }
                     Button {
                         showVisual = true
                     } label: {
