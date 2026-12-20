@@ -25,6 +25,7 @@ struct ModelParamsSheet: View {
                         Text("当前")
                     }
 
+                    ImageInputSection(provider: p, apiKey: st.apiKey(for: p)).id(LLMService.visionKey(p) + p.baseURL)
                     Section {
                         Picker("思考强度", selection: $effort) {
                             Text("不设置").tag("default")
@@ -47,7 +48,7 @@ struct ModelParamsSheet: View {
                     }
 
                     Section {
-                        Text("参数按服务商保存，切换同一服务商下的模型时共用。")
+                        Text("生成参数由同一服务商下的模型共用；图片开关按模型独立保存。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

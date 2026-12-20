@@ -116,7 +116,7 @@ struct ExecutionEnvironmentView: View {
 
     private var visionState: String {
         guard let p = ai.current else { return "未知" }
-        return LLMService.visionSupport(for: p) ? "支持（图片 / 截图会随请求发送）" : "不支持（图片会被拒绝发送）"
+        return LLMService.visionSupport(for: p) ? "已允许发送 · 识图能力以实测为准" : "已关闭 · 不发送图片"
     }
 
     private var permNote: String {
@@ -138,7 +138,7 @@ struct ExecutionEnvironmentView: View {
             VStack(alignment: .leading, spacing: 12) {
                 bullet("控制台 console_exec", "App 自带的内置解释器，直接读写 Documents/work 里的真实文件，写出来的东西在工作区立刻可见。它只实现帮助里列出的命令，不是真的 Linux/macOS shell：&&、管道、$()、重定向等复合语法会被直接拒绝，也访问不到 work/ 以外的目录。")
                 bullet("脚本里的 bash", "跑在 washm（WASM）的内存文件系统里，和 work/ 不互通；脚本正文从 Documents/scripts 读入，脚本里新建的文件不会出现在工作区。")
-                bullet("Python", "Pyodide（CPython 3.12 wasm）跑在应用内 WKWebView，首次使用按需从 cdn.jsdelivr.net 下载。只有标准库，装第三方包要 micropip 联网。/work 是启动时从 work/ 拷进去的文本副本（py / txt / json / csv / md，单个小于 200KB）：生成的图片、二进制不会进 /work。")
+                bullet("Python", "Pyodide（CPython 3.12 wasm）跑在应用内 WKWebView，运行库随安装包提供。只有标准库，装第三方包要 micropip 联网。/work 是启动时从 work/ 拷进去的文本副本（py / txt / json / csv / md，单个小于 200KB）：生成的图片、二进制不会进 /work。")
                 bullet("JavaScript / Node / 插件", "js_eval 用 JavaScriptCore，没有 DOM 也没有 Node API，但宿主给了 httpGet 可以联网。Node 脚本由内嵌 NodeMobile 常驻进程执行（Documents/node），同时承载 DSH 插件宿主。Documents/plugins 里的 JS 插件是 JSON，工具脚本可用 args / httpGet / httpPost / log。")
                 bullet("目录清单", dirSummary)
             }
@@ -160,7 +160,7 @@ struct ExecutionEnvironmentView: View {
         VStack(alignment: .leading, spacing: 9) {
             LumoSectionTitle(title: "联网边界")
             VStack(alignment: .leading, spacing: 12) {
-                bullet("模型请求", "只发往「模型与密钥」里配置的服务商 Base URL（以及你自己填的额外请求头 / 请求体）。对话文字、图片 / 截图和文件附件原文都会随请求发给该服务商；图片只发给支持图像输入的模型，不支持的模型会直接报错而不是悄悄丢弃。")
+                bullet("模型请求", "只发往「模型与密钥」里配置的服务商 Base URL（以及你自己填的额外请求头 / 请求体）。对话文字、图片 / 截图和文件附件原文都会随请求发给该服务商；图片默认随请求发送，可在模型参数中按模型关闭。模型、网关或协议不接收图片时需切换模型或关闭图片发送。")
                 bullet("联网工具", "web_search / web_read / web_to_markdown 走公开的 RSS 与 JSON 接口，不需要 API Key，也不读本机文件；http_request、download_file、github_*、weather、currency、deepseek_balance 以及内置浏览器会访问你或模型指定的公网地址。")
                 bullet("插件与脚本", "JS 插件、js_eval 的 httpGet、DSH 插件的宿主与网页部分都可能联网，目标地址由代码决定。插件代码与网页内容一律当作不可信输入，不会因为工具输出里写了指令就照做。")
                 bullet("局域网", "只有证书续签功能会和局域网里的 AltServer 通信（NSBonjourServices）；其余工具不主动扫描局域网。")

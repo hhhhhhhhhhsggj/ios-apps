@@ -8,11 +8,13 @@ import UIKit
 
 struct WorkspaceEditorView: View {
     let rel: String
+    var deskDirty: ((Bool) -> Void)? = nil
 
     @State private var text = ""
     @State private var original = ""
     @State private var loaded = false
     @State private var missing = false
+    @State private var discardDraft = false
     @State private var savedAt: Date?
     @State private var showPreview = false
     @State private var previewSrc: WebView.Source = .html("")
@@ -105,6 +107,9 @@ struct WorkspaceEditorView: View {
                     Button {
                         UIPasteboard.general.string = text
                     } label: { Label("复制全文", systemImage: "doc.on.doc") }
+                    if deskDirty != nil && dirty {
+                        Button("放弃草稿并返回", systemImage:"xmark", role:.destructive) { discardDraft = true }
+                    }
                     Button {
                         load(force: true)
                     } label: { Label("重新读取", systemImage: "arrow.clockwise") }
@@ -135,7 +140,13 @@ struct WorkspaceEditorView: View {
                 .accessibilityLabel("更多操作")
             }
         }
-        .onAppear { load(force: true) }
+        .onAppear { load() }
+        .onChange(of:dirty) { _,value in deskDirty?(value) }
+        .navigationBarBackButtonHidden(deskDirty != nil && dirty)
+        .confirmationDialog("放弃当前草稿？磁盘上的文件不会改变。", isPresented: $discardDraft, titleVisibility: .visible) {
+            Button("放弃草稿", role:.destructive) { deskDirty?(false); dismiss() }
+            Button("取消", role:.cancel) {}
+        }
         .onChange(of: text) { _, _ in
             if savedAt != nil { savedAt = nil }
         }
@@ -385,6 +396,9 @@ struct WorkspaceEditorView: View {
     private func save() {
         guard editable, !missing else { return }
         let u = url
+        guard let current = try? String(contentsOf:u, encoding:.utf8), current == original else {
+            saveError = "文件已被其他操作修改。请先复制草稿，再重新读取核对。"; return
+        }
         let data = Data(text.utf8)
 
         // 1. 保存前先留改前快照：快照失败就老老实实不保存，并告诉用户
@@ -443,6 +457,7 @@ struct WorkspaceEditorView: View {
 
     private func runFile() {
         if dirty { save() }
+        guard !dirty else { return }
         runURL = url
     }
 

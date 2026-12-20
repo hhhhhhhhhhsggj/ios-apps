@@ -41,14 +41,19 @@ import Foundation
         precondition(LLMService.imageFormat(of: png) == "image/png")
         precondition(LLMService.imageFormat(of: Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])) == nil)
 
-        // 只把图片交给真正支持图像输入的模型
-        precondition(LLMService.visionSupport(for: Provider(name: "OpenAI", baseURL: "https://api.openai.com", model: "gpt-4o-mini")))
-        precondition(LLMService.visionSupport(for: Provider(kind: .anthropic, name: "Claude", baseURL: "https://api.anthropic.com", model: "claude-sonnet-4-20250514")))
-        precondition(LLMService.visionSupport(for: Provider(kind: .gemini, name: "Gemini", baseURL: "https://generativelanguage.googleapis.com", model: "gemini-2.0-flash")))
-        precondition(LLMService.visionSupport(for: Provider(name: "硅基流动", baseURL: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-VL-7B-Instruct")))
-        precondition(!LLMService.visionSupport(for: Provider(name: "DeepSeek", baseURL: "https://api.deepseek.com", model: "deepseek-chat")))
-        precondition(!LLMService.visionSupport(for: Provider(name: "Moonshot", baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k")))
-        precondition(!LLMService.visionSupport(for: Provider(name: "硅基流动", baseURL: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-72B-Instruct")))
+        // 未知别名和 deepseek-flash 默认允许发送。开关只作用于当前配置和模型。
+        let flash = Provider(name: "Test", baseURL: "https://test.invalid", model: "deepseek-flash")
+        var alias = flash; alias.model = "custom-alias"
+        var another = flash; another.id = UUID()
+        let d = UserDefaults.standard
+        let k = LLMService.visionKey(flash)
+        defer { d.removeObject(forKey:k) }
+        precondition(LLMService.visionSupport(for: flash))
+        d.set(false, forKey:k)
+        precondition(!LLMService.visionSupport(for: flash))
+        precondition(LLMService.visionSupport(for: alias) && LLMService.visionSupport(for: another))
+        d.set(true, forKey:k)
+        precondition(LLMService.visionSupport(for: flash))
 
         // 截图 + 文本附件同时存在：两部分都必须进请求
         var shot = ChatMessage.user("看这张截图和日志")
@@ -57,6 +62,13 @@ import Foundation
         shot.fileName = "build.log"
         let visionOpenAI = Provider(name: "OpenAI", baseURL: "https://api.openai.com", model: "gpt-4o-mini")
         let blindOpenAI = Provider(name: "DeepSeek", baseURL: "https://api.deepseek.com", model: "deepseek-chat")
+        let offKey = LLMService.visionKey(blindOpenAI)
+        d.set(false, forKey:offKey)
+        defer { d.removeObject(forKey:offKey) }
+        try LLMService.ensureImagesDeliverable([shot], provider:flash)
+        let flashBody = await llm.openAIMessages("", [shot], provider:flash,hasTools:true)
+        let blocks = flashBody.first?["content"] as? [[String:Any]]
+        precondition(blocks?.count == 3 && blocks?[1]["type"] as? String == "image_url")
         let shotBody = await llm.openAIMessages("", [shot], provider: visionOpenAI, hasTools: false)
         let shotContent = shotBody.last?["content"]
         guard let parts = shotContent as? [[String: Any]] else {
@@ -79,7 +91,7 @@ import Foundation
         precondition(blindText.contains("未发送"))
         // 直接调用 chat 前必须拦住：只能调用支持图像的模型
         var blocked = false
-        do { _ = try await LLMService.shared.chat(provider: blindOpenAI, key: "k", system: "", messages: [shot], tools: []) }
+        do { try LLMService.ensureImagesDeliverable([shot], provider: blindOpenAI) }
         catch LLMError.unsupportedImage(_) { blocked = true }
         precondition(blocked)
 

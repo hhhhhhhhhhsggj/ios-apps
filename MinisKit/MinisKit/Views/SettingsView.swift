@@ -181,6 +181,9 @@ struct ProviderEditor: View {
                 addressSection
                 keySection
                 modelSection
+                if !p.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ImageInputSection(provider: p, apiKey: key).id(LLMService.visionKey(p) + p.baseURL)
+                }
                 advancedSection
                 promptSection
                 extraSection

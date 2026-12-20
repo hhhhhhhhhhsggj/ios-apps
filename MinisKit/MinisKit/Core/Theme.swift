@@ -3,6 +3,7 @@ import SwiftUI
 /// 视觉主题：不只是换配色，控件形状、边框、字体都跟着变
 enum AppTheme: String, CaseIterable, Identifiable {
     case standard
+    case workbench
     case win95
     case winxp
     case linux
@@ -15,6 +16,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .standard: return "iOS 默认"
+        case .workbench: return "电脑工作台"
         case .win95:    return "Windows 95"
         case .winxp:    return "Windows XP"
         case .linux:    return "Linux 终端"
@@ -27,6 +29,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
     var hint: String {
         switch self {
         case .standard: return "系统原生样式"
+        case .workbench: return "对话与文件、终端、预览并排使用"
         case .win95:    return "方角、灰底、立体边框"
         case .winxp:    return "蓝渐变标题、圆角高光"
         case .linux:    return "黑底绿字、等宽、直角"
@@ -38,7 +41,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
 
     var style: ThemeStyle {
         switch self {
-        case .standard:
+        case .standard, .workbench:
             return ThemeStyle(
                 bubbleRadius: 16, inputRadius: 18, buttonRadius: 18,
                 borderWidth: 0, bevel: false, shadow: false,

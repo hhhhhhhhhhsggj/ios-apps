@@ -262,6 +262,9 @@ struct RootTabView: View {
     @ViewBuilder
     private var desktopRoot: some View {
         switch theme.theme {
+        case .workbench:
+            ComputerDesk(toCode: { selectedTab.wrappedValue = 4 })
+                .preferredColorScheme(devScheme ?? prefs.colorScheme)
         case .pseudo:   PseudoSystemView()
         case .macos:    MacShell()
         case .win95:    WinDesktop(xp: false)

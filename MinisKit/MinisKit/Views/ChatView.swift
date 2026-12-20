@@ -487,7 +487,7 @@ struct ChatView: View {
     @ObservedObject private var voice = VoiceInput.shared
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.verticalSizeClass) private var verticalClass
-    private var activeTheme: AppTheme { verticalClass == .compact ? themeStore.theme : .standard }
+    private var activeTheme: AppTheme { verticalClass == .compact && themeStore.theme != .workbench ? themeStore.theme : .standard }
     private var theme: ThemeStyle { activeTheme.style }
     @AppStorage("creative.spacing") private var creativeSpacing = 14.0
     @AppStorage("creative.fontSize") private var creativeFont = 16.0
@@ -726,6 +726,11 @@ struct ChatView: View {
                     }
                     Picker("回复长度", selection: $detail) {
                         Text("自动").tag(0); Text("简短").tag(1); Text("详细").tag(2)
+                    }
+                    if themeStore.theme == .standard {
+                        Button { focused = false; themeStore.theme = .workbench } label: {
+                            Label("进入电脑工作台", systemImage:"macwindow")
+                        }
                     }
                     Button { manualMessage = true } label: {
                         Label("插入消息 · ai_say", systemImage: "plus.bubble")
@@ -1542,7 +1547,7 @@ struct MessageRow: View {
     var onBookmark: ((ChatMessage) -> Void)? = nil
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.verticalSizeClass) private var verticalClass
-    private var activeTheme: AppTheme { verticalClass == .compact ? themeStore.theme : .standard }
+    private var activeTheme: AppTheme { verticalClass == .compact && themeStore.theme != .workbench ? themeStore.theme : .standard }
     private var theme: ThemeStyle { activeTheme.style }
     /// 创造模式覆盖了就用它
     private var bubbleR: CGFloat {

@@ -60,7 +60,7 @@ actor LLMService {
 
         let messages = Self.sanitize(messages.filter { $0.modelVisible })
         let provider = Self.applyDevOverrides(provider)
-        // 带图片/截图的一轮只交给真正支持图像输入的模型；不支持就明确报错，绝不假装看过。
+        // 校验发送策略，不根据模型名猜测其输入能力。
         try Self.ensureImagesDeliverable(messages, provider: provider)
         switch provider.kind {
         case .openAI:    return try await openAI(provider, key, system, messages, tools)
@@ -171,70 +171,16 @@ actor LLMService {
         }
     }
 
-    /// 当前模型是否真的支持图像输入（含截图）。
-    /// 默认按模型名判断，宁可不放行也不把图片发给纯文本模型；
-    /// 需要强制时可在 UserDefaults 里设 `llm.visionMode` = "on" / "off"（开发者选项）。
+    /// 这是发送策略，不是能力声明。代理模型别名常常与上游名称不同。
+    static func visionKey(_ p: Provider) -> String {
+        let model = p.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "vision.input.v2." + p.id.uuidString + "." + p.kind.rawValue + "." + Data(model.utf8).base64EncodedString()
+    }
+
     static func visionSupport(for provider: Provider) -> Bool {
-        let mode = UserDefaults.standard.string(forKey: "llm.visionMode") ?? "auto"
-        if mode == "on" { return true }
-        if mode == "off" { return false }
-
-        let full = provider.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !full.isEmpty else { return false }
-        let name = full.components(separatedBy: "/").last.flatMap { $0.isEmpty ? nil : $0 } ?? full
-        let tokens = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
-
-        // 明确不接收图片的模型
-        let exactTextOnly: Set<String> = ["gpt-4", "gpt-4-0314", "gpt-4-0613", "gpt-4-32k",
-                                          "gpt-4-32k-0314", "gpt-4-32k-0613"]
-        if exactTextOnly.contains(name) { return false }
-        let textOnly = ["deepseek-chat", "deepseek-reasoner", "deepseek-coder", "deepseek-v2",
-                        "deepseek-v3", "deepseek-r1", "gpt-3.5", "o1-mini", "o1-preview",
-                        "o3-mini", "text-embedding", "text-moderation", "whisper", "tts-1",
-                        "dall-e", "embedding", "rerank", "moderation", "sora", "codex-mini"]
-        if textOnly.contains(where: { name == $0 || name.hasPrefix($0 + "-") || name.hasPrefix($0 + ".") }) {
-            return false
-        }
-        if name.contains("embedding") || name.contains("embed-") || name.contains("rerank") { return false }
-
-        // 通用多模态标记：vision / VL / omni / llava / internvl / minicpm-v / 4v 这类命名
-        let markers = ["vision", "omni", "llava", "bakllava", "moondream", "pixtral",
-                       "internvl", "minicpm", "multimodal", "qvq"]
-        for t in tokens {
-            if markers.contains(where: { t == $0 || t.hasPrefix($0) || (t.hasSuffix($0) && t.count > 4) }) {
-                // "minicpm" 只有 -v 系列带视觉
-                if t.hasPrefix("minicpm") && !t.contains("v") && !name.contains("-v") { continue }
-                return true
-            }
-            if t == "vl" || t.hasSuffix("vl") || (t.hasPrefix("vl") && t.count <= 4) {
-                // qwen2vl / qwen2.5-vl / deepseek-vl2 等
-                if t.count <= 12 { return true }
-            }
-            if t.count == 2, t.hasSuffix("v"), t.first?.isNumber == true { return true } // glm-4v / step-1v
-            if t.hasSuffix("vision") && t.count <= 24 { return true }
-        }
-        if name.hasPrefix("gemma3") || name.hasPrefix("gemma-3") { return true }       // gemma 3 多模态
-        if name.hasPrefix("llama4") || name.hasPrefix("llama-4") { return true }       // llama 4 多模态
-        if name.hasPrefix("kimi-latest") { return true }
-
-        // 按服务商/家族兜底
-        switch provider.kind {
-        case .anthropic:
-            if name.contains("claude") {
-                return !(name.contains("claude-2") || name.contains("claude-instant")
-                         || name.contains("claude-1"))
-            }
-            return false
-        case .gemini:
-            guard name.contains("gemini") else { return false }
-            if name.contains("1.0") || name == "gemini-pro" { return false }
-            return name.contains("gemini-1.5") || name.contains("gemini-2") || name.contains("gemini-3")
-                || name.contains("gemini-exp") || name.contains("gemini-flash")
-        case .openAI:
-            let families = ["gpt-4o", "chatgpt-4o", "gpt-4.1", "gpt-4.5", "gpt-4-turbo",
-                            "gpt-4-vision", "gpt-5", "o1", "o3", "o4", "grok-4"]
-            return families.contains(where: { name.hasPrefix($0) })
-        }
+        let defaults = UserDefaults.standard
+        if let value = defaults.object(forKey: visionKey(provider)) as? Bool { return value }
+        return defaults.string(forKey: "llm.visionMode") != "off"
     }
 
     /// 文件附件文字：名称 + 原文，原样送进上下文。
@@ -258,7 +204,7 @@ actor LLMService {
             } else {
                 let why: String
                 if !vision {
-                    why = "当前模型不支持图像输入"
+                    why = "此模型的图片发送已关闭"
                 } else if let mime {
                     why = "\(p.name.isEmpty ? "当前服务商" : p.name) 不支持 \(mime)"
                 } else {
@@ -276,12 +222,12 @@ actor LLMService {
         return out
     }
 
-    /// 当前这一轮（最后一条用户消息）带图片时，必须由真正支持图像输入的模型发出。
+    /// 本轮图片先校验开关及格式，是否支持识图由实际接口决定。
     static func ensureImagesDeliverable(_ msgs: [ChatMessage], provider: Provider) throws {
         guard let last = msgs.last(where: { $0.role == .user }) else { return }
         guard let data = last.imageData, !data.isEmpty else { return }
         guard visionSupport(for: provider) else {
-            throw LLMError.unsupportedImage("当前模型「\(provider.model)」不支持图像输入（含截图），本次没有调用模型。请先切换到支持图像理解的模型（如 gpt-4o、Claude 3 及以上、Gemini 1.5 及以上、qwen-vl 等）再发送；这条带图消息会保留在对话里。")
+            throw LLMError.unsupportedImage("已关闭「\(provider.model)」的图片发送。请在模型参数中打开“发送图片”再试；此次未向服务商发送图片。")
         }
         guard let mime = imageFormat(of: data) else {
             throw LLMError.unsupportedImage("这张图片的格式无法识别，未发送给模型。请转成 JPEG 或 PNG 后重试。")

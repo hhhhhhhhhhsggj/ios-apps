@@ -93,6 +93,7 @@ enum WorkspaceFiles {
 
         var out: [WorkspaceItem] = []
         for case let u as URL in en {
+            if (try? fm.destinationOfSymbolicLink(atPath: u.path)) != nil { en.skipDescendants(); continue }
             guard let v = try? u.resourceValues(forKeys: keys) else { continue }
             let isDir = v.isDirectory ?? false
             if isDir && !includeDirs { continue }

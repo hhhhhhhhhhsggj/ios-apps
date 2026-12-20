@@ -8,6 +8,11 @@ import UIKit
 // 文件仍存在原来的 Documents/work 目录，旧数据与运行、预览、分享、删除能力全部保留。
 
 struct EditorView: View {
+    var deskRefresh: Int = 0
+    var deskPreview: ((String) -> Void)? = nil
+    var deskEdit: ((String) -> Void)? = nil
+    var deskMention: ((String) -> Void)? = nil
+    @State private var scanJob: Task<Void,Never>?
     @State private var items: [WorkspaceItem] = []
     @State private var query = ""
     @State private var openRel: String?
@@ -102,6 +107,7 @@ struct EditorView: View {
             }
         }
         .onAppear(perform: reload)
+        .onChange(of: deskRefresh) { _, _ in reload() }
         .navigationDestination(item: $openRel) { rel in
             WorkspaceEditorView(rel: rel)
         }
@@ -257,7 +263,7 @@ struct EditorView: View {
     private func fileRow(_ item: WorkspaceItem) -> some View {
         HStack(spacing: 6) {
             Button {
-                openRel = item.rel
+                if let show = deskPreview { show(item.rel) } else { openRel = item.rel }
             } label: {
                 HStack(spacing: 11) {
                     LumoIconTile(symbol: WorkspaceFiles.symbol(for: item.ext),
@@ -281,13 +287,16 @@ struct EditorView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("编辑 \(item.rel)")
+            .accessibilityLabel((deskPreview == nil ? "编辑 " : "预览 ") + item.rel)
 
             quickAction(item)
 
             Menu {
+                if let mention = deskMention {
+                    Button("引用到对话",systemImage:"text.bubble") { mention(item.rel) }
+                }
                 Button {
-                    openRel = item.rel
+                    if let edit = deskEdit { edit(item.rel) } else { openRel = item.rel }
                 } label: { Label("编辑", systemImage: "pencil") }
                 if WorkspaceFiles.isPreviewable(item.ext) {
                     Button {
@@ -414,7 +423,11 @@ struct EditorView: View {
     // MARK: 文件操作
 
     private func reload() {
-        items = WorkspaceFiles.scan(includeDirs: true)
+        scanJob?.cancel()
+        scanJob = Task { @MainActor in
+            let next = await Task.detached(priority:.userInitiated) { WorkspaceFiles.scan(includeDirs: true) }.value
+            if !Task.isCancelled { items = next }
+        }
     }
 
     private func createFile() {
@@ -436,7 +449,7 @@ struct EditorView: View {
         }
         newName = ""
         reload()
-        openRel = rel
+        if let edit = deskEdit { edit(rel) } else { openRel = rel }
     }
 
     private func delete(_ item: WorkspaceItem) {
