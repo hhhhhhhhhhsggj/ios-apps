@@ -243,7 +243,9 @@ enum LockdownCodec {
         let n = buffer.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
         if n <= 0 || n > maxFrameBytes { throw PairingCodecError.frameTooLarge(n) }
         guard buffer.count >= 4 + n else { return nil }
-        let body = buffer.subdata(in: 4..<(4 + n))
+        // 注意：buffer 可能是 Data 切片（startIndex 不为 0），必须按 startIndex 取范围
+        let start = buffer.startIndex
+        let body = Data(buffer[(start + 4)..<(start + 4 + n)])
         guard let obj = try? PropertyListSerialization.propertyList(from: body, options: [], format: nil) as? [String: Any] else {
             throw PairingCodecError.badPlist("无法解析")
         }
