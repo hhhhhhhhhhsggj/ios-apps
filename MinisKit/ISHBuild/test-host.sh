@@ -172,7 +172,7 @@ else
     build_rc=$?
     set -e
     if [ "$build_rc" -ne 0 ]; then
-        printf '----- prepare-kernel(host) 输出（末 200 行）-----\n' >&2
+        printf -- '----- prepare-kernel(host) 输出（末 200 行）-----\n' >&2
         tail -n 200 "$BUILD_LOG" >&2 || true
         printf -- '--------------------------------------------------\n' >&2
         rm -rf "$WORK_BUILD"
@@ -268,7 +268,7 @@ run_watchdog "$BUILD_TIMEOUT" "$COMPILE_LOG" \
 compile_rc=$?
 set -e
 if [ "$compile_rc" -ne 0 ]; then
-    printf '----- 编译/链接输出 -----\n' >&2
+    printf -- '----- 编译/链接输出 -----\n' >&2
     cat "$COMPILE_LOG" >&2 || true
     printf -- '-------------------------\n' >&2
     if [ "$compile_rc" = 124 ]; then

@@ -669,7 +669,7 @@ require_symbols() { # <archive> <lib 名> <符号...>
     shift 2
     syms="$(archive_symbols "$archive")"
     for s in "$@"; do
-        if ! printf '%s\n' "$syms" | grep -Fx "_$s" >/dev/null; then
+        if ! printf '%s\n' "$syms" | grep -Fx -e "_$s" -e "$s" >/dev/null; then
             printf '\033[0;31m[fail]\033[0m %s: 缺少导出符号 _%s\n' "$name" "$s" >&2
             missing=1
         fi
