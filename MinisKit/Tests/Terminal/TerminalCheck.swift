@@ -147,7 +147,8 @@ import Foundation
                                         ChatMessage(role: .tool, text: "ok", toolName: "linux_exec", toolCallID: "c1")],
                                        point: nil)
         expect(multi.count == 4, "第一轮 3 条（c3 无回执）+ 第二轮 1 条，实际 \(multi.count)")
-        expect(multi[0].result == "Alpine 3.20\nOK", "第一轮结果属于第一条 assistant")
+        expect(multi[0].owner == assistant.id && multi[0].result == shell.text, "第一轮必须保留第一条命令的原始回执")
+        expect(multi[0].cleanResult == "Alpine 3.20\nOK", "第一轮终端可见文本应去除 ANSI 控制码")
         expect(multi[3].owner == leakRun.id && multi[3].result == "ok", "第二轮回执属于第二条 assistant")
 
         // MARK: 4. 默认脱敏
