@@ -560,7 +560,7 @@ enum AlpineRoot {
         return stats
     }
 
-    private static func targetURL(for entry: ZipEntry, in stagedRoot: URL) throws -> URL {
+    private static func targetURL(for entry: AlpineZipEntry, in stagedRoot: URL) throws -> URL {
         var url = stagedRoot
         for component in entry.components {
             url.appendPathComponent(component)
@@ -784,7 +784,7 @@ enum AlpineRoot {
 
 // MARK: - 极简 ZIP 读取器（仅 stored / deflate，仅供本安装器使用）
 
-private struct ZipEntry {
+private struct AlpineZipEntry {
     let name: String
     /// 相对于 "alpine-rootfs/" 的路径组件（目录条目可以为空数组）。
     let components: [String]
@@ -799,7 +799,7 @@ private struct ZipEntry {
 
 private struct ZipArchive {
     let data: Data
-    let entries: [ZipEntry]
+    let entries: [AlpineZipEntry]
 
     private static let topLevelDirectory = "alpine-rootfs"
     private static let eocdSignature: UInt32 = 0x0605_4B50
@@ -836,7 +836,7 @@ private struct ZipArchive {
 
     // MARK: 解析
 
-    private static func parse(_ data: Data) throws -> [ZipEntry] {
+    private static func parse(_ data: Data) throws -> [AlpineZipEntry] {
         let total = data.count
         guard total >= 22 else {
             throw AlpineRootError.archiveUnreadable("zip 文件过小（\(total) 字节）")
@@ -873,7 +873,7 @@ private struct ZipArchive {
             throw AlpineRootError.archiveUnreadable("zip 为空")
         }
 
-        var entries: [ZipEntry] = []
+        var entries: [AlpineZipEntry] = []
         entries.reserveCapacity(entryCount)
         var seen = Set<String>()
         var p = centralOffset
@@ -937,7 +937,7 @@ private struct ZipArchive {
                     throw AlpineRootError.archiveRejected("重复条目：\(name)")
                 }
                 seen.insert(name)
-                entries.append(ZipEntry(
+                entries.append(AlpineZipEntry(
                     name: name, components: [], relativePath: "", isDirectory: true,
                     method: method, crc32: crc, compressedSize: compressed,
                     uncompressedSize: uncompressed, localHeaderOffset: localOffset))
@@ -947,7 +947,7 @@ private struct ZipArchive {
                 throw AlpineRootError.archiveRejected("重复条目：\(name)")
             }
             seen.insert(name)
-            entries.append(ZipEntry(
+            entries.append(AlpineZipEntry(
                 name: name, components: relative, relativePath: relative.joined(separator: "/"),
                 isDirectory: isDirectory, method: method, crc32: crc,
                 compressedSize: compressed, uncompressedSize: uncompressed,
@@ -958,7 +958,7 @@ private struct ZipArchive {
 
     // MARK: 取载荷
 
-    func payload(for entry: ZipEntry) throws -> Data {
+    func payload(for entry: AlpineZipEntry) throws -> Data {
         let data = self.data
         let total = data.count
         let lh = entry.localHeaderOffset
