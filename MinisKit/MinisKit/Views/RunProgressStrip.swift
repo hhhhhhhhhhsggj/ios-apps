@@ -4,6 +4,7 @@ import SwiftUI
     @EnvironmentObject private var st: AppState
     @ObservedObject private var pool = SubAgentPool.shared
     @ObservedObject private var engine = ChatEngine.shared
+    @ObservedObject private var ledger = RunLedger.shared
     @State private var expanded = false
     var body: some View {
         if let p = st.checkpoint {
@@ -34,10 +35,31 @@ import SwiftUI
                         .font(.caption).foregroundStyle(.orange).lineLimit(expanded ? nil : 2)
                 }
                 if expanded {
+                    if let key = p.runKey { Text(ledger.summary(key)) }
                     if !p.last.isEmpty { Text("上一步：" + p.last) }
                     ForEach(p.pending.indices, id: \.self) { i in Text("执行中 · " + ToolGuide.title(p.pending[i])) }
                     ForEach(pool.tasks.filter { $0.state == .running || $0.state == .queued }.prefix(4)) { child in
-                        Text("子任务 · \(child.title) · \(child.state.rawValue)").lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("子任务 · \(child.title) · \(child.state.rawValue) · \(child.auditLine)").lineLimit(1)
+                            if let last = child.toolAudit.last {
+                                // 最近一次工具调用：名称、耗时、状态、已核验的 work/ 交付
+                                Text("  \(last.name) \(AgentAuditKit.seconds(last.duration)) \(last.status.rawValue)"
+                                     + (last.files.isEmpty ? "" : " → " + last.files.joined(separator: ", ")))
+                                    .lineLimit(1)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("  授权工具 \(child.effectiveTools.count) 个（\(child.allowedTools.isEmpty ? "最小只读白名单" : "申请 ∩ 用户权限")）")
+                                    .lineLimit(1)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !child.roundUsage.isEmpty {
+                                let tin = child.roundUsage.reduce(0) { $0 + $1.prompt }
+                                let tout = child.roundUsage.reduce(0) { $0 + $1.completion }
+                                Text("  \(child.roundUsage.count) 轮 · 输入 \(AgentAuditKit.tokens(tin)) / 输出 \(AgentAuditKit.tokens(tout)) tok")
+                                    .lineLimit(1)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     if p.isPaused { Button("结束此任务，保留对话") { st.savePoint(nil) } }
                 }

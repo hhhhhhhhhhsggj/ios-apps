@@ -1,6 +1,7 @@
 import Foundation
 
 struct RunCheckpoint: Codable, Equatable {
+    var runKey: UUID? = UUID()
     var started = Date()
     var elapsed: TimeInterval = 0
     var completed = 0

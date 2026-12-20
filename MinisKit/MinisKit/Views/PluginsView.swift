@@ -12,11 +12,17 @@ struct PluginsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 summaryCard
+                if let n = store.lastNote {
+                    noteCard(n)
+                }
                 listSection
-                importCard
+                PluginDraftSection()
+                PluginOrphanRevisionsSection()
+                PluginIsolationSection()
                 if let e = store.lastError {
                     errorCard(e)
                 }
+                importCard
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)
@@ -54,15 +60,38 @@ struct PluginsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Lumo 本地插件")
                     .font(.headline)
-                Text("已装 \(store.plugins.count) 个 · 启用 \(store.plugins.filter(\.enabled).count) 个")
+                Text(summaryLine)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
         }
         .padding(14)
         .lumoCard(radius: 18)
         .lumoAppear()
+    }
+
+    private var summaryLine: String {
+        var parts = ["已装 \(store.plugins.count) 个", "启用 \(store.plugins.filter(\.enabled).count) 个"]
+        if !store.drafts.isEmpty { parts.append("草稿/坏文件 \(store.drafts.count) 个待你决定") }
+        if !store.quarantined.isEmpty { parts.append("暂停 \(store.quarantined.count) 个工具") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 最近一次回滚 / 清理 / 隔离动作的结果（写实，不假装成功）
+    private func noteCard(_ n: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "clock.arrow.circlepath")
+                .foregroundStyle(LumoTheme.blue)
+            Text(n)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .lumoCard(radius: 14, tint: LumoTheme.blue, elevated: false)
     }
 
     // MARK: 列表
@@ -125,6 +154,7 @@ struct PluginsView: View {
                 LumoPill(text: p.enabled ? "已启用" : "已关闭",
                          icon: p.enabled ? "checkmark.circle" : "pause.circle",
                          tint: p.enabled ? LumoTheme.violet : Color.secondary)
+                healthPill(p)
                 Spacer(minLength: 0)
             }
 
@@ -157,6 +187,16 @@ struct PluginsView: View {
         }
         .padding(13)
         .lumoCard(radius: 16, tint: p.enabled ? LumoTheme.violet : LumoTheme.indigo)
+    }
+
+    /// 这个插件有工具在本次运行里失败 / 被暂停时标出来（只是标出来，文件没动）
+    @ViewBuilder
+    private func healthPill(_ p: Plugin) -> some View {
+        if let h = store.health(of: p).first(where: { $0.failures > 0 }) {
+            LumoPill(text: h.quarantined ? "工具已暂停" : "失败 \(h.failures) 次",
+                     icon: h.quarantined ? "pause.circle.fill" : "exclamationmark.triangle",
+                     tint: Color.orange)
+        }
     }
 
     // MARK: 导入
@@ -252,6 +292,8 @@ struct PluginDetailView: View {
                 headerCard
                 infoCard
                 toolsSection
+                PluginCapabilitySection(plugin: plugin)
+                PluginRevisionSection(plugin: plugin)
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)

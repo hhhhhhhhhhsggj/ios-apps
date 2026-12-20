@@ -26,12 +26,15 @@ struct LLMReply {
 
 enum LLMError: LocalizedError {
     case noKey, badURL, http(Int, String), decode(String)
+    /// 图片要发给不接收图片的模型/协议时明确报错，不静默丢弃、不用文字假装看过
+    case unsupportedImage(String)
     var errorDescription: String? {
         switch self {
         case .noKey:            return "未填写 API Key"
         case .badURL:           return "Base URL 无效"
         case .http(let c, let s): return "HTTP \(c): \(s)"
         case .decode(let s):    return "解析失败: \(s)"
+        case .unsupportedImage(let s): return s
         }
     }
 }
@@ -57,6 +60,8 @@ actor LLMService {
 
         let messages = Self.sanitize(messages.filter { $0.modelVisible })
         let provider = Self.applyDevOverrides(provider)
+        // 带图片/截图的一轮只交给真正支持图像输入的模型；不支持就明确报错，绝不假装看过。
+        try Self.ensureImagesDeliverable(messages, provider: provider)
         switch provider.kind {
         case .openAI:    return try await openAI(provider, key, system, messages, tools)
         case .anthropic: return try await anthropic(provider, key, system, messages, tools)
@@ -129,6 +134,179 @@ actor LLMService {
             i = j
         }
         return out
+    }
+
+    // MARK: 图片与附件（各协议共用）
+
+    /// 一条用户消息拆出来的有序内容块。文字、图片、文件附件各自独立，
+    /// 任何一项都不会把另一项挤掉（截图 + 附件的组合以前会丢文件）。
+    enum UserPiece: Equatable {
+        case text(String)
+        case image(Data, String)   // 原始数据 + 真实 MIME
+    }
+
+    /// 按文件头判断图片真实格式：App 自己压的是 JPEG，但分享/文件导入可能是 PNG / HEIC。
+    static func imageFormat(of data: Data) -> String? {
+        guard data.count > 12 else { return nil }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0xFF, b[1] == 0xD8, b[2] == 0xFF { return "image/jpeg" }
+        if b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 { return "image/png" }
+        if b[0] == 0x47, b[1] == 0x49, b[2] == 0x46, b[3] == 0x38 { return "image/gif" }
+        if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46,
+           b[8] == 0x57, b[9] == 0x45, b[10] == 0x42, b[11] == 0x50 { return "image/webp" }
+        if b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 {
+            let brand = String(bytes: b[8..<12], encoding: .ascii)?.lowercased() ?? ""
+            if ["heic", "heix", "hevc", "hevx", "heim", "heis"].contains(brand) { return "image/heic" }
+            if ["mif1", "msf1", "heif"].contains(brand) { return "image/heif" }
+        }
+        return nil
+    }
+
+    /// 该服务商协议真正接受的图片 MIME。
+    static func imageMimeSupported(_ mime: String, provider: Provider) -> Bool {
+        switch provider.kind {
+        case .openAI:    return ["image/jpeg", "image/png", "image/webp", "image/gif"].contains(mime)
+        case .anthropic: return ["image/jpeg", "image/png", "image/gif", "image/webp"].contains(mime)
+        case .gemini:    return ["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"].contains(mime)
+        }
+    }
+
+    /// 当前模型是否真的支持图像输入（含截图）。
+    /// 默认按模型名判断，宁可不放行也不把图片发给纯文本模型；
+    /// 需要强制时可在 UserDefaults 里设 `llm.visionMode` = "on" / "off"（开发者选项）。
+    static func visionSupport(for provider: Provider) -> Bool {
+        let mode = UserDefaults.standard.string(forKey: "llm.visionMode") ?? "auto"
+        if mode == "on" { return true }
+        if mode == "off" { return false }
+
+        let full = provider.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !full.isEmpty else { return false }
+        let name = full.components(separatedBy: "/").last.flatMap { $0.isEmpty ? nil : $0 } ?? full
+        let tokens = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+
+        // 明确不接收图片的模型
+        let exactTextOnly: Set<String> = ["gpt-4", "gpt-4-0314", "gpt-4-0613", "gpt-4-32k",
+                                          "gpt-4-32k-0314", "gpt-4-32k-0613"]
+        if exactTextOnly.contains(name) { return false }
+        let textOnly = ["deepseek-chat", "deepseek-reasoner", "deepseek-coder", "deepseek-v2",
+                        "deepseek-v3", "deepseek-r1", "gpt-3.5", "o1-mini", "o1-preview",
+                        "o3-mini", "text-embedding", "text-moderation", "whisper", "tts-1",
+                        "dall-e", "embedding", "rerank", "moderation", "sora", "codex-mini"]
+        if textOnly.contains(where: { name == $0 || name.hasPrefix($0 + "-") || name.hasPrefix($0 + ".") }) {
+            return false
+        }
+        if name.contains("embedding") || name.contains("embed-") || name.contains("rerank") { return false }
+
+        // 通用多模态标记：vision / VL / omni / llava / internvl / minicpm-v / 4v 这类命名
+        let markers = ["vision", "omni", "llava", "bakllava", "moondream", "pixtral",
+                       "internvl", "minicpm", "multimodal", "qvq"]
+        for t in tokens {
+            if markers.contains(where: { t == $0 || t.hasPrefix($0) || (t.hasSuffix($0) && t.count > 4) }) {
+                // "minicpm" 只有 -v 系列带视觉
+                if t.hasPrefix("minicpm") && !t.contains("v") && !name.contains("-v") { continue }
+                return true
+            }
+            if t == "vl" || t.hasSuffix("vl") || (t.hasPrefix("vl") && t.count <= 4) {
+                // qwen2vl / qwen2.5-vl / deepseek-vl2 等
+                if t.count <= 12 { return true }
+            }
+            if t.count == 2, t.hasSuffix("v"), t.first?.isNumber == true { return true } // glm-4v / step-1v
+            if t.hasSuffix("vision") && t.count <= 24 { return true }
+        }
+        if name.hasPrefix("gemma3") || name.hasPrefix("gemma-3") { return true }       // gemma 3 多模态
+        if name.hasPrefix("llama4") || name.hasPrefix("llama-4") { return true }       // llama 4 多模态
+        if name.hasPrefix("kimi-latest") { return true }
+
+        // 按服务商/家族兜底
+        switch provider.kind {
+        case .anthropic:
+            if name.contains("claude") {
+                return !(name.contains("claude-2") || name.contains("claude-instant")
+                         || name.contains("claude-1"))
+            }
+            return false
+        case .gemini:
+            guard name.contains("gemini") else { return false }
+            if name.contains("1.0") || name == "gemini-pro" { return false }
+            return name.contains("gemini-1.5") || name.contains("gemini-2") || name.contains("gemini-3")
+                || name.contains("gemini-exp") || name.contains("gemini-flash")
+        case .openAI:
+            let families = ["gpt-4o", "chatgpt-4o", "gpt-4.1", "gpt-4.5", "gpt-4-turbo",
+                            "gpt-4-vision", "gpt-5", "o1", "o3", "o4", "grok-4"]
+            return families.contains(where: { name.hasPrefix($0) })
+        }
+    }
+
+    /// 文件附件文字：名称 + 原文，原样送进上下文。
+    static func attachmentBlock(_ m: ChatMessage) -> String? {
+        guard let ft = m.fileText, !ft.isEmpty else { return nil }
+        let raw = m.fileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return "[附件 \(raw.isEmpty ? "文件" : raw)]\n\(ft)"
+    }
+
+    /// 把一条用户/系统消息拆成文字、图片、文件附件三部分（顺序：正文 → 图片 → 附件）。
+    /// 历史里的图片如果当前模型/协议收不了，就留下明确的未发送说明，不伪造观看结果。
+    static func userPieces(_ m: ChatMessage, provider p: Provider) -> [UserPiece] {
+        var out: [UserPiece] = []
+        if !m.text.isEmpty { out.append(.text(m.text)) }
+
+        if m.role == .user, let data = m.imageData, !data.isEmpty {
+            let mime = imageFormat(of: data)
+            let vision = visionSupport(for: p)
+            if vision, let mime, imageMimeSupported(mime, provider: p) {
+                out.append(.image(data, mime))
+            } else {
+                let why: String
+                if !vision {
+                    why = "当前模型不支持图像输入"
+                } else if let mime {
+                    why = "\(p.name.isEmpty ? "当前服务商" : p.name) 不支持 \(mime)"
+                } else {
+                    why = "图片格式无法识别，请转成 JPEG 或 PNG"
+                }
+                out.append(.text("[图片附件：\(why)，本次未发送给模型]"))
+            }
+        }
+
+        if m.role == .user, let block = attachmentBlock(m) {
+            out.append(.text(block))
+        }
+
+        if out.isEmpty { out.append(.text(m.text)) }
+        return out
+    }
+
+    /// 当前这一轮（最后一条用户消息）带图片时，必须由真正支持图像输入的模型发出。
+    static func ensureImagesDeliverable(_ msgs: [ChatMessage], provider: Provider) throws {
+        guard let last = msgs.last(where: { $0.role == .user }) else { return }
+        guard let data = last.imageData, !data.isEmpty else { return }
+        guard visionSupport(for: provider) else {
+            throw LLMError.unsupportedImage("当前模型「\(provider.model)」不支持图像输入（含截图），本次没有调用模型。请先切换到支持图像理解的模型（如 gpt-4o、Claude 3 及以上、Gemini 1.5 及以上、qwen-vl 等）再发送；这条带图消息会保留在对话里。")
+        }
+        guard let mime = imageFormat(of: data) else {
+            throw LLMError.unsupportedImage("这张图片的格式无法识别，未发送给模型。请转成 JPEG 或 PNG 后重试。")
+        }
+        guard imageMimeSupported(mime, provider: provider) else {
+            let allow = provider.kind == .gemini ? "JPEG / PNG / WebP / HEIC" : "JPEG / PNG / WebP / GIF"
+            throw LLMError.unsupportedImage("「\(provider.name)」不支持 \(mime) 图片，未发送给模型。请转成 \(allow) 后重试。")
+        }
+    }
+
+    /// 工具参数 JSON → 对象。畸形参数不编造内容，给出空对象让服务端决定。
+    static func jsonObject(_ raw: String) -> [String: Any] {
+        guard let d = raw.data(using: .utf8),
+              let v = try? JSONSerialization.jsonObject(with: d),
+              let o = v as? [String: Any] else { return [:] }
+        return o
+    }
+
+    /// Gemini functionResponse 的 response 字段必须是对象。
+    static func geminiResponse(_ text: String) -> Any {
+        if let d = text.data(using: .utf8),
+           let v = try? JSONSerialization.jsonObject(with: d) {
+            return v
+        }
+        return ["result": text]
     }
 
     // MARK: 工具 schema
@@ -208,22 +386,32 @@ actor LLMService {
         for m in msgs {
             switch m.role {
             case .user, .system:
-                if let img = m.imageData, m.role == .user {
-                    let b64 = img.base64EncodedString()
+                // 文字、截图、文件附件一起序列化：以前有图片时附件会被整段挤掉。
+                let pieces = Self.userPieces(m, provider: provider)
+                let hasImage = pieces.contains {
+                    if case .image(_, _) = $0 { return true }
+                    return false
+                }
+                if hasImage {
                     var parts: [[String: Any]] = []
-                    if !m.text.isEmpty {
-                        parts.append(["type": "text", "text": m.text])
+                    for piece in pieces {
+                        switch piece {
+                        case .text(let t):
+                            if !t.isEmpty { parts.append(["type": "text", "text": t]) }
+                        case .image(let data, let mime):
+                            parts.append([
+                                "type": "image_url",
+                                "image_url": ["url": "data:\(mime);base64,\(data.base64EncodedString())"]
+                            ])
+                        }
                     }
-                    parts.append([
-                        "type": "image_url",
-                        "image_url": ["url": "data:image/jpeg;base64,\(b64)"]
-                    ])
                     out.append(["role": "user", "content": parts])
-                } else if let ft = m.fileText, m.role == .user {
-                    let body = "\(m.text)\n\n[附件 \(m.fileName ?? "文件")]\n\(ft)"
-                    out.append(["role": "user", "content": body])
                 } else {
-                    out.append(["role": "user", "content": m.text])
+                    let body = pieces.reduce(into: "") { acc, piece in
+                        guard case .text(let t) = piece, !t.isEmpty else { return }
+                        acc += acc.isEmpty ? t : "\n\n" + t
+                    }
+                    out.append(["role": "user", "content": body.isEmpty ? m.text : body])
                 }
             case .assistant:
                 if !m.modelVisible { continue }
@@ -267,7 +455,7 @@ actor LLMService {
         var body: [String: Any] = [
             "model": p.model,
             "max_tokens": p.maxTokens ?? 4096,
-            "messages": anthropicMessages(msgs)
+            "messages": anthropicMessages(msgs, provider: p)
         ]
         if !sys.isEmpty { body["system"] = sys }
         if let t = p.temperature { body["temperature"] = t }
@@ -326,49 +514,66 @@ actor LLMService {
         return reply
     }
 
-    private func anthropicMessages(_ msgs: [ChatMessage]) -> [[String: Any]] {
+    /// 相邻同角色消息合并成一条：Anthropic 要求 user / assistant 严格交替，
+    /// 且并行工具调用的多条 tool_result 必须在同一条 user 消息里。
+    static func anthropicAppend(_ out: inout [[String: Any]], role: String,
+                                blocks: [[String: Any]]) {
+        guard !blocks.isEmpty else { return }
+        if let last = out.last, (last["role"] as? String) == role,
+           var content = last["content"] as? [[String: Any]] {
+            content.append(contentsOf: blocks)
+            out[out.count - 1] = ["role": role, "content": content]
+            return
+        }
+        out.append(["role": role, "content": blocks])
+    }
+
+    func anthropicMessages(_ msgs: [ChatMessage], provider: Provider) -> [[String: Any]] {
         var out: [[String: Any]] = []
         for m in msgs {
             switch m.role {
             case .user, .system:
-                if let img = m.imageData, m.role == .user {
-                    var parts: [[String: Any]] = []
-                    if !m.text.isEmpty {
-                        parts.append(["type": "text", "text": m.text])
+                var blocks: [[String: Any]] = []
+                for piece in Self.userPieces(m, provider: provider) {
+                    switch piece {
+                    case .text(let t):
+                        if !t.isEmpty { blocks.append(["type": "text", "text": t]) }
+                    case .image(let data, let mime):
+                        blocks.append([
+                            "type": "image",
+                            "source": [
+                                "type": "base64",
+                                "media_type": mime,
+                                "data": data.base64EncodedString()
+                            ]
+                        ])
                     }
-                    parts.append([
-                        "type": "image",
-                        "source": [
-                            "type": "base64",
-                            "media_type": "image/jpeg",
-                            "data": img.base64EncodedString()
-                        ]
-                    ])
-                    out.append(["role": "user", "content": parts])
-                } else if let ft = m.fileText, m.role == .user {
-                    let body = "\(m.text)\n\n[附件 \(m.fileName ?? "文件")]\n\(ft)"
-                    out.append(["role": "user", "content": body])
-                } else {
-                    out.append(["role": "user", "content": m.text])
                 }
+                if blocks.isEmpty { blocks = [["type": "text", "text": " "]] }
+                Self.anthropicAppend(&out, role: "user", blocks: blocks)
             case .assistant:
                 var parts: [[String: Any]] = []
                 if !m.text.isEmpty { parts.append(["type": "text", "text": m.text]) }
                 for tc in m.toolCalls {
-                    let input = (try? JSONSerialization.jsonObject(
-                        with: Data(tc.arguments.utf8))) ?? [:]
+                    let input = Self.jsonObject(tc.arguments)
                     parts.append(["type": "tool_use", "id": tc.id,
                                   "name": tc.name, "input": input])
                 }
                 if parts.isEmpty { parts = [["type": "text", "text": " "]] }
-                out.append(["role": "assistant", "content": parts])
+                Self.anthropicAppend(&out, role: "assistant", blocks: parts)
             case .tool:
-                out.append(["role": "user", "content": [
-                    ["type": "tool_result",
-                     "tool_use_id": m.toolCallID ?? "",
-                     "content": m.text]
+                let result = m.text.isEmpty ? "（工具没有返回文本）" : m.text
+                Self.anthropicAppend(&out, role: "user", blocks: [[
+                    "type": "tool_result",
+                    "tool_use_id": m.toolCallID ?? "",
+                    "content": result
                 ]])
             }
+        }
+        // Anthropic 要求第一条消息必须是 user
+        if let first = out.first, (first["role"] as? String) == "assistant" {
+            out.insert(["role": "user", "content": [["type": "text", "text": "(对话继续)"]]],
+                       at: 0)
         }
         return out
     }
@@ -382,7 +587,7 @@ actor LLMService {
         }
 
         let sys = (p.systemOverride?.isEmpty == false) ? p.systemOverride! : system
-        var body: [String: Any] = ["contents": geminiContents(msgs)]
+        var body: [String: Any] = ["contents": geminiContents(msgs, provider: p)]
         if !sys.isEmpty {
             body["systemInstruction"] = ["parts": [["text": sys]]]
         }
@@ -441,47 +646,67 @@ actor LLMService {
         return reply
     }
 
-    private func geminiContents(_ msgs: [ChatMessage]) -> [[String: Any]] {
+    /// Gemini 同样要求 user / model 交替：连续同角色必须合并 parts，
+    /// 并行工具调用的 functionResponse 与后续用户文字放进同一个 user 轮次。
+    static func geminiAppend(_ out: inout [[String: Any]], role: String,
+                             parts: [[String: Any]]) {
+        guard !parts.isEmpty else { return }
+        if let last = out.last, (last["role"] as? String) == role,
+           var content = last["parts"] as? [[String: Any]] {
+            content.append(contentsOf: parts)
+            out[out.count - 1] = ["role": role, "parts": content]
+            return
+        }
+        out.append(["role": role, "parts": parts])
+    }
+
+    func geminiContents(_ msgs: [ChatMessage], provider: Provider) -> [[String: Any]] {
         var out: [[String: Any]] = []
+        // 工具调用 id → 函数名：functionResponse 必须带对应的函数名，不能一律写 "tool"
+        var callNames: [String: String] = [:]
         for m in msgs {
             switch m.role {
             case .user, .system:
-                if let img = m.imageData, m.role == .user {
-                    var parts: [[String: Any]] = []
-                    if !m.text.isEmpty {
-                        parts.append(["text": m.text])
-                    }
-                    parts.append([
-                        "inline_data": [
-                            "mime_type": "image/jpeg",
-                            "data": img.base64EncodedString()
-                        ]
-                    ])
-                    out.append(["role": "user", "parts": parts])
-                } else if let ft = m.fileText, m.role == .user {
-                    let body = "\(m.text)\n\n[附件 \(m.fileName ?? "文件")]\n\(ft)"
-                    out.append(["role": "user", "parts": [["text": body]]])
-                } else {
-                    out.append(["role": "user", "parts": [["text": m.text]]])
-                }
-            case .assistant:
                 var parts: [[String: Any]] = []
-                if !m.text.isEmpty { parts.append(["text": m.text]) }
-                for tc in m.toolCalls {
-                    let args = (try? JSONSerialization.jsonObject(
-                        with: Data(tc.arguments.utf8))) ?? [:]
-                    parts.append(["functionCall": ["name": tc.name, "args": args]])
+                for piece in Self.userPieces(m, provider: provider) {
+                    switch piece {
+                    case .text(let t):
+                        if !t.isEmpty { parts.append(["text": t]) }
+                    case .image(let data, let mime):
+                        parts.append([
+                            "inline_data": [
+                                "mime_type": mime,
+                                "data": data.base64EncodedString()
+                            ]
+                        ])
+                    }
                 }
                 if parts.isEmpty { parts = [["text": " "]] }
-                out.append(["role": "model", "parts": parts])
+                Self.geminiAppend(&out, role: "user", parts: parts)
+            case .assistant:
+                var parts: [[String: Any]] = []
+                callNames.removeAll()
+                if !m.text.isEmpty { parts.append(["text": m.text]) }
+                for tc in m.toolCalls {
+                    let args = Self.jsonObject(tc.arguments)
+                    parts.append(["functionCall": ["name": tc.name, "args": args]])
+                    callNames[tc.id] = tc.name
+                }
+                if parts.isEmpty { parts = [["text": " "]] }
+                Self.geminiAppend(&out, role: "model", parts: parts)
             case .tool:
-                let obj = (try? JSONSerialization.jsonObject(
-                    with: Data(m.text.utf8))) ?? ["result": m.text]
-                out.append(["role": "user", "parts": [
-                    ["functionResponse": ["name": m.toolName ?? "tool",
-                                          "response": ["result": obj]]]
+                let explicit = m.toolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let mapped = m.toolCallID.flatMap { callNames[$0] } ?? ""
+                let name = explicit.isEmpty ? (mapped.isEmpty ? "tool" : mapped) : explicit
+                Self.geminiAppend(&out, role: "user", parts: [[
+                    "functionResponse": ["name": name,
+                                         "response": ["result": Self.geminiResponse(m.text)]]
                 ]])
             }
+        }
+        // Gemini 要求首轮是 user
+        if let first = out.first, (first["role"] as? String) == "model" {
+            out.insert(["role": "user", "parts": [["text": "(对话继续)"]]], at: 0)
         }
         return out
     }

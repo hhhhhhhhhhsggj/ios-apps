@@ -12,6 +12,7 @@ struct PluginHubView: View {
     @ObservedObject private var dsh = DSHBridge.shared
     @ObservedObject private var node = NodeRunner.shared
     @ObservedObject private var web = DSHWebBridge.shared
+    @ObservedObject private var local = PluginStore.shared
 
     @State private var installed: [String] = []
     @State private var disabled: Set<String> = []
@@ -25,6 +26,7 @@ struct PluginHubView: View {
                 dshSection
                 localSection
                 installedSection
+                boundaryCard
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)
@@ -129,16 +131,16 @@ struct PluginHubView: View {
             VStack(alignment: .leading, spacing: 0) {
                 NavigationLink { PluginsView() } label: {
                     entryRow("shippingbox.and.arrow.backward.fill", [LumoTheme.indigo, LumoTheme.violet],
-                             "本地插件", "\(PluginStore.shared.plugins.count) 个")
+                             "本地插件", localLine)
                 }
                 .buttonStyle(LumoPressStyle())
-                if !PluginStore.shared.failures.isEmpty {
+                if !local.failures.isEmpty {
                     rowDivider
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("\(PluginStore.shared.failures.count) 个加载失败", systemImage: "exclamationmark.triangle.fill")
+                        Label("\(local.failures.count) 个加载失败（只是读不出来，文件还在）", systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(.orange)
-                        ForEach(PluginStore.shared.failures, id: \.self) { f in
+                        ForEach(local.failures, id: \.self) { f in
                             Text(f)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(.secondary)
@@ -149,8 +151,72 @@ struct PluginHubView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
+                if !local.drafts.isEmpty || !local.quarantined.isEmpty || !local.shadowed.isEmpty {
+                    rowDivider
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !local.drafts.isEmpty {
+                            Text("草稿/坏文件 \(local.drafts.count) 个：只列出来，删不删由你在「本地插件」里点（不会自动删）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !local.quarantined.isEmpty {
+                            Text("工具暂停 \(local.quarantined.count) 个：本次运行连续失败 \(PluginStore.failureThreshold) 次，插件文件没动")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                        if !local.shadowed.isEmpty {
+                            Text("\(local.shadowed.count) 个插件工具不会交给模型：重名被挤掉或被暂停，原因在「本地插件 → 失败隔离」")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                }
             }
             .lumoCard(radius: 16, tint: LumoTheme.indigo, elevated: false)
+        }
+    }
+
+    private var localLine: String {
+        var parts = ["\(local.plugins.count) 个", "启用 \(local.plugins.filter(\.enabled).count) 个"]
+        if !local.drafts.isEmpty { parts.append("草稿 \(local.drafts.count)") }
+        if !local.failures.isEmpty { parts.append("失败 \(local.failures.count)") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 权限边界说明：本地插件很窄、DSH 插件不在同一条边界里，读写/联网/工具能力以插件详情里的审计为准
+    private var boundaryCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LumoSectionTitle(title: "权限边界（写实）")
+            VStack(alignment: .leading, spacing: 8) {
+                Text(PluginAudit.boundary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider().opacity(0.4)
+                Text(PluginAudit.dshBoundary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider().opacity(0.4)
+                Text(CapabilityReadme.detectable)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(CapabilityReadme.unknown)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("每个本地插件的读写 / 联网 / 工具能力明细在「本地插件 → 详情 → 能力审计」；技能是纯文本，明细在「技能 → 详情 → 审计说明」。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .lumoCard(radius: 16, tint: LumoTheme.cyan, elevated: false)
         }
     }
 

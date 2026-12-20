@@ -116,6 +116,8 @@ struct LumoAuraBackground: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("pref.crisp") private var crisp = true
+    @AppStorage("lumo.simple") private var minimalStyle = true
+    @AppStorage("lumo.palette") private var paletteID = 0
     @State private var drift = false
 
     private var dark: Bool { onDark || scheme == .dark }
@@ -124,7 +126,7 @@ struct LumoAuraBackground: View {
     var body: some View {
         ZStack {
             base
-            if !crisp {
+            if !crisp && !minimalStyle {
                 // 原画质：三团大半径模糊光斑 + 慢速漂移
                 GeometryReader { geo in
                     let w = geo.size.width
@@ -189,13 +191,19 @@ struct LumoCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     /// 清晰流畅（默认开）：去毛玻璃、去阴影，只留实色底 + 细描边
     @AppStorage("pref.crisp") private var crisp = true
+    @AppStorage("lumo.simple") private var minimalStyle = true
+    @AppStorage("lumo.palette") private var paletteID = 0
 
     func body(content: Content) -> some View {
         let base = tint ?? LumoTheme.violet
-        let glass = material && !crisp
+        let glass = material && !crisp && !minimalStyle
         let solid: AnyShapeStyle = AnyShapeStyle(scheme == .dark
                                                  ? Color(white: crisp ? 0.12 : 0.11).opacity(crisp ? 1 : 0.92)
                                                  : Color.white.opacity(crisp ? 0.94 : 0.86))
+        if minimalStyle {
+            content.background(Color(uiColor: .secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:12))
+                .overlay { RoundedRectangle(cornerRadius:12).strokeBorder(Color.secondary.opacity(0.15),lineWidth:0.6) }
+        } else {
         content
             .background {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -219,9 +227,10 @@ struct LumoCardModifier: ViewModifier {
                         lineWidth: 0.8)
             }
             .lumoShadow(Color.black.opacity(scheme == .dark ? 0.38 : 0.07),
-                        radius: elevated ? 13 : 0, y: elevated ? 6 : 0, enabled: !crisp)
+                        radius: elevated ? 13 : 0, y: elevated ? 6 : 0, enabled: !crisp && !minimalStyle)
             .lumoShadow(scheme == .dark ? Color.clear : LumoTheme.violet.opacity(0.06),
-                        radius: elevated ? 6 : 0, y: elevated ? 2 : 0, enabled: !crisp)
+                        radius: elevated ? 6 : 0, y: elevated ? 2 : 0, enabled: !crisp && !minimalStyle)
+        }
     }
 }
 
@@ -245,6 +254,8 @@ struct LumoIconTile: View {
     var size: CGFloat = 30
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
     @AppStorage("pref.crisp") private var crisp = true
+    @AppStorage("lumo.simple") private var minimalStyle = true
+    @AppStorage("lumo.palette") private var paletteID = 0
 
     private var side: CGFloat { min(size * min(scale, 1.32), size * 1.32) }
 
@@ -256,9 +267,9 @@ struct LumoIconTile: View {
             .frame(width: side, height: side)
             .background {
                 ZStack {
-                    LinearGradient(colors: gradient.isEmpty ? [LumoTheme.blue, LumoTheme.violet] : gradient,
+                    LinearGradient(colors: minimalStyle ? [LumoPalette.tint(paletteID), LumoPalette.tint(paletteID)] : (gradient.isEmpty ? [LumoTheme.blue, LumoTheme.violet] : gradient),
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
-                    if !crisp { LumoTheme.sheen }
+                    if !crisp && !minimalStyle { LumoTheme.sheen }
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: side * 0.28, style: .continuous))
@@ -267,7 +278,7 @@ struct LumoIconTile: View {
                     .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6)
             }
             .lumoShadow((gradient.first ?? LumoTheme.violet).opacity(0.38),
-                        radius: side * 0.14, y: side * 0.07, enabled: !crisp)
+                        radius: side * 0.14, y: side * 0.07, enabled: !crisp && !minimalStyle)
             .accessibilityHidden(true)
     }
 }
@@ -282,6 +293,8 @@ struct PermissionOrb: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("pref.crisp") private var crisp = true
+    @AppStorage("lumo.simple") private var minimalStyle = true
+    @AppStorage("lumo.palette") private var paletteID = 0
     @State private var pulse = false
     @State private var spin = false
 
@@ -334,7 +347,7 @@ struct PermissionOrb: View {
                 .overlay {
                     Circle().strokeBorder(Color.white.opacity(crisp ? 0.38 : 0.55), lineWidth: 0.7)
                 }
-                .lumoShadow(tint.opacity(0.55), radius: 3.5, y: 1.5, enabled: !crisp)
+                .lumoShadow(tint.opacity(0.55), radius: 3.5, y: 1.5, enabled: !crisp && !minimalStyle)
         }
         .frame(width: size * 1.4, height: size * 1.4)
         .contentShape(Circle())
@@ -408,6 +421,8 @@ struct LumoThinkingDots: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @AppStorage("pref.crisp") private var crisp = true
+    @AppStorage("lumo.simple") private var minimalStyle = true
+    @AppStorage("lumo.palette") private var paletteID = 0
     @State private var phase = false
 
     private var animate: Bool { !crisp && LumoMotion.allowed(reduceMotion) }
@@ -439,6 +454,8 @@ struct LumoHeroOrb: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @AppStorage("pref.crisp") private var crisp = true
+    @AppStorage("lumo.simple") private var minimalStyle = true
+    @AppStorage("lumo.palette") private var paletteID = 0
     @State private var spin = false
     @State private var breath = false
 
@@ -507,6 +524,8 @@ struct LumoAppear: ViewModifier {
     var delay: Double = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("pref.crisp") private var crisp = true
+    @AppStorage("lumo.simple") private var minimalStyle = true
+    @AppStorage("lumo.palette") private var paletteID = 0
     @State private var shown = false
 
     func body(content: Content) -> some View {

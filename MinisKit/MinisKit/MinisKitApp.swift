@@ -150,6 +150,7 @@ struct RootTabView: View {
         }
     }
 
+    @AppStorage("lumo.palette") private var palette = 0
     @State private var tab = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showRunWarning = false
@@ -310,7 +311,7 @@ struct RootTabView: View {
                 .tag(5)
 
         }
-        .tint(wallpaper.image == nil ? Color.accentColor : wallpaper.accent)
+        .tint(palette == 5 && wallpaper.image != nil ? wallpaper.accent : LumoPalette.tint(palette))
         .modifier(TabBarGlass())
         .preferredColorScheme(devScheme ?? prefs.colorScheme)
     }

@@ -31,6 +31,10 @@ workflows:
           /tmp/lumo-console
           xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/WorkspaceSnapshots.swift Tests/Snapshots/SnapshotCheck.swift -o /tmp/lumo-snap
           /tmp/lumo-snap
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/AgentAudit.swift MinisKit/Core/MemoryEdit.swift Tests/Agents/AgentAuditCheck.swift -o /tmp/lumo-agent
+          /tmp/lumo-agent
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/PluginRevision.swift MinisKit/Core/PluginHygiene.swift MinisKit/Core/PluginAudit.swift Tests/Plugins/PluginRevisionAuditCheck.swift -o /tmp/lumo-plugin
+          /tmp/lumo-plugin
 
       - name: Fetch custom font
         script: |

@@ -13,12 +13,28 @@ final class SkillStore: ObservableObject {
     static let shared = SkillStore()
 
     @Published var skills: [Skill] = []
+    /// 最近一次回滚 / 清理的结果说明（界面显示用，不造假成功）
+    @Published var lastNote: String?
 
     let dir: URL = {
         let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("skills", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
+    }()
+
+    /// 技能版本记录：覆盖 / 删除 / 回滚前各留一版，旧版本不自动删
+    let revisions: RevisionStore = {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("skill-revisions", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return RevisionStore(root: d)
+    }()
+
+    static let stampFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
     }()
 
     init() {
@@ -64,14 +80,90 @@ final class SkillStore: ObservableObject {
 
         let oneLine = desc.replacingOccurrences(of: "\n", with: " ")
         let md = "---\nname: \(clean)\ndescription: \(oneLine)\n---\n\n\(body)"
+
+        // 覆盖前先留一版（内容一模一样就不重复记）
+        let target = d.appendingPathComponent("SKILL.md")
+        if let old = try? String(contentsOf: target, encoding: .utf8), old != md {
+            snapshot(clean, label: "覆盖前的版本", reason: "覆盖保存前")
+        }
         do {
-            try md.write(to: d.appendingPathComponent("SKILL.md"),
-                         atomically: true, encoding: .utf8)
+            try md.write(to: target, atomically: true, encoding: .utf8)
             reload()
             return "已保存技能「\(clean)」，正文 \(body.count) 字"
         } catch {
             return "error: \(error.localizedDescription)"
         }
+    }
+
+    // MARK: 版本记录（回滚）
+
+    /// 把技能目录里的普通文件收一份快照；目录不存在或空就返回 nil。
+    @discardableResult
+    private func snapshot(_ name: String, label: String, reason: String) -> RevisionEntry? {
+        let d = dir.appendingPathComponent(name, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: d.path) else { return nil }
+        let picked = RevisionFiles.collect(from: d,
+                                           maxBytesPerFile: revisions.maxBytesPerFile,
+                                           maxFiles: revisions.maxFilesPerSnapshot)
+        guard !picked.files.isEmpty else { return nil }
+        return try? revisions.snapshot(kind: .skill, target: name, files: picked.files,
+                                       label: label, reason: reason, note: picked.note)
+    }
+
+    func history(for name: String) -> [RevisionEntry] {
+        revisions.history(kind: .skill, target: name)
+    }
+
+    func allRevisions() -> [RevisionEntry] {
+        revisions.allEntries(kind: .skill)
+    }
+
+    /// 回滚到某一版。回滚前先留一版，所以可以再回滚回来；现在多出来的文件不自动删。
+    @discardableResult
+    func rollback(to entry: RevisionEntry) -> String {
+        guard entry.kind == .skill else { return "这条记录不是技能版本，不能回滚到这里" }
+        do {
+            let payload = try revisions.payload(for: entry)
+            guard payload.files.keys.contains("SKILL.md") else {
+                return "回滚失败：快照里没有 SKILL.md，为免清空技能已保持现状"
+            }
+            let fm = FileManager.default
+            let d = dir.appendingPathComponent(entry.target, isDirectory: true)
+            if fm.fileExists(atPath: d.path) {
+                snapshot(entry.target, label: "回滚前的版本", reason: "回滚前（方便再回滚回来）")
+            }
+            try fm.createDirectory(at: d, withIntermediateDirectories: true)
+            let before = RevisionFiles.collect(from: d,
+                                               maxBytesPerFile: revisions.maxBytesPerFile,
+                                               maxFiles: revisions.maxFilesPerSnapshot).files
+            var written = 0
+            for (rel, data) in payload.files {
+                guard RevisionFiles.isSafeRelative(rel) else { continue }
+                let url = d.appendingPathComponent(rel)
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: url, options: .atomic)
+                written += 1
+            }
+            let extra = before.keys.filter { payload.files[$0] == nil }.sorted()
+            reload()
+            var msg = "已把技能「\(entry.target)」回滚到\(entry.label)（\(Self.stampFormatter.string(from: entry.savedAt)) 的快照，写回 \(written) 个文件）。"
+            if !extra.isEmpty {
+                msg += "现在多出来的 \(extra.count) 个文件（\(extra.prefix(3).joined(separator: "、"))）没有删，留在原地。"
+            }
+            msg += "回滚前的版本也留在版本记录里。"
+            lastNote = msg
+            return msg
+        } catch {
+            return "回滚失败：\(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func discardRevision(_ entry: RevisionEntry) -> String {
+        let ok = revisions.discard(entry)
+        let msg = ok ? "已删掉这条版本记录（\(entry.target) · \(entry.label)）" : "这条版本记录已经不在了"
+        lastNote = msg
+        return msg
     }
 
     /// 从 .md 文件导入
@@ -91,8 +183,17 @@ final class SkillStore: ObservableObject {
 
     func delete(_ name: String) {
         let d = dir.appendingPathComponent(name, isDirectory: true)
+        let kept = snapshot(name, label: "删除前的版本", reason: "删除前（可从版本记录回滚）")
+        let existed = FileManager.default.fileExists(atPath: d.path)
         try? FileManager.default.removeItem(at: d)
         reload()
+        if !existed {
+            lastNote = "技能「\(name)」本来就不在磁盘上，已从列表移除"
+        } else if kept != nil {
+            lastNote = "已删除技能「\(name)」。删除前的正文存在版本记录里，需要时可以回滚恢复。"
+        } else {
+            lastNote = "已删除技能「\(name)」，但版本记录没写成（目录为空或读不到），没法从这里回滚。"
+        }
     }
 
     static func splitFrontMatter(_ raw: String) -> ([String: String], String) {

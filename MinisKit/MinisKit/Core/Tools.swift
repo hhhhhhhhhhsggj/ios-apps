@@ -97,7 +97,7 @@ actor ToolRunner {
                  parameters: [
                     "title": ["type": "string", "description": "子任务简称"],
                     "prompt": ["type": "string", "description": "完整任务说明（子 agent 看不到当前对话）"],
-                    "tools": ["type": "string", "description": "逗号分隔的允许工具名，留空=全部"],
+                    "tools": ["type": "string", "description": "逗号分隔的允许工具名，留空=最小只读；写文件需显式申请 fs_write 或 fs_edit，限 work/"],
 
                     "wait": ["type": "boolean", "description": "是否阻塞等待，默认 true"]
                  ],
@@ -278,6 +278,24 @@ actor ToolRunner {
         guard ToolAccess.level >= needed else {
             return "error: \(name) 需要「\(ToolAccess.labels[needed])」权限，请在工具箱中切换。"
         }
+        guard !Task.isCancelled else { return "error: 已取消" }
+        let paths = ToolAccess.mutations.contains(name) ? Set(["path", "to", "from"].compactMap { key in
+            (args[key] as? String).flatMap { ToolPath($0).url?.standardizedFileURL.path.lowercased() }
+        }) : Set<String>()
+        let journal = ActionJournal.shared
+        guard journal.reserve(paths) else { return "error: 另一项操作正在修改同一路径，请等待完成后重新读取再决定。" }
+        defer { journal.release(paths) }
+        let target = Self.snapshotTarget(name: name, args: args)
+        let run = RunScope.id
+        let effect = ActionJournal.hash((try? JSONSerialization.data(withJSONObject: args,options: .sortedKeys)) ?? Data(arguments.utf8)) + name
+        if let run, let target, journal.alreadyCommitted(run,effect,path:target) { return "内容与本任务上一次成功操作一致，未重复修改。" }
+        if let run, let question = ActionJournal.preview(name,args) {
+            let initial = target.flatMap { ActionJournal.fileState($0) }
+            let answer = await AskBus.shared.ask(AskBus.Question(prompt: question, options: ["确认执行", "取消"], allowOther:false))
+            guard answer == "确认执行", !Task.isCancelled, ToolAccess.level >= needed else { return "error: 用户未批准，操作已取消" }
+            if let target, ActionJournal.fileState(target) != initial { return "error: 等待确认时文件已改变，请重新核对。" }
+            _ = run
+        }
         if ToolAccess.mutations.contains(name) {
             do {
                 if let refusal = try prepareChange(name, args) { return refusal }
@@ -301,6 +319,7 @@ actor ToolRunner {
             let note = WorkspaceSnapshots.shared.rollback(snapshots)
             return "error: \(problem)；\(note)"
         }
+        if let run, let target { journal.record(run,effect:effect,path:target,before:snapshots) }
         if ToolAccess.mutations.contains(name) {
             let areas = Set(["path", "from", "to"].compactMap { args[$0] as? String }.map { ToolPath($0).area })
             await MainActor.run {
@@ -1011,8 +1030,9 @@ actor ToolRunner {
         let rounds = ToolRounds.configured
         let wait = args["wait"] as? Bool ?? true
 
-        var t = SubTask(title: title, prompt: prompt)
-        t.allowedTools = allowed
+        var t = SubTask.delegated(title: title, prompt: prompt, tools: raw)
+        t.parentRun = RunScope.id
+        t.allowedTools = AgentAuditKit.requestedTools(raw)
         t.maxRounds = rounds
         if let re = args["reasoning"] as? String, !re.isEmpty {
             t.reasoningEffort = re
@@ -1031,6 +1051,7 @@ actor ToolRunner {
 
     private func waitOne(_ id: UUID) async -> String {
         for _ in 0..<600 {
+            if Task.isCancelled { return "error: 已取消等待" }
             let t = await MainActor.run {
                 SubAgentPool.shared.tasks.first { $0.id == id }
             }
@@ -1045,7 +1066,7 @@ actor ToolRunner {
 
     private func format(_ t: SubTask) -> String {
         let secs = String(format: "%.1f", t.elapsed)
-        return "[\(t.title)] \(t.state.rawValue) · \(secs)s\n\(t.result)"
+        return "[\(t.title)] \(t.state.rawValue) · \(secs)s\n\(t.auditSummary)\n\(t.result)"
     }
 
     private func waitSubs(_ ids: String) async -> String {
@@ -1073,7 +1094,7 @@ actor ToolRunner {
         guard !all.isEmpty else { return "暂无子 agent 任务" }
         return all.map {
             let secs = String(format: "%.0f", $0.elapsed)
-            return "\($0.id.uuidString.prefix(8))  \($0.state.rawValue)  \(secs)s  \($0.title)"
+            return "\($0.id.uuidString.prefix(8))  \($0.state.rawValue)  \(secs)s  \($0.title)\n\($0.auditSummary)"
         }.joined(separator: "\n")
     }
 

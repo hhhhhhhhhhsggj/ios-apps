@@ -125,9 +125,37 @@ struct AboutView: View {
             }
 
             Section {
+                NavigationLink {
+                    ExecutionEnvironmentView()
+                } label: {
+                    HStack(spacing: 11) {
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 28)
+                            .background(LumoTheme.indigo,
+                                        in: RoundedRectangle(cornerRadius: 7))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("执行环境和隐私")
+                                .foregroundStyle(.primary)
+                            Text("文件系统 · 联网 · 后台 · 权限状态")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.footnote)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            } header: {
+                Text("环境与隐私")
+            }
+
+            Section {
                 row("工具", "\(ToolRunner.specs.count) 个")
                 row("运行环境", "SwiftUI · 无第三方依赖")
-                row("代码执行", "Pyodide (CPython 3.12) · washm")
+                row("代码执行", "内置解释器 · Pyodide · washm · NodeMobile")
+                row("联网", "只发往你配置的服务商与工具目标")
             } header: {
                 Text("技术")
             }

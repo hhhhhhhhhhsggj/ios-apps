@@ -251,37 +251,8 @@ struct MarkdownView: View {
 
     /// 行内：粗体 / 斜体 / 行内代码 / 链接
     private func inline(_ s: String) -> AttributedString {
-        var out = AttributedString()
-        var rest = Substring(s)
-
-        while !rest.isEmpty {
-            // 行内代码
-            if let start = rest.firstIndex(of: "`"),
-               let end = rest[rest.index(after: start)...].firstIndex(of: "`") {
-                out += AttributedString(String(rest[..<start]))
-                var code = AttributedString(String(rest[rest.index(after: start)..<end]))
-                code.font = .system(size: fontSize - 1, design: .monospaced)
-                code.backgroundColor = .secondary.opacity(0.15)
-                out += code
-                rest = rest[rest.index(after: end)...]
-                continue
-            }
-
-            // 粗体
-            if let start = rest.range(of: "**"),
-               let end = rest[start.upperBound...].range(of: "**") {
-                out += AttributedString(String(rest[..<start.lowerBound]))
-                var bold = AttributedString(String(rest[start.upperBound..<end.lowerBound]))
-                bold.font = .system(size: fontSize, weight: .semibold)
-                out += bold
-                rest = rest[end.upperBound...]
-                continue
-            }
-
-            out += AttributedString(String(rest))
-            break
-        }
-        return out
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: s, options: options)) ?? AttributedString(s)
     }
 }
 

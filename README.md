@@ -9,6 +9,8 @@
 
 ## 下载 Lumo
 
+[1.3.0 使用与下载说明](DOWNLOAD.md) · 最新安装包请以正式发布页为准。
+
 [**下载最新版 IPA**](https://github.com/hhhhhhhhhhsggj/ios-apps/releases/latest/download/Lumo-unsigned.ipa) · [版本说明与校验值](https://github.com/hhhhhhhhhhsggj/ios-apps/releases/latest) · [历史版本](https://github.com/hhhhhhhhhhsggj/ios-apps/releases)
 
 适用于 iOS 17 及以上。请先备份数据，然后使用自己的有效证书重新签名（包括内嵌框架），再通过 SideStore、AltStore 或兼容签名工具安装。源码分支的更新不会自动进入已发布的 IPA，具体功能以发布页所列提交为准。

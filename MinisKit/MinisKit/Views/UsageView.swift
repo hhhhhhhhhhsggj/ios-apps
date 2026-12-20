@@ -12,6 +12,7 @@ struct UsageView: View {
 
     var body: some View {
         List {
+            NavigationLink { RunLedgerView() } label: { Label("预算与路由", systemImage: "chart.bar") }
             Section("总计") {
                 row("输入", fmt(stats.total.prompt))
                 row("输出", fmt(stats.total.completion))

@@ -34,7 +34,7 @@ final class ChatEngine: ObservableObject {
     8. 只做一次性计算或测试时，直接内联传给 python_exec / js_eval，\
        不要先写文件再运行。写出来的临时脚本用完用 console_exec 删掉（rm xxx.py）。
     9. 只有用户明确要"保存文件/做个程序/写个网页"时才往 work/ 落盘。
-    10. 回答简洁，中文优先，不假装执行没调用的工具。做完说清楚改了什么。
+    10. 中文优先，不假装执行没调用的工具。做完说清楚改了什么。
     """
 
     func send(_ st: AppState,
@@ -289,6 +289,7 @@ final class ChatEngine: ObservableObject {
 
         let token = runID
         let destination = st.currentID
+        let ledgerID = st.checkpoint?.runKey ?? token
         func bail() -> Bool {
             if runID != token || st.currentID != destination || cancelled || Task.isCancelled { return true }
             return false
@@ -311,9 +312,19 @@ final class ChatEngine: ObservableObject {
         if resuming {
             sysPrompt += "\n继续尚未完成的任务。沿用已成功的工具结果；不能直接重放丢失回执的命令、写入或网络提交。先读取实际状态确认，无法确认时询问用户。"
         }
+        switch dev.integer(forKey: "reply.detail") {
+        case 1: sysPrompt += "\n默认先给简短结论和下一步，除非用户要求详细内容。"
+        case 2: sysPrompt += "\n请展开充分回答，允许长文，分段写清依据、操作与限制，不要为简短省略关键内容。"
+        default: sysPrompt += "\n按任务复杂度决定回复长度，简单问题简答，复杂问题允许详细长答。"
+        }
         var reminded = false
         var round = 0
         while !bail() {
+            if RunLedger.shared.over(ledgerID) {
+                st.pausePoint()
+                st.append(.local("已达到本次任务的 token 上限。可在用量统计 → 预算与路由中调高，再点继续。", origin: "notice"))
+                break
+            }
             let mayCall = !reminded && ToolRounds.canCall(round, limit: maxRounds)
             let specs: [ToolSpec] = mayCall ? await Task.detached { ToolRunner.modelSpecs }.value : []
             let prompt = mayCall || round == 0 ? sysPrompt : sysPrompt + "\n本次工具额度已用完。根据现有结果总结，明确未完成项，不再调用工具。"
@@ -348,6 +359,7 @@ final class ChatEngine: ObservableObject {
                 }
                 st.statusText = round == 0 ? "思考中…" : "工具轮次 \(round)…"
 
+                let started = Date()
                 let reply: LLMReply
                 do {
                     let streamingOn = dev.object(forKey: "pref.streaming") == nil
@@ -383,6 +395,7 @@ final class ChatEngine: ObservableObject {
                 }
 
                 guard !bail(), st.messages.indices.contains(idx), st.messages[idx].id == messageID else { return }
+                RunLedger.shared.record(ledgerID, p, reply.usage, from: started, task: "主任务 · 第 \(round + 1) 轮")
                 if !reply.usage.isEmpty {
                     TokenStats.shared.record(UsageEntry(
                         provider: p.name, model: p.model,
@@ -413,6 +426,7 @@ final class ChatEngine: ObservableObject {
                     current.pending = group.map { $0.name }; current.pendingIDs = group.map { $0.id }
                     st.savePoint(current)
                     st.statusText = current.pending.map(ToolGuide.title).joined(separator: "、")
+                    await RunScope.$id.withValue(ledgerID) {
                     _ = await ToolBatch.run(group, specs: specs) { _, result in
                         guard self.runID == token, destination == st.currentID, !Task.isCancelled,
                               st.messages.indices.contains(idx), st.messages[idx].id == messageID,
@@ -427,6 +441,7 @@ final class ChatEngine: ObservableObject {
                         if result.text.hasPrefix("error:") { cp.last += " · 未成功" }
                         st.statusText = cp.pending.isEmpty ? "整理结果…" : cp.pending.map(ToolGuide.title).joined(separator: "、")
                         st.savePoint(cp)
+                    }
                     }
                     guard !bail() else { return }
                 }
@@ -463,6 +478,9 @@ struct ChatView: View {
     @EnvironmentObject var st: AppState
     @AppStorage("pref.permLevel") private var permLevel = 1
     @ObservedObject private var engine = ChatEngine.shared
+    @AppStorage("reply.detail") private var detail = 0
+    @AppStorage("lumo.simple") private var simpleStyle = true
+    @AppStorage("lumo.palette") private var paletteID = 0
     @FocusState private var focused: Bool
     @ObservedObject private var browser = BrowserBus.shared
     @ObservedObject private var wallpaper = Wallpaper.shared
@@ -493,6 +511,7 @@ struct ChatView: View {
     @State private var memoryNotice = ""
 
     var body: some View {
+        VStack(spacing: 0) {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: CGFloat(creativeSpacing)) {
@@ -604,9 +623,16 @@ struct ChatView: View {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) { RunProgressStrip(); inputBar }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        VStack(spacing: 0) {
+            if !focused || verticalClass != .compact { RunProgressStrip() }
+            inputBar
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(Color(uiColor: .systemBackground))
+        }
+        .background(LumoPalette.tint(paletteID).opacity(0.01))
         .alert("记忆", isPresented: Binding(get: { !memoryNotice.isEmpty }, set: { if !$0 { memoryNotice = "" } })) {
             Button("完成", role: .cancel) { memoryNotice = "" }
         } message: { Text(memoryNotice) }
@@ -698,6 +724,9 @@ struct ChatView: View {
                     } label: {
                         Label("清空对话", systemImage: "trash")
                     }
+                    Picker("回复长度", selection: $detail) {
+                        Text("自动").tag(0); Text("简短").tag(1); Text("详细").tag(2)
+                    }
                     Button { manualMessage = true } label: {
                         Label("插入消息 · ai_say", systemImage: "plus.bubble")
                     }
@@ -716,10 +745,7 @@ struct ChatView: View {
                         .symbolRenderingMode(.hierarchical)
                 }
             }
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("完成") { focused = false }
-            }
+
         }
         .sheet(isPresented: $manualMessage) { NavigationStack { LocalSayView() } }
         .sheet(isPresented: $showToolCatalog) {
@@ -793,7 +819,7 @@ struct ChatView: View {
 
     private var emptyState: some View {
         VStack(spacing: 20) {
-            LumoHeroOrb()
+            if !simpleStyle { LumoHeroOrb() }
 
             VStack(spacing: 6) {
                 Text("Lumo")
@@ -869,7 +895,7 @@ struct ChatView: View {
 
     private var inputBar: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if !phrases.isEmpty {
+            if !phrases.isEmpty && !focused && !st.busy && engine.draft.isEmpty && st.checkpoint == nil {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(phrases) { p in
@@ -900,6 +926,7 @@ struct ChatView: View {
                     }
                     .padding(.horizontal, 12)
                 }
+                .frame(height: 34)
                 .padding(.top, 6)
             }
             if let q = quoted {
@@ -1011,7 +1038,7 @@ struct ChatView: View {
                             .foregroundStyle(.white)
                             .frame(width: 34, height: 34)
                             .background {
-                                Circle().fill(LumoTheme.solidGradient)
+                                Circle().fill(LumoPalette.gradient(paletteID, simple: simpleStyle))
                             }
                             .overlay {
                                 Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.7)
@@ -1027,7 +1054,7 @@ struct ChatView: View {
                 }
 
             TextField("问点什么…", text: $engine.draft, axis: .vertical)
-                .lineLimit(1...5)
+                .lineLimit(1...(verticalClass == .compact ? 2 : 5))
                 .focused($focused)
                 .font(theme.mono ? .system(size: 15, design: .monospaced)
                                  : .system(size: 15))
@@ -1479,7 +1506,7 @@ struct ChatView: View {
                          Color(red: 0.88, green: 0.22, blue: 0.44)],
                 startPoint: .topLeading, endPoint: .bottomTrailing))
         }
-        if canSend { return AnyShapeStyle(LumoTheme.solidGradient) }
+        if canSend { return AnyShapeStyle(LumoPalette.gradient(paletteID, simple: simpleStyle)) }
         return AnyShapeStyle(Color.primary.opacity(0.10))
     }
 }
@@ -1523,6 +1550,8 @@ struct MessageRow: View {
     }
     @AppStorage("creative.radius") private var creativeRadius = -1.0
     @AppStorage("creative.fontSize") private var creativeFont = 16.0
+    @AppStorage("lumo.simple") private var minimal = true
+    @AppStorage("lumo.palette") private var bubblePalette = 0
     @State private var expanded = false
     @State private var speaking = false
 
@@ -1559,7 +1588,7 @@ struct MessageRow: View {
                     .background {
                         if plain {
                             RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
-                                .fill(LumoTheme.solidGradient)
+                                .fill(LumoPalette.gradient(bubblePalette, simple: minimal))
                                 .overlay {
                                     RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
                                         .fill(LinearGradient(colors: [Color.white.opacity(0.20),
@@ -1588,7 +1617,7 @@ struct MessageRow: View {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(plain ? AnyShapeStyle(LumoTheme.gradient)
                                 : AnyShapeStyle(Color.accentColor.opacity(0.45)))
-                    .frame(width: 3)
+                    .frame(width: minimal ? 0 : 3)
                     .padding(.vertical, 2)
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -1620,12 +1649,12 @@ struct MessageRow: View {
                             .textSelection(.enabled)
                     }
 
-                    if long && !expanded {
+                    if long {
                         Button {
-                            expanded = true
+                            expanded.toggle()
                         } label: {
                             HStack(spacing: 3) {
-                                Text("展开全文（共 \(msg.text.count) 字）")
+                                Text(expanded ? "收起长回复" : "展开全文（共 \(msg.text.count) 字）")
                                     .font(.system(size: 12))
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 9))
@@ -1711,7 +1740,8 @@ struct MessageRow: View {
                                     startPoint: .topLeading, endPoint: .bottomTrailing),
                                     lineWidth: 0.8)
                         }
-                        .shadow(color: crisp ? Color.clear : Color.black.opacity(onDark ? 0.22 : 0.05),
+                        .opacity(minimal ? (onDark ? 1 : 0.96) : 1)
+                        .shadow(color: crisp || minimal ? Color.clear : Color.black.opacity(onDark ? 0.22 : 0.05),
                                 radius: 8, x: 0, y: 3)
                 } else {
                     RoundedRectangle(cornerRadius: bubbleR, style: .continuous)

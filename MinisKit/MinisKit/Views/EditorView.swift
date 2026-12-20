@@ -22,6 +22,7 @@ struct EditorView: View {
     @State private var showBrowser = false
     @State private var showAPI = false
     @State private var showScripts = false
+    @State private var operations = false
     @State private var showHistory = false
     @State private var snapshotError: String?
     @AppStorage("pref.workSortKey") private var sortRaw = WorkspaceSort.name.rawValue
@@ -79,6 +80,7 @@ struct EditorView: View {
                     Button {
                         reload()
                     } label: { Label("重新扫描", systemImage: "arrow.clockwise") }
+                    Button("任务撤销与文件交换", systemImage:"arrow.uturn.backward") { operations = true }
                     Button {
                         showHistory = true
                     } label: { Label("历史快照（可还原）", systemImage: "clock.arrow.circlepath") }
@@ -126,6 +128,7 @@ struct EditorView: View {
         } message: { item in
             Text("将从 work/ 移除 \(item.rel)。删除前会自动留一份快照，之后可在「历史快照」里一键还原。")
         }
+        .sheet(isPresented: $operations, onDismiss: { reload() }) { WorkOperations() }
         .sheet(isPresented: $showHistory, onDismiss: { reload() }) {
             WorkspaceHistoryView()
         }

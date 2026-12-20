@@ -14,7 +14,7 @@ extension LLMService {
 
         let p = LLMService.applyDevOverrides(p)
 
-        // 非 OpenAI 兼容的协议暂时整段返回，行为不变
+        // 非 OpenAI 兼容的协议暂时整段返回，行为不变（chat 内部同样会检查图片）
         guard p.kind == .openAI else {
             let r = try await chat(provider: p, key: key, system: system,
                                    messages: messages, tools: tools)
@@ -23,14 +23,36 @@ extension LLMService {
             return r
         }
 
-        return try await openAIStream(p, key, system, Self.sanitize(messages.filter { $0.modelVisible }), tools, onDelta)
+        let clean = Self.sanitize(messages.filter { $0.modelVisible })
+        // 带图片 / 截图的一轮只交给支持图像输入的模型，和整段返回保持同一套判断。
+        try Self.ensureImagesDeliverable(clean, provider: p)
+        return try await openAIStream(p, key, system, clean, tools, onDelta)
     }
 
     // MARK: - OpenAI 兼容 SSE
 
+    /// 个别兼容网关不认 stream_options，会在建流阶段直接 400。
+    /// 这种情况（还没吐出任何增量）自动去掉该字段重试一次。
     private func openAIStream(_ p: Provider, _ key: String, _ system: String,
                               _ msgs: [ChatMessage], _ tools: [ToolSpec],
                               _ onDelta: @escaping @MainActor (String, String) -> Void) async throws -> LLMReply {
+        do {
+            return try await openAIStreamAttempt(p, key, system, msgs, tools, onDelta,
+                                                 includeUsage: true)
+        } catch let e as LLMError {
+            if case .http(let code, let body) = e, code == 400,
+               body.contains("stream_options") || body.contains("include_usage") {
+                return try await openAIStreamAttempt(p, key, system, msgs, tools, onDelta,
+                                                     includeUsage: false)
+            }
+            throw e
+        }
+    }
+
+    private func openAIStreamAttempt(_ p: Provider, _ key: String, _ system: String,
+                                     _ msgs: [ChatMessage], _ tools: [ToolSpec],
+                                     _ onDelta: @escaping @MainActor (String, String) -> Void,
+                                     includeUsage: Bool) async throws -> LLMReply {
         guard let url = LLMService.openAIEndpoint(p.baseURL) else {
             throw LLMError.badURL
         }
@@ -39,10 +61,12 @@ extension LLMService {
         var body: [String: Any] = [
             "model": p.model,
             "messages": openAIMessages(sys, msgs, provider: p, hasTools: !tools.isEmpty),
-            "stream": true,
-            // 让服务端在最后一帧带上用量
-            "stream_options": ["include_usage": true]
+            "stream": true
         ]
+        if includeUsage {
+            // 让服务端在最后一帧带上用量
+            body["stream_options"] = ["include_usage": true]
+        }
         if !tools.isEmpty {
             body["tools"] = tools.map {
                 ["type": "function",
@@ -78,6 +102,8 @@ extension LLMService {
         var buffered = "", thoughts = ""
         var lastUpdate: TimeInterval = 0
         var acc: [Int: (id: String, name: String, args: String)] = [:]
+        // 有的网关 HTTP 200 却返回一段普通 JSON 或错误体：先留证，空回复时明确报错
+        var rawData = ""
 
         for try await line in bytes.lines {
             try Task.checkCancellation()
@@ -88,14 +114,29 @@ extension LLMService {
             if payload == "[DONE]" { break }
             guard let d = payload.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
-            else { continue }
+            else {
+                if rawData.count < 400 { rawData += String(payload.prefix(400)) + "\n" }
+                continue
+            }
+
+            if let err = obj["error"] {
+                if rawData.count < 400 {
+                    rawData += String(data: (try? JSONSerialization.data(withJSONObject: err)) ?? Data(),
+                                      encoding: .utf8) ?? "error"
+                }
+            }
 
             if let u = obj["usage"] as? [String: Any] {
                 reply.usage = Self.parseOpenAIUsage(u)
             }
 
             guard let choices = obj["choices"] as? [[String: Any]],
-                  let ch = choices.first else { continue }
+                  let ch = choices.first else {
+                if rawData.isEmpty, obj["usage"] == nil, obj["error"] == nil {
+                    rawData += String(payload.prefix(400)) + "\n"
+                }
+                continue
+            }
 
             let delta = ch["delta"] as? [String: Any] ?? [:]
             if let c = delta["content"] as? String, !c.isEmpty {
@@ -121,7 +162,11 @@ extension LLMService {
                     var cur = acc[i] ?? ("", "", "")
                     if let id = tc["id"] as? String, !id.isEmpty { cur.id = id }
                     if let fn = tc["function"] as? [String: Any] {
-                        if let n = fn["name"] as? String { cur.name += n }
+                        // 有的网关每个分片都重复完整函数名：只在需要时拼接，避免出现 ai_sayai_say
+                        if let n = fn["name"] as? String, !n.isEmpty {
+                            if cur.name.isEmpty { cur.name = n }
+                            else if cur.name != n, !cur.name.hasSuffix(n) { cur.name += n }
+                        }
                         if let a = fn["arguments"] as? String { cur.args += a }
                     }
                     acc[i] = cur
@@ -136,6 +181,11 @@ extension LLMService {
             return ToolCall(id: v.id.isEmpty ? UUID().uuidString : v.id,
                             name: v.name,
                             arguments: v.args.isEmpty ? "{}" : v.args)
+        }
+        // 既没有正文也没有思考或工具调用，却收到了非 SSE 的内容：不要假装成功
+        if reply.text.isEmpty && reply.reasoning.isEmpty && reply.toolCalls.isEmpty,
+           !rawData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw LLMError.decode(String(rawData.prefix(400)))
         }
         return reply
     }

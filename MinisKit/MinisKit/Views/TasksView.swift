@@ -159,7 +159,7 @@ struct SubAgentList: View {
     private func row(_ t: SubTask) -> some View {
         HStack(spacing: 4) {
             NavigationLink {
-                SubDetail(task: t)
+                SubDetail(taskID: t.id, seed: t)
             } label: {
                 HStack(alignment: .top, spacing: 11) {
                     LumoIconTile(symbol: symbolFor(t.state),
@@ -191,11 +191,19 @@ struct SubAgentList: View {
                                 .multilineTextAlignment(.leading)
                         }
 
-                        Text("\(String(format: "%.1f", t.elapsed))s · 轮数 \(ToolRounds.label(t.maxRounds)) · \(t.allowedTools.isEmpty ? "全部工具" : "\(t.allowedTools.count) 个工具")")
+                        Text("\(String(format: "%.1f", t.elapsed))s · 轮数 \(ToolRounds.label(t.maxRounds)) · \(toolPolicy(t))")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
+
+                        if !t.toolAudit.isEmpty || !t.roundUsage.isEmpty {
+                            Text(t.auditLine)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
                     }
 
                     Image(systemName: "chevron.right")
@@ -241,9 +249,16 @@ struct SubAgentList: View {
         let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !p.isEmpty else { return }
         let raw = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        pool.submit(SubTask(title: raw.isEmpty ? "子任务" : raw, prompt: p))
+        // 最小授权：不申请工具 = 最小只读白名单；任务说明套用委派模板
+        pool.submit(SubTask.delegated(title: raw.isEmpty ? "子任务" : raw, prompt: p))
         title = ""
         prompt = ""
+    }
+
+    private func toolPolicy(_ t: SubTask) -> String {
+        let n = t.effectiveTools.count
+        if t.allowedTools.isEmpty { return "最小只读 \(n) 个工具" }
+        return "申请 \(t.allowedTools.count) → 授权 \(n)"
     }
 
     private func colorFor(_ s: SubTask.State) -> Color {
@@ -282,33 +297,54 @@ struct SubAgentList: View {
     }
 }
 
-// MARK: - 子任务详情
+// MARK: - 子任务详情（含最小授权审计清单）
 
 @MainActor
 struct SubDetail: View {
-    let task: SubTask
+    let taskID: UUID
+    let seed: SubTask
+    @StateObject private var pool = SubAgentPool.shared
+
+    /// 优先读任务池里的实时任务；任务被清理后回落到进入时的快照
+    private var task: SubTask {
+        pool.tasks.first { $0.id == taskID } ?? seed
+    }
 
     private var hasResult: Bool { !task.result.isEmpty }
+    private var toolCount: Int { task.toolAudit.count }
+    private var delivered: [String] { task.deliverables }
 
     var body: some View {
+        let t = task
         ZStack {
             LumoAuraBackground(intensity: 0.7).ignoresSafeArea()
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     LumoSummaryCard(
-                        symbol: symbolFor(task.state),
-                        colors: colorsFor(task.state),
-                        title: task.title,
-                        subtitle: "\(task.state.rawValue) · \(String(format: "%.1f", task.elapsed))s · 轮数 \(ToolRounds.label(task.maxRounds))",
-                        pill: task.state.rawValue,
+                        symbol: symbolFor(t.state),
+                        colors: colorsFor(t.state),
+                        title: t.title,
+                        subtitle: "\(t.state.rawValue) · \(String(format: "%.1f", t.elapsed))s · 轮数 \(ToolRounds.label(t.maxRounds)) · \(t.auditLine)",
+                        pill: t.state.rawValue,
                         pillIcon: "circle.fill",
-                        pillTint: colorFor(task.state)
+                        pillTint: colorFor(t.state)
                     )
+
+                    if t.state == .running || t.state == .queued {
+                        Button {
+                            pool.cancel(t.id)
+                        } label: {
+                            Label("取消任务", systemImage: "stop.circle.fill")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Color.red)
+                        }
+                        .buttonStyle(.plain)
+                    }
 
                     LumoSectionTitle(title: "任务")
                     card {
-                        Text(task.prompt.isEmpty ? "(无任务说明)" : task.prompt)
+                        Text(t.prompt.isEmpty ? "(无任务说明)" : t.prompt)
                             .font(.callout)
                             .foregroundStyle(.primary)
                             .textSelection(.enabled)
@@ -316,27 +352,71 @@ struct SubDetail: View {
 
                     LumoSectionTitle(title: "结果")
                     card {
-                        Text(hasResult ? task.result : "(暂无结果)")
+                        Text(hasResult ? t.result : "(暂无结果)")
                             .font(.system(size: 12.5, design: .monospaced))
                             .foregroundStyle(hasResult ? Color.primary : Color.secondary)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    if !task.allowedTools.isEmpty {
-                        LumoSectionTitle(title: "限定工具 · \(task.allowedTools.count)")
-                        card {
-                            Text(task.allowedTools.joined(separator: " · "))
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                    LumoSectionTitle(title: "最小授权 · \(t.effectiveTools.count) 个工具")
+                    card {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if t.effectiveTools.isEmpty {
+                                Text("没有可用工具：请求的工具与用户权限没有交集，或全部被策略禁止。不会自动扩大权限。")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text(t.effectiveTools.joined(separator: " · "))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                            }
+                            if !t.policy.isEmpty {
+                                Text(t.policy)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(t.allowedTools.isEmpty
+                                 ? "默认最小只读白名单，未申请写权限"
+                                 : "显式申请：" + t.allowedTools.joined(separator: " · "))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Text(t.canWrite ? "写入范围：仅 work/（fs_write / fs_edit）"
+                                            : "写入范围：只读，不能创建或修改文件")
+                                .font(.caption2)
+                                .foregroundStyle(t.canWrite ? Color.orange : Color.secondary)
                         }
                     }
 
-                    if !task.transcript.isEmpty {
-                        LumoSectionTitle(title: "过程 · \(task.transcript.count)")
+                    auditSection(t)
+
+                    roundSection(t)
+
+                    LumoSectionTitle(title: "审计摘要（可保存，无绝对路径）")
+                    card {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(t.auditSummary)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                UIPasteboard.general.string = t.auditSummary
+                            } label: {
+                                Label("复制摘要", systemImage: "doc.on.doc")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(LumoTheme.violet)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if !t.transcript.isEmpty {
+                        LumoSectionTitle(title: "过程 · \(t.transcript.count)")
                         VStack(spacing: 0) {
-                            ForEach(task.transcript) { m in
-                                if m.id != task.transcript.first?.id {
+                            ForEach(t.transcript) { m in
+                                if m.id != t.transcript.first?.id {
                                     LumoRowDivider(leading: 15)
                                 }
                                 transcriptRow(m)
@@ -352,6 +432,122 @@ struct SubDetail: View {
         }
         .navigationTitle(task.title)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    // MARK: 审计清单
+
+    @ViewBuilder
+    private func auditSection(_ t: SubTask) -> some View {
+        LumoSectionTitle(title: "审计清单 · 工具 \(toolCount) 次")
+        card {
+            if t.toolAudit.isEmpty {
+                Text("还没有工具调用")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(t.toolAudit.enumerated()), id: \.element.id) { idx, rec in
+                        if idx > 0 { LumoRowDivider(leading: 0) }
+                        toolRow(idx + 1, rec)
+                    }
+                }
+            }
+        }
+        if !delivered.isEmpty {
+            LumoSectionTitle(title: "交付文件 · \(delivered.count)（已核验落盘）")
+            card {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(delivered, id: \.self) { f in
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(LumoTheme.cyan)
+                            Text(f)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func toolRow(_ i: Int, _ rec: AgentToolAudit) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text("\(i). \(rec.name)")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                Text(rec.status.rawValue)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(statusColor(rec.status))
+                Text(AgentAuditKit.seconds(rec.duration))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            Text("第 \(rec.round) 轮 · \(AgentAuditKit.clock(rec.startedAt)) → \(AgentAuditKit.clock(rec.finishedAt))")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
+            if !rec.files.isEmpty {
+                Text("交付：" + rec.files.joined(separator: "、"))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(LumoTheme.cyan)
+            }
+            if !rec.note.isEmpty {
+                Text(rec.note)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(rec.status == .ok ? Color.secondary : statusColor(rec.status))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: 模型每轮 token
+
+    @ViewBuilder
+    private func roundSection(_ t: SubTask) -> some View {
+        let rounds = t.roundUsage
+        LumoSectionTitle(title: "模型用量 · \(rounds.count) 轮")
+        card {
+            if rounds.isEmpty {
+                Text("还没有模型调用记录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                let tin = rounds.reduce(0) { $0 + $1.prompt }
+                let tout = rounds.reduce(0) { $0 + $1.completion }
+                let cache = rounds.reduce(0) { $0 + $1.cached }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("合计 输入 \(tin) · 输出 \(tout) · 缓存命中 \(cache) tok")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.primary)
+                    ForEach(rounds) { r in
+                        HStack(spacing: 6) {
+                            Text("第 \(r.round) 轮")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            Text("输入 \(r.prompt) · 输出 \(r.completion) · 缓存 \(r.cached)")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func statusColor(_ s: AgentToolStatus) -> Color {
+        switch s {
+        case .ok:        return .green
+        case .failed:    return .red
+        case .denied:    return .orange
+        case .cancelled: return .gray
+        }
     }
 
     private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -430,6 +626,10 @@ struct MemoryPanel: View {
     @State private var query = ""
     @State private var draft = ""
     @State private var remembered = false
+    /// 等待用户确认删除的条目（确认对话框）
+    @State private var pendingDelete: MemoryStore.Entry?
+    /// 删除结果提示（失败时提示，不静默）
+    @State private var deleteFailed = false
 
     private var dailies: [(name: String, text: String)] {
         let k = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -504,6 +704,26 @@ struct MemoryPanel: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .onAppear { mem.reload() }
+        .confirmationDialog(
+            "删除这条记忆？",
+            isPresented: Binding(get: { pendingDelete != nil },
+                                 set: { if !$0 { pendingDelete = nil } }),
+            presenting: pendingDelete
+        ) { e in
+            Button("删除（不可恢复）", role: .destructive) {
+                let ok = mem.delete(e)
+                pendingDelete = nil
+                deleteFailed = !ok
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: { e in
+            Text("只删除这一条（\(e.scope)）：\n\(e.text)\n\n会改写对应的 .md，其它内容与相同文字的其它条目不受影响。")
+        }
+        .alert("删除失败", isPresented: $deleteFailed) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("没有改动任何内容：这一条可能已被外部修改，刷新后再试。")
+        }
     }
 
     // MARK: 显式记住一条
@@ -741,16 +961,30 @@ struct MemoryPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Button {
-                mem.toggleHidden(e)
-            } label: {
-                Label(e.isHidden ? "重新显示" : "隐藏",
-                      systemImage: e.isHidden ? "eye" : "eye.slash")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(e.isHidden ? LumoTheme.violet : Color.secondary)
-                    .fixedSize()
+            VStack(alignment: .trailing, spacing: 9) {
+                Button {
+                    mem.toggleHidden(e)
+                } label: {
+                    Label(e.isHidden ? "重新显示" : "隐藏",
+                          systemImage: e.isHidden ? "eye" : "eye.slash")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(e.isHidden ? LumoTheme.violet : Color.secondary)
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+
+                // 用户可控删除：先确认，只删这一条对应的行（MemoryStore.delete）
+                Button {
+                    pendingDelete = e
+                } label: {
+                    Label("删除", systemImage: "trash")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.red.opacity(0.85))
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("删除这条记忆")
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 12)
@@ -772,7 +1006,7 @@ struct MemoryPanel: View {
                 .foregroundStyle(LumoTheme.violet)
                 .buttonStyle(.plain)
             }
-            Text("隐藏只是标记：原 .md 记录仍然保留，但不会再出现在 memory_get 的任何检索结果里。")
+            Text("隐藏只是标记：原 .md 记录仍然保留，但不会再出现在 memory_get 的任何检索结果里。\n「删除」才会真正改写 .md：只删你点的那一条，相同文字的其它条目和用户手写的其它内容都不动。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

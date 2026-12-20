@@ -37,6 +37,9 @@ struct SettingsHubView: View {
                     navRow("externaldrive.badge.timemachine", [LumoTheme.cyan, LumoTheme.blue],
                            "备份与恢复", nil) { BackupView() }
                     rowDivider
+                    navRow("lock.shield.fill", [LumoTheme.indigo, LumoTheme.violet],
+                           "执行环境和隐私", privacySummary) { ExecutionEnvironmentView() }
+                    rowDivider
                     navRow("applewatch", [.green, LumoTheme.cyan],
                            "Apple Watch", watch.state) { WatchSettingsView() }
                 }
@@ -256,6 +259,14 @@ struct SettingsHubView: View {
 
     private var rowDivider: some View {
         LumoRowDivider(leading: 57)
+    }
+
+    /// 设置首页的副标题：按真实开关状态显示，不写死。
+    private var privacySummary: String {
+        let level = ToolAccess.labels.indices.contains(ToolAccess.level)
+            ? ToolAccess.labels[ToolAccess.level] : "标准"
+        let keep = UserDefaults.standard.bool(forKey: "pref.keepAlive")
+        return "\(level)权限 · 后台保活\(keep ? "已开" : "未开") · 权限状态"
     }
 
     private func navRow<D: View>(_ sys: String, _ colors: [Color], _ title: String,

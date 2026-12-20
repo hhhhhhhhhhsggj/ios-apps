@@ -134,6 +134,7 @@ struct PreferencesView: View {
                     .disabled(wallpaper.image == nil && wallpaper.style == "none")
                     .fullScreenCover(isPresented: $previewWallpaper) { WallpaperPreview() }
             }
+            PaletteSettings()
             Section("主题") {
                 Picker("界面主题", selection: Binding(
                     get: { themeStore.theme },
