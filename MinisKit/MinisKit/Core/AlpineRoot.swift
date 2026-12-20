@@ -482,7 +482,7 @@ enum AlpineRoot {
         hasher.update(data: data)
         let digest = hasher.finalize()
         var out = ""
-        out.reserveCapacity(digest.count * 2)
+        out.reserveCapacity(64)
         for byte in digest {
             out += String(format: "%02x", byte)
         }
