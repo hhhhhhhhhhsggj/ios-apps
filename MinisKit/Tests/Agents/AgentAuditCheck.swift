@@ -257,7 +257,7 @@ import Foundation
         // 小标题组会一直吃到下一个 "## " 之前（与 MemoryStore.parseEntries 一致），空小标题不单独成条
         let emptyHeading = "## 2026-01-01\n\n正文一\n"
         let eSlots = MemoryEdit.slots(in: emptyHeading, scope: "GLOBAL")
-        expect(eSlots.count == 1 && eSlots[0].heading.isEmpty && eSlots[0].text == "正文一",
+        expect(eSlots.count == 1 && eSlots[0].heading == "## 2026-01-01" && eSlots[0].text == "正文一",
                "空小标题不产生条目：\(eSlots.map(\.text))")
 
         // 11.3 appendGlobal 形态（旧内容 + "\n## 日期\n内容\n"）
@@ -275,12 +275,14 @@ import Foundation
         expect(sAfter == "", "删光后写空文件，实际：\(String(describing: sAfter))")
 
         // 11.5 正文含多行 / 含 "#" 但不是小标题的行
-        let multi = "## 10:00\n第一行\n# 这行不是小标题\n第三行\n\n尾巴\n"
+        let oneGroup = "## 10:00\n第一行\n# 这行不是小标题\n第三行\n\n尾巴\n"
+        expect(MemoryEdit.slots(in: oneGroup, scope: scope).count == 1, "标题组内空行不能丢正文")
+        let multi = "## 10:00\n第一行\n# 这行不是小标题\n第三行\n\n## 10:02\n尾巴\n"
         let mSlots = MemoryEdit.slots(in: multi, scope: scope)
         expect(mSlots.count == 2, "多行条目 + 尾巴：\(mSlots.map(\.text))")
         expect(mSlots[0].text == "第一行\n# 这行不是小标题\n第三行", "多行正文完整")
         let mAfter = MemoryEdit.removingEntry(id: mSlots[0].id, from: multi, scope: scope)
-        expect(mAfter == "尾巴\n", "删多行条目只留尾巴，实际：\(String(describing: mAfter))")
+        expect(mAfter == "## 10:02\n尾巴\n", "删多行条目只留尾巴，实际：\(String(describing: mAfter))")
 
         // 11.6 删除不存在的指纹后文件原样（函数返回 nil，不产生半截内容）
         expect(MemoryEdit.removingEntry(id: "2026-01-02##x#1", from: dup, scope: scope) == nil, "非法指纹返回 nil")
