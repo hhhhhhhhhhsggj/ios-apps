@@ -25,9 +25,9 @@
 #   MinisKit/ISHBuild/test-host.sh [--timeout N] [--build-timeout N]
 #                                  [--rootfs-zip PATH] [--jobs N]
 #                                  [--skip-build] [--keep] [-h]
-#     --timeout N        HostCheck 运行超时秒数（默认 300，或 $HOST_TEST_TIMEOUT）。
+#     --timeout N        HostCheck 运行超时秒数（默认 300，或 ${HOST_TEST_TIMEOUT}）。
 #                        超时 → 杀进程组、打印日志、退出码 124（明确失败）。
-#     --build-timeout N  prepare-kernel/编译阶段超时秒数（默认 2400，或 $HOST_BUILD_TIMEOUT）。
+#     --build-timeout N  prepare-kernel/编译阶段超时秒数（默认 2400，或 ${HOST_BUILD_TIMEOUT}）。
 #     --rootfs-zip PATH  默认 MinisKit/Resources/Alpine/alpine-rootfs.zip。
 #     --jobs N           传给 prepare-kernel.sh --jobs。
 #     --skip-build       复用已存在的 host 构建与 .ishbuild/host 清单。
@@ -44,6 +44,7 @@
 #   本脚本不安装任何依赖、不联网下载源码以外的内容、不提交/推送。
 # ============================================================================
 set -euo pipefail
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"          # MinisKit（project.yml 所在）
@@ -83,12 +84,12 @@ while [ $# -gt 0 ]; do
         --keep) KEEP=1; shift ;;
         --no-keep-on-fail) KEEP_ON_FAIL=0; shift ;;
         -h|--help) usage; exit 0 ;;
-        *) die "未知参数：$1（-h 查看用法）" ;;
+        *) die "未知参数：${1}（-h 查看用法）" ;;
     esac
 done
 
 for n in "$TIMEOUT" "$BUILD_TIMEOUT"; do
-    case "$n" in ''|*[!0-9]*|0) die "超时必须是正整数秒（收到：$n）" ;; esac
+    case "$n" in ''|*[!0-9]*|0) die "超时必须是正整数秒（收到：${n}）" ;; esac
 done
 
 # ---- 退出处理：失败必须明确失败 --------------------------------------------
@@ -160,7 +161,7 @@ done
 # ---- 2. 构建 host profile 内核（不触碰 iphoneos 输出） ----------------------
 if [ "$SKIP_BUILD" = 1 ]; then
     log "--skip-build：复用已有 host 构建"
-    [ -s "$MANIFEST" ] || die "--skip-build 但缺 $MANIFEST（先不带 --skip-build 跑一次）"
+    [ -s "$MANIFEST" ] || die "--skip-build 但缺 ${MANIFEST}（先不带 --skip-build 跑一次）"
 else
     WORK_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/lumo-host-build.XXXXXX")"
     BUILD_LOG="$WORK_BUILD/build.log"
@@ -178,7 +179,7 @@ else
         if [ "$build_rc" = 124 ]; then
             die "host 内核构建超时（${BUILD_TIMEOUT}s）"
         fi
-        die "host 内核构建失败（exit $build_rc，见上面的输出）"
+        die "host 内核构建失败（exit ${build_rc}，见上面的输出）"
     fi
     tail -n 20 "$BUILD_LOG"
     rm -rf "$WORK_BUILD"
@@ -186,7 +187,7 @@ else
 fi
 
 # ---- 3. 读清单、准备 rootfs 与交换目录 --------------------------------------
-[ -s "$MANIFEST" ] || die "缺 host 清单：$MANIFEST（prepare-kernel.sh --profile host stage 未完成？）"
+[ -s "$MANIFEST" ] || die "缺 host 清单：${MANIFEST}（prepare-kernel.sh --profile host stage 未完成？）"
 # shellcheck disable=SC1090
 . "$MANIFEST"
 : "${ISH_DEFINES:?清单缺 ISH_DEFINES}"
@@ -199,7 +200,7 @@ for l in libish.a libish_emu.a libfakefs.a; do
     [ -s "$ISH_LIBS_DIR/$l" ] || die "缺 host 静态库：$ISH_LIBS_DIR/$l"
 done
 
-[ -f "$ROOTFS_ZIP" ] || die "缺 rootfs zip：$ROOTFS_ZIP。请先运行 ISHBuild/prepare-rootfs.sh 生成 MinisKit/Resources/Alpine/alpine-rootfs.zip"
+[ -f "$ROOTFS_ZIP" ] || die "缺 rootfs zip：${ROOTFS_ZIP}。请先运行 ISHBuild/prepare-rootfs.sh 生成 MinisKit/Resources/Alpine/alpine-rootfs.zip"
 
 if [ -n "${ISH_HOST_TEST_DIR:-}" ]; then
     WORK="$ISH_HOST_TEST_DIR"
@@ -231,7 +232,7 @@ mkdir -p "$EXCHANGE"
 if [ -n "$(ls -A "$EXCHANGE")" ]; then
     die "交换目录非空：$EXCHANGE"
 fi
-ok "rootfs 数据目录：$ROOTFS_DATA（Alpine $RELEASE）"
+ok "rootfs 数据目录：${ROOTFS_DATA}（Alpine ${RELEASE}）"
 ok "可写交换目录：$EXCHANGE"
 
 # ---- 4. 编译宿主自测程序 ----------------------------------------------------
@@ -273,16 +274,16 @@ if [ "$compile_rc" -ne 0 ]; then
     if [ "$compile_rc" = 124 ]; then
         die "宿主自测程序编译超时（${BUILD_TIMEOUT}s）"
     fi
-    die "宿主自测程序编译/链接失败（exit $compile_rc）"
+    die "宿主自测程序编译/链接失败（exit ${compile_rc}）"
 fi
 [ -s "$BIN" ] || die "编译没有产出可执行文件：$BIN"
 ARCHS="$(xcrun lipo -archs "$BIN" 2>/dev/null || true)"
 [ "$ARCHS" = "arm64" ] || die "自测程序架构不是纯 arm64：${ARCHS:-未知}"
 PLAT="$(xcrun otool -l "$BIN" 2>/dev/null | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="platform"{print $2; exit}' || true)"
 if [ -n "$PLAT" ] && [ "$PLAT" != "1" ]; then
-    die "自测程序平台不是 macOS（LC_BUILD_VERSION.platform=$PLAT，期望 1）"
+    die "自测程序平台不是 macOS（LC_BUILD_VERSION.platform=${PLAT}，期望 1）"
 fi
-ok "自测程序已编译：$BIN（arm64 macOS）"
+ok "自测程序已编译：${BIN}（arm64 macOS）"
 
 # ---- 5. 运行（带超时） ------------------------------------------------------
 TEST_LOG="$WORK/hostcheck.log"
@@ -301,7 +302,7 @@ if [ "$test_rc" = 124 ]; then
     die "宿主自测超时（${TIMEOUT}s 内未结束，已强制终止）。日志：$TEST_LOG"
 fi
 if [ "$test_rc" -ne 0 ]; then
-    die "宿主自测失败（HostCheck 退出码 $test_rc；2=断言失败，见上面的 HOST CHECK FAILED 行）。日志：$TEST_LOG"
+    die "宿主自测失败（HostCheck 退出码 ${test_rc}；2=断言失败，见上面的 HOST CHECK FAILED 行）。日志：$TEST_LOG"
 fi
 grep -Fx 'LUMO_ALPINE_HOST_PASS' "$TEST_LOG" >/dev/null || die "HostCheck 退出码 0 但输出里没有 LUMO_ALPINE_HOST_PASS 标记，按失败处理。日志：$TEST_LOG"
 
@@ -309,7 +310,7 @@ grep -Fx 'LUMO_ALPINE_HOST_PASS' "$TEST_LOG" >/dev/null || die "HostCheck 退出
 mkdir -p "$OUT/host"
 cp "$TEST_LOG" "$OUT/host/last-hostcheck.log" 2>/dev/null || true
 
-ok "宿主自测通过（LUMO_ALPINE_HOST_PASS，profile=host，$ISH_PIN）"
+ok "宿主自测通过（LUMO_ALPINE_HOST_PASS，profile=host，${ISH_PIN}）"
 printf '  rootfs : %s\n' "$ROOTFS_DATA"
 printf '  libs   : %s\n' "$ISH_LIBS_DIR"
 printf '  log    : %s\n' "$OUT/host/last-hostcheck.log"

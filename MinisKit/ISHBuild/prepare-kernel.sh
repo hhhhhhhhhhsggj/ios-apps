@@ -58,6 +58,7 @@
 #   iphoneos profile 还需要 iphoneos SDK；host profile 需要 Apple silicon（arm64）。
 # ============================================================================
 set -euo pipefail
+export LC_ALL=C
 
 # ---- pin（不可变） ---------------------------------------------------------
 REPO="OpenMinis/ish-arm64"
@@ -107,7 +108,7 @@ while [ $# -gt 0 ]; do
         --jobs) [ $# -ge 2 ] || die "--jobs 需要一个数字"; JOBS="$2"; shift 2 ;;
         --jobs=*) JOBS="${1#--jobs=}"; shift ;;
         -h|--help) usage; exit 0 ;;
-        *) die "未知参数：$1（-h 查看用法）" ;;
+        *) die "未知参数：${1}（-h 查看用法）" ;;
     esac
 done
 
@@ -126,7 +127,7 @@ case "$PROFILE" in
         MANIFEST="$OUT/host/kernel-manifest.env"
         MACHINE_FILE_NAME="macos-arm64-native.txt"
         ;;
-    *) die "--profile 只能是 iphoneos 或 host（收到：$PROFILE）" ;;
+    *) die "--profile 只能是 iphoneos 或 host（收到：${PROFILE}）" ;;
 esac
 INC="$INCLUDE_ROOT/ish"
 MACHINE_FILE="$OUT/$MACHINE_FILE_NAME"
@@ -215,13 +216,13 @@ do_prepare() {
     got="$(sha256_of "$TARBALL")"
     if [ "$got" != "$TARBALL_SHA256" ]; then
         rm -f "$TARBALL"
-        die "tarball SHA-256 不匹配：期望 $TARBALL_SHA256，实际 $got（已删除，请重试）"
+        die "tarball SHA-256 不匹配：期望 ${TARBALL_SHA256}，实际 ${got}（已删除，请重试）"
     fi
     ok "tarball SHA-256 = $got"
 
     # 源码树已在位且 pin 一致 → 不重复解包（避免删掉另一 profile 正在用的源码树）
     if [ -f "$SRC/meson.build" ] && [ -f "$PIN_MARKER" ] && [ "$(cat "$PIN_MARKER")" = "$PIN" ]; then
-        ok "源码树已在位（$PIN），跳过解包"
+        ok "源码树已在位（${PIN}），跳过解包"
         return 0
     fi
 
@@ -240,7 +241,7 @@ do_prepare() {
     [ -d "$tmp/$top" ] || { rm -rf "$tmp"; die "tarball 顶层不是目录：$top"; }
 
     # 顶层目录名必须是 ish-arm64-<pin>，防止拿到别的提交
-    [ "$top" = "ish-arm64-$PIN" ] || { rm -rf "$tmp"; die "顶层目录 '$top' 与 pin 不符（期望 ish-arm64-$PIN）"; }
+    [ "$top" = "ish-arm64-$PIN" ] || { rm -rf "$tmp"; die "顶层目录 '$top' 与 pin 不符（期望 ish-arm64-${PIN}）"; }
 
     rm -rf "$SRC"
     mv "$tmp/$top" "$SRC"
@@ -255,9 +256,9 @@ do_prepare() {
              fs/fake-rebuild.c fs/fake-migrate.c fs/xnet.c kernel/freeze_watch.h kernel/mm.h \
              asbestos/asbestos.c asbestos/guest-arm64/jit.c asbestos/guest-arm64/jit.h \
              asbestos/offsets.c platform/darwin.c tools/ptraceomatic-config.h; do
-        [ -f "$SRC/$f" ] || die "源码缺文件：$f（pin 不对或 tarball 不完整）"
+        [ -f "$SRC/$f" ] || die "源码缺文件：${f}（pin 不对或 tarball 不完整）"
     done
-    ok "源码已解包：$SRC（$PIN）"
+    ok "源码已解包：${SRC}（${PIN}）"
 }
 
 # ---------------------------------------------------------------------------
@@ -312,14 +313,14 @@ resolve_vdso_toolchain() {
     local cc lld_dir
     cc="$(find_vdso_clang)" || die "找不到带 lld 的 LLVM clang（VDSO 必须用 aarch64-linux-gnu 交叉编译）。请：brew install llvm lld"
     case "$("$cc" --version 2>/dev/null || true)" in
-        *"Apple clang"*) die "VDSO 不能用 Apple clang（$cc）：需要 Homebrew LLVM clang + ld.lld" ;;
+        *"Apple clang"*) die "VDSO 不能用 Apple clang（${cc}）：需要 Homebrew LLVM clang + ld.lld" ;;
     esac
     VDSO_CC="$cc"
     VDSO_BIN_DIR="$(dirname "$cc")"
     lld_dir="$(find_ld_lld || true)"
     [ -n "$lld_dir" ] || die "找不到 ld.lld（VDSO 链接器）。请：brew install lld llvm"
     export PATH="$VDSO_BIN_DIR:$lld_dir:$PATH"    # ld.lld 与 VDSO 的 'clang' 都命中 LLVM
-    log "VDSO 交叉编译器：$VDSO_CC（ld.lld: $lld_dir/ld.lld）"
+    log "VDSO 交叉编译器：${VDSO_CC}（ld.lld: $lld_dir/ld.lld）"
 }
 
 check_vdso_elf() { # <file> <label>
@@ -334,21 +335,21 @@ check_vdso_elf() { # <file> <label>
     #   [16..17] e_type    = 0x0003（ET_DYN）
     #   [18..19] e_machine = 0x00b7（EM_AARCH64）
     ident="$(hex_at "$f" 0 4)"
-    [ "$ident" = "7f454c46" ] || die "$label 不是 ELF（magic=$ident）：$f"
+    [ "$ident" = "7f454c46" ] || die "$label 不是 ELF（magic=${ident}）：$f"
     class="$(hex_at "$f" 4 1)"
-    [ "$class" = "02" ] || die "$label 不是 64 位 ELF（EI_CLASS=$class）：$f"
+    [ "$class" = "02" ] || die "$label 不是 64 位 ELF（EI_CLASS=${class}）：$f"
     data="$(hex_at "$f" 5 1)"
-    [ "$data" = "01" ] || die "$label 不是小端 ELF（EI_DATA=$data）：$f"
+    [ "$data" = "01" ] || die "$label 不是小端 ELF（EI_DATA=${data}）：$f"
     type="$(hex_at "$f" 16 2)"
-    [ "$type" = "0300" ] || die "$label 不是共享对象 ET_DYN（e_type=0x$type，期望 0x0003）：$f"
+    [ "$type" = "0300" ] || die "$label 不是共享对象 ET_DYN（e_type=0x${type}，期望 0x0003）：$f"
     mach="$(hex_at "$f" 18 2)"
-    [ "$mach" = "b700" ] || die "$label 不是 aarch64 ELF（e_machine=0x$mach，期望 0xb7）：$f"
+    [ "$mach" = "b700" ] || die "$label 不是 aarch64 ELF（e_machine=0x${mach}，期望 0xb7）：$f"
     # 上限：VDSO_PAGES（tools/ptraceomatic-config.h）* 4096；kernel/vdso.c 用
     # .incbin + .skip 填充到该大小，超了汇编直接失败。
     [ -f "$SRC/tools/ptraceomatic-config.h" ] || die "缺 $SRC/tools/ptraceomatic-config.h（VDSO_PAGES 来源）"
     pages="$(sed -n 's/^#define VDSO_PAGES \([0-9][0-9]*\).*/\1/p' "$SRC/tools/ptraceomatic-config.h" | head -1)"
     [ -n "$pages" ] || die "tools/ptraceomatic-config.h 里没有 #define VDSO_PAGES"
-    [ "$size" -le $((pages * 4096)) ] || die "$label（$size 字节）超过 VDSO_PAGES*4096=$((pages * 4096))"
+    [ "$size" -le $((pages * 4096)) ] || die "${label}（$size 字节）超过 VDSO_PAGES*4096=$((pages * 4096))"
     ok "$label 有效：$size 字节，ELF64/LSB/ET_DYN/EM_AARCH64（aarch64-linux-gnu）"
 }
 
@@ -399,7 +400,7 @@ EOF
 # 校验 meson 真正生成的编译命令行：编译器 / 目标平台 / 宏（版本无关的实测）
 verify_compile_commands() {
     local cc_path="$1" sdk="$2" compdb="$BUILD/compile_commands.json"
-    [ -s "$compdb" ] || die "meson 没有生成 $compdb（无法实测编译参数）；请确认 meson 版本（>=1.x）"
+    [ -s "$compdb" ] || die "meson 没有生成 ${compdb}（无法实测编译参数）；请确认 meson 版本（>=1.x）"
     python3 - "$compdb" "$cc_path" "$sdk" "$PROFILE" "$IOS_MIN_VERSION" "${REQUIRED_LIB_MACROS[@]}" <<'PY' \
         || die "compile_commands.json 校验失败：实际编译参数与预期不符（见上面的输出）"
 import json, os, shlex, sys
@@ -494,7 +495,7 @@ do_build() {
     apple_cc="$(apple_clang "$sdkname")"
     apple_ar="$(apple_tool ar)"
     apple_strip="$(apple_tool strip)"
-    log "C 编译器：$apple_cc（$sdkname，sdk=$sdk）"
+    log "C 编译器：${apple_cc}（${sdkname}，sdk=${sdk}）"
 
     # VDSO 先真实链接一次：链接器/链接脚本/大小问题在 meson setup 前暴露
     probe_vdso_link "$VDSO_CC" "$OUT/.vdso-probe.elf" \
@@ -538,7 +539,7 @@ do_build() {
             ( cd "$SRC" && meson setup "$BUILD" "${setup_args[@]}" ) || die "meson setup 失败"
         fi
     else
-        log "meson setup $BUILD（$PROFILE）"
+        log "meson setup ${BUILD}（${PROFILE}）"
         ( cd "$SRC" && meson setup "$BUILD" "${setup_args[@]}" ) || die "meson setup 失败"
     fi
 
@@ -552,7 +553,7 @@ do_build() {
     log "ninja libish.a libish_emu.a libfakefs.a"
     ninja -C "$BUILD" ${JOBS:+-j "$JOBS"} libish.a libish_emu.a libfakefs.a \
         || die "iSH 库编译失败"
-    ok "三个静态库编译完成（$PROFILE）→ $BUILD"
+    ok "三个静态库编译完成（${PROFILE}）→ $BUILD"
 }
 
 # ---------------------------------------------------------------------------
@@ -593,7 +594,7 @@ copy_headers() {
              tools/ptraceomatic-config.h; do
         [ -f "$INC/$h" ] || die "include 输出缺 $h"
     done
-    ok "头文件已输出：$INC（保留源码树相对布局）"
+    ok "头文件已输出：${INC}（保留源码树相对布局）"
 }
 
 do_stage() {
@@ -684,19 +685,19 @@ check_archive_platform() { # <archive> <期望 platform 数字> <lib 名>
     member="$(xcrun ar t "$lib" 2>/dev/null | sed -n '1p' || true)"
     if [ -z "$member" ] || ! xcrun ar p "$lib" "$member" > "$tmp/obj.o" 2>/dev/null || [ ! -s "$tmp/obj.o" ]; then
         rm -rf "$tmp"
-        warn "$name：无法抽取成员做平台校验（跳过；lipo/符号校验仍然有效）"
+        warn "${name}：无法抽取成员做平台校验（跳过；lipo/符号校验仍然有效）"
         return 0
     fi
     plat="$(xcrun otool -l "$tmp/obj.o" 2>/dev/null | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="platform"{print $2; exit}' || true)"
     rm -rf "$tmp"
     if [ -z "$plat" ]; then
-        warn "$name：目标文件没有 LC_BUILD_VERSION（跳过平台校验）"
+        warn "${name}：目标文件没有 LC_BUILD_VERSION（跳过平台校验）"
         return 0
     fi
     if [ "$plat" != "$want" ]; then
-        die "$name 平台不符：LC_BUILD_VERSION.platform=$plat，期望 $want（1=MACOS 2=IOS 7=IOSSIMULATOR）。$lib"
+        die "$name 平台不符：LC_BUILD_VERSION.platform=${plat}，期望 ${want}（1=MACOS 2=IOS 7=IOSSIMULATOR）。$lib"
     fi
-    ok "$name 平台正确（LC_BUILD_VERSION.platform=$plat）"
+    ok "$name 平台正确（LC_BUILD_VERSION.platform=${plat}）"
 }
 
 do_verify() {
@@ -771,7 +772,7 @@ do_verify() {
     done
     ok "include 完整：$INC"
     [ -s "$MANIFEST" ] || die "缺 manifest：$MANIFEST"
-    ok "verify 全部通过（$PROFILE）"
+    ok "verify 全部通过（${PROFILE}）"
 }
 
 # ---- clean / dispatch ------------------------------------------------------
@@ -791,7 +792,7 @@ case "$ACTION" in
         do_stage
         do_verify
         printf '\n'
-        ok "iSH ARM64 内核构建与校验全部通过（profile=$PROFILE，${REPO}@${PIN}）"
+        ok "iSH ARM64 内核构建与校验全部通过（profile=${PROFILE}，${REPO}@${PIN}）"
         printf '  libs     : %s\n' "$LIBS"
         printf '  include  : %s\n' "$INC"
         printf '  manifest : %s\n' "$MANIFEST"
