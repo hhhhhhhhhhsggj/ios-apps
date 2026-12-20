@@ -510,6 +510,8 @@ struct CodeAgentView: View {
 
     private var composer: some View {
         VStack(spacing: 0) {
+            // AI 终端小窗：贴在命令输入上方，compact 单行，离开页面自动隐藏
+            TerminalPeek(isActive: visible, compact: true)
             Rectangle().fill(CodeTheme.dim.opacity(0.16)).frame(height: 1)
             if let p = pending {
                 pendingEditor(p)

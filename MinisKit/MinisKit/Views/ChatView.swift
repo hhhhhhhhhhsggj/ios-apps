@@ -427,7 +427,7 @@ final class ChatEngine: ObservableObject {
                     st.savePoint(current)
                     st.statusText = current.pending.map(ToolGuide.title).joined(separator: "、")
                     await RunScope.$id.withValue(ledgerID) {
-                    _ = await ToolBatch.run(group, specs: specs) { _, result in
+                    _ = await ToolBatch.run(group, specs: specs, owner: messageID) { _, result in
                         guard self.runID == token, destination == st.currentID, !Task.isCancelled,
                               st.messages.indices.contains(idx), st.messages[idx].id == messageID,
                               let key = result.toolCallID, let rank = order.firstIndex(of: key),
@@ -509,6 +509,10 @@ struct ChatView: View {
     @State private var showToolCatalog = false
     @State private var manualMessage = false
     @State private var memoryNotice = ""
+    /// 对话页是否在前台：离开时 AI 终端小窗隐藏并停止跟随，避免串台
+    @State private var peekActive = true
+    /// 与 TerminalPeek 共用同一个偏好键：菜单里可以关掉并重新打开小窗
+    @AppStorage("peek.enabled") private var peekEnabled = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -627,6 +631,8 @@ struct ChatView: View {
         .clipped()
         VStack(spacing: 0) {
             if !focused || verticalClass != .compact { RunProgressStrip() }
+            // AI 终端小窗：贴在输入框上方，随输入栏一起被键盘顶起（不覆盖、不挤掉键盘）
+            TerminalPeek(isActive: peekActive)
             inputBar
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -740,6 +746,12 @@ struct ChatView: View {
                     } label: {
                         Label("工具箱", systemImage: "square.grid.2x2.fill")
                     }
+                    // AI 终端小窗的入口：关掉后随时从这里或输入框上方的小胶囊重新打开
+                    Button {
+                        peekEnabled.toggle()
+                    } label: {
+                        Label(peekEnabled ? "关闭 AI 终端小窗" : "打开 AI 终端小窗", systemImage: "terminal")
+                    }
                     if !st.messages.isEmpty {
                         Text("已保存 \(st.messages.count) 条")
                             .font(.caption2)
@@ -791,7 +803,8 @@ struct ChatView: View {
         .sheet(isPresented: $showModels) {
             ModelPickerSheet().environmentObject(st)
         }
-        .onAppear { receiveAttachments() }
+        .onAppear { peekActive = true; receiveAttachments() }
+        .onDisappear { peekActive = false }
         .onChange(of: st.incomingFileText) { _, _ in receiveAttachments() }
         .onChange(of: st.incomingImage) { _, _ in receiveAttachments() }
         .alert("编辑这条消息", isPresented: Binding(

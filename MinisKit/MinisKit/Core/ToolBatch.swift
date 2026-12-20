@@ -45,17 +45,28 @@ enum ToolBatch {
 
     /// 执行一组工具调用。
     ///
+    /// - `owner`：发起这批调用的 assistant 消息 ID。它和每次调用的 `call.id` 一起组成
+    ///   `LiveTraceScope.key(owner, call.id)`，通过 TaskLocal `LiveTraceScope.$key` 传下去，
+    ///   工具实现（iSH Linux、Python…）读取后把真实输出实时追加到 `TerminalFeed`，
+    ///   小窗据此跟随真实命令；调用结束立即释放这条实时尾巴。
     /// - `onResult` 每完成一个子结果就回调一次，携带**原始 group 里的下标**与结果消息（用于边跑边展示）。
     /// - 返回值仍然是原始顺序，与回调顺序无关。
     /// - 失败会先分类：只有「临时网络 / 超时 / 限流」且工具属于幂等公开只读查询时，才退避重试最多
     ///   `ToolFailure.maxRetries` 次；任务被取消（用户停止）立即停止；权限/参数/无匹配不重试，只附建议。
     ///   原始报错文本永远保留在最前面。
-    static func run(_ group: [ToolCall], specs: [ToolSpec],
+    static func run(_ group: [ToolCall], specs: [ToolSpec], owner: UUID = UUID(),
                     onResult: (@MainActor (Int, ChatMessage) -> Void)? = nil) async -> [ChatMessage] {
         await withTaskGroup(of: (Int, ChatMessage).self) { tasks in
             for (i, call) in group.enumerated() {
+                let key = LiveTraceScope.key(owner, call.id)
                 tasks.addTask {
-                    let message = await perform(call, specs: specs)
+                    // 每次调用都从干净的一条开始（恢复运行可能复用同一个键）
+                    await MainActor.run { TerminalFeed.shared.finish(key) }
+                    let message = await LiveTraceScope.$key.withValue(key) {
+                        await perform(call, specs: specs)
+                    }
+                    // 调用结束（无论成功、失败还是被取消）：释放这条实时尾巴，小窗只显示已落库的结果
+                    await MainActor.run { TerminalFeed.shared.finish(key) }
                     return (i, message)
                 }
             }

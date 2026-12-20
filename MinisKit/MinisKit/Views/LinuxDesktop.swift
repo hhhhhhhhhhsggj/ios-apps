@@ -166,6 +166,8 @@ struct LinuxDesktop: View {
             modeBar(m)
             Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.6)
             pane(m)
+            // AI 终端小窗：只在 AI 对话模式露出，跟随当前会话的真实命令；命令/代码模式不显示
+            TerminalPeek(isActive: mode == .chat, compact: true)
             inputBar(m)
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
