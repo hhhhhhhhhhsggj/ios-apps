@@ -479,6 +479,19 @@ PY
 # ---------------------------------------------------------------------------
 do_build() {
     require_tools
+    # Upstream gen.c emits an extra operand for UXTB/UXTH/REV32. Bind to math.S,
+    # not the duplicate legacy helpers in bits.S. Only alter the pinned build tree.
+    python3 - "$SRC/asbestos/guest-arm64/gadgets-aarch64" <<'PY'
+from pathlib import Path
+import sys
+base=Path(sys.argv[1]); path=base/'bits.S'; source=path.read_text()
+for op in ('sxtw','uxtb','uxth','rev32'):
+    old='.gadget '+op+'\n'; new='.gadget lumo_unused_'+op+'\n'
+    assert (base/'math.S').read_text().count(old)==1, op
+    assert source.count(old)+source.count(new)==1, op
+    source=source.replace(old,new)
+path.write_text(source)
+PY
     [ -f "$SRC/meson.build" ] || die "先运行 prepare（$SRC 不存在）"
     mkdir -p "$BUILD"
 
