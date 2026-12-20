@@ -1,4 +1,5 @@
 #pragma once
+#include "LumoGGUF.h"
 #include <stdint.h>
 #include <stddef.h>
 // Only these declarations cross into Swift. Guest kernel headers stay private.

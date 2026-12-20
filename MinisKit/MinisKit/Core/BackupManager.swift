@@ -136,7 +136,8 @@ enum BackupManager {
         if keyCount > 0 { msgs.append("\(keyCount) 个密钥") }
 
         if let prefs = dump["prefs"] as? [String: Any] {
-            for (k, v) in prefs { ud.set(v, forKey: k) }
+            let presentation: Set<String> = ["pref.theme", "pref.chatFont", "pref.streaming", "pref.ctxTokens", "pref.liveStyle", "pref.wallpaperOn", "pref.appearance"]
+            for (k, v) in prefs where presentation.contains(k) { ud.set(v, forKey:k) }
         }
 
         for (k, keyName) in [

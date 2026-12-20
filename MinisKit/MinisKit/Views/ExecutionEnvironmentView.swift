@@ -180,7 +180,7 @@ struct ExecutionEnvironmentView: View {
             VStack(alignment: .leading, spacing: 12) {
                 bullet("会被挂起", "对话、工具循环和脚本都只在这台 iPhone 上跑。iOS 会在 App 切到后台后很快挂起进程：没有服务器替你继续，也没有真正的后台常驻任务。")
                 bullet("切后台的缓冲", "进入后台时最多再申请约 30 秒给正在进行的请求收尾；超时就会中断，回到前台后从本地记录接着来。")
-                bullet("后台保活（可选）", "设置里的「后台保活」用静音音频让进程不被立刻挂起，代价约每小时 2–5% 电量，仍然可能被系统回收，不是保证。当前：\(keepAlive ? "已开启" : "未开启")。")
+                bullet("后台保护（可选）", "设置首页 → 后台保护。可单独开启音频或低精度定位；iOS 仍可能暂停应用。")
                 bullet("系统定时", "App 的 BGTaskScheduler 只用于证书续签，不会定时跑对话或执行脚本；刷新时机由系统决定。")
                 bullet("到点提醒的正确做法", "要「几点提醒我 / 加日程」，让模型调用 reminder_add、calendar_add、notify：它们写进系统「提醒事项」「日历」并安排本地通知，到点由 iOS 弹出，App 没开也生效。countdown 只做日期换算，不会在后台计时。写入前系统会弹出对应权限（日历 / 提醒 / 通知）请求；拒绝后工具会明确返回未获权限。")
             }
@@ -327,7 +327,7 @@ struct ExecutionEnvironmentView: View {
             AccessRow(title: "通知", note: "notify 安排本地通知到点弹出", state: notice),
             AccessRow(title: "相机", note: "拍照后作为图片附件发给模型", state: camera),
             AccessRow(title: "相册", note: "从相册选截图 / 照片当附件", state: photos),
-            AccessRow(title: "定位", note: "location 获取当前位置（其余场景不用）", state: loc),
+            AccessRow(title: "定位", note: "位置工具，或用户开启后台保护时的低精度更新", state: loc),
             AccessRow(title: "麦克风", note: "语音输入录音", state: mic),
             AccessRow(title: "语音识别", note: "把语音转成文字", state: speech)
         ]

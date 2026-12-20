@@ -22,7 +22,7 @@ actor ToolRunner {
                  parameters: ["name": ["type": "string", "description": "scripts/ 中的文件名，例如 hello.py"],
                               "args": ["type": "string", "description": "可传带空格的参数，用双引号包裹"],
                               "stdin": ["type": "string", "description": "标准输入，按行传入"]]),
-        ToolSpec(name:"linux_exec", description:"在应用内 iSH ARM64 运行 Alpine /bin/sh -c。共享目录 /work 对应原生 work/Alpine，不是整个工作区。需要完全权限及用户逐次确认；Linux 修改不会自动快照；无交互，命令超时会被中断。",
+        ToolSpec(name:"linux_exec", description:"在应用内 iSH ARM64 运行 Alpine /bin/sh -c。共享目录 /work 对应原生 work/Alpine，不是整个工作区。仅限完全权限主任务，已授权时直接执行；Linux 修改不会自动快照；无交互，命令超时会被中断。",
                  parameters:["command":["type":"string","description":"非交互 ash 命令"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
         ToolSpec(name: "console_exec",
                  description: "在真实工作区 work/ 执行内置命令（不是系统 Bash）：\(ConsoleDocs.builtinCommands.joined(separator: " "))。支持简单管道与 >、>>；不支持 &&、分号、命令替换。每次一条，help 查用法，selftest 自检。",
@@ -227,6 +227,7 @@ actor ToolRunner {
         all += utilSpecs
         all += extraSpecs
         all += MiniUtilities.specs
+        all += PairingTools.specs
         all += PublicProjects.specs
         all += DSHWebBridge.specs
         all += dshSpecs
@@ -350,6 +351,9 @@ actor ToolRunner {
         // MiniUtilities 扩展工具优先于内置小工具
         if let result = await MiniUtilities.run(name, args) { return result }
 
+        // 配对文件 / 调试权限工具（AI 也可调用）
+        if let result = await PairingTools.run(name, args) { return result }
+
         // 本地小工具优先
         if let r = await runExtra(name, args) { return r }
         if let r = await runUtil(name, args) { return r }
@@ -357,10 +361,6 @@ actor ToolRunner {
         switch name {
         case "linux_exec":
             guard RunScope.child == nil, let command = args["command"] as? String, !command.isEmpty, command.utf8.count <= 4096, !command.utf8.contains(0) else { return "error: 只支持主任务执行 1–4096 字节的命令" }
-            if RunScope.id != nil {
-                let response = await AskBus.shared.ask(AskBus.Question(prompt: "允许执行 Alpine 命令？可联网、修改 Linux 环境和 work/Alpine 中的文件，不会自动快照。\n\n" + command, options: ["允许这一次", "取消"], allowOther:false))
-                guard response == "允许这一次" else { return "error: 用户未授权 Linux 命令" }
-            }
             guard !Task.isCancelled, ToolAccess.level == 2 else { return "error: 已取消或权限已改变" }
             return await AlpineSession.shared.run(command,timeout: min(300,max(1,args["timeout"] as? Int ?? 60)))
         case "console_exec":

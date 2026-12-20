@@ -20,6 +20,7 @@ enum ToolAccess {
             return 1
         }
         if name == "clipboard" { return args["action"] as? String == "write" ? 1 : 0 }
+        if name == "pairing_debug" { return args["action"] as? String == "forget" ? 1 : 0 }
         if name == "http_request" { return ["GET", "HEAD"].contains((args["method"] as? String ?? "GET").uppercased()) ? 0 : 1 }
         switch name {
         case "github_search", "github_file", "github_project", "dsh_web_list", "dsh_web_status", "fs_list", "fs_read", "fs_search", "fs_tree", "fs_stat", "fs_read_many", "url_inspect", "text_find_replace", "tool_list", "browser_text", "device_info", "web_search", "web_read", "web_to_markdown", "weather", "location", "ocr", "image_info", "csv_preview", "subagent_list", "subagent_wait", "plugin_list", "skill_read", "skill_list", "memory_get", "memo_find", "todo_list", "calendar_list", "reminder_list", "deepseek_balance", "date_calc", "currency", "password_gen", "unit_convert", "split_bill", "text_stats", "json_tool", "hash_text", "base64_tool", "regex_find", "diff_text", "timestamp_tool", "random_pick", "text_transform", "ask_user": return 0

@@ -17,6 +17,8 @@ struct SignedApp: Identifiable, Codable, Equatable {
     var installed: Bool = false
     var lastError: String?
     var lastAttempt: Date?
+    /// 应用是否需要调试权限连接（Windows 的 Topics）
+    var topics: [String] = []
 
     /// 距过期还有多少秒
     var remaining: TimeInterval { expiresAt.timeIntervalSinceNow }
@@ -135,7 +137,7 @@ enum SideloadError: LocalizedError {
 extension SignedApp {
     enum CodingKeys: String, CodingKey {
         case id, name, bundleID, version, ipaPath, iconFile
-        case signedAt, expiresAt, autoRenew, installed, lastError, lastAttempt
+        case signedAt, expiresAt, autoRenew, installed, lastError, lastAttempt, topics
     }
 
     init(from decoder: Decoder) throws {
@@ -152,6 +154,7 @@ extension SignedApp {
         installed = try c.decodeIfPresent(Bool.self, forKey: .installed) ?? true
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         lastAttempt = try c.decodeIfPresent(Date.self, forKey: .lastAttempt)
+        topics = try c.decodeIfPresent([String].self, forKey: .topics) ?? []
     }
 
     func encode(to encoder: Encoder) throws {
@@ -168,5 +171,6 @@ extension SignedApp {
         try c.encode(installed, forKey: .installed)
         try c.encodeIfPresent(lastError, forKey: .lastError)
         try c.encodeIfPresent(lastAttempt, forKey: .lastAttempt)
+        try c.encode(topics, forKey: .topics)
     }
 }

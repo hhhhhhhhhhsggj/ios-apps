@@ -13,12 +13,7 @@ struct MinisKitApp: App {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             PhoneWatchBridge.shared.activate()
         }
-        let on = UserDefaults.standard.object(forKey: "pref.keepAlive") as? Bool ?? false
-        if on {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                KeepAlive.shared.start()
-            }
-        }
+        Task { @MainActor in BackgroundProtection.shared.configure() }
     }
 
     var body: some Scene {
@@ -31,6 +26,7 @@ struct MinisKitApp: App {
                 .tint(.accentColor)
                 .onChange(of: phase) { _, p in
                     if p == .active {
+                        BackgroundProtection.shared.activate(true)
                         Task { await RenewalScheduler.checkOnForeground() }
                     } else if p == .background {
                         RenewalScheduler.scheduleNext()
@@ -38,7 +34,8 @@ struct MinisKitApp: App {
                         AppState.shared.saveConversations()
                         AppState.shared.saveMessages()
                         CodeSessionStore.shared.flush()
-                        KeepAlive.shared.extendOnBackground()
+                        BackgroundProtection.shared.activate(false)
+                        if BackgroundProtection.shared.work { KeepAlive.shared.extendOnBackground() }
                     }
                 }
                 .onOpenURL { handleIncoming($0) }
@@ -97,6 +94,15 @@ struct MinisKitApp: App {
             } catch {
                 store.log(.error, error.localizedDescription)
             }
+
+        case "plist":
+            // 兼容 jitterbugpair / idevicepair 生成的配对 plist；不是配对文件时继续按普通文件处理
+            if let data = try? Data(contentsOf: url),
+               let rec = try? PairingStore.shared.importPairing(data: data, suggestedName: url.lastPathComponent) {
+                store.log(.success, "已导入配对文件 \(rec.identifier) · \(rec.format)")
+                return
+            }
+            fallthrough
 
         default:
             // 普通文件：放进对话输入框当附件，并复制一份到 work/

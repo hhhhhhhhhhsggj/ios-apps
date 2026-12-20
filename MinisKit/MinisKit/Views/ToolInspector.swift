@@ -56,7 +56,7 @@ struct ToolInspector: View {
                     Text("此工具需要对话中的系统弹窗或消息通道，请在对话里调用。")
                 } else {
                     Button {
-                        if needed > 0 || spec.name == "deepseek_balance" { confirm = true } else { run() }
+                        if (needed > 0 && spec.name != "linux_exec") || spec.name == "deepseek_balance" { confirm = true } else { run() }
                     } label: {
                         if running { ProgressView() } else { Label("运行工具", systemImage: "play.fill") }
                     }.disabled(running || needed > level)

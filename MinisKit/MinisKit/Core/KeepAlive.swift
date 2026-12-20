@@ -33,7 +33,7 @@ final class KeepAlive {
             p.numberOfLoops = -1          // 无限循环
             p.volume = 0                  // 完全静音
             p.prepareToPlay()
-            p.play()
+            guard p.play() else { try? session.setActive(false); return }
             player = p
             running = true
             Console.shared.append(.output, "[保活] 已启用（静音音频）")
@@ -69,7 +69,7 @@ final class KeepAlive {
 
     /// 生成 1 秒 16-bit 单声道静音 WAV
     private static func silentWav(seconds: Double = 1.0,
-                                  sampleRate: UInt32 = 44100) -> Data? {
+                                  sampleRate: UInt32 = 8000) -> Data? {
         let frames = UInt32(Double(sampleRate) * seconds)
         let dataSize = frames * 2
         var d = Data(capacity: Int(44 + dataSize))

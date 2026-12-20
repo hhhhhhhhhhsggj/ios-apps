@@ -57,6 +57,8 @@ workflows:
           /tmp/lumo-agent
           xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/PluginRevision.swift MinisKit/Core/PluginHygiene.swift MinisKit/Core/PluginAudit.swift Tests/Plugins/PluginRevisionAuditCheck.swift -o /tmp/lumo-plugin
           /tmp/lumo-plugin
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Pairing/PairingModels.swift MinisKit/Pairing/PairingHash.swift Tests/Pairing/PairingCheck.swift -o /tmp/lumo-pairing
+          /tmp/lumo-pairing
 
       - name: Fetch custom font
         script: |
@@ -89,6 +91,12 @@ workflows:
           du -sh MinisKit/Resources/NodeMobile/NodeMobile.xcframework
           ls MinisKit/Resources/NodeMobile/NodeMobile.xcframework
 
+      - name: Prepare pinned local model runtime
+        script: |
+          set -eu
+          cd MinisKit
+          bash LLMBuild/prepare-llama.sh
+          bash LLMBuild/prepare-llama.sh --check
       - name: Generate Xcode project
         script: |
           cd MinisKit
