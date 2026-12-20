@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>DSH Runtime</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;background:#0b0d10;color:#d7dbe0;
+       font:13px -apple-system,BlinkMacSystemFont,sans-serif}
+  #bar{position:sticky;top:0;display:flex;align-items:center;gap:8px;
+       padding:10px 12px;background:#12151a;border-bottom:1px solid #1e232b;
+       font-size:12px}
+  #dot{width:7px;height:7px;border-radius:50%;background:#f59e0b}
+  #dot.ok{background:#4ade80}
+  #dot.bad{background:#f87171}
+  #log{padding:12px;font-family:ui-monospace,Menlo,monospace;
+       font-size:11.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word}
+  .ok{color:#4ade80}.bad{color:#f87171}.dim{color:#6b7280}
+  #stage{padding:12px}
+  #stage:empty{display:none}
+</style>
+</head>
+<body>
+<div id="bar"><span id="dot"></span><span id="state">正在准备运行时…</span></div>
+<div id="stage"></div>
+<pre id="log"></pre>
+
+<!-- 本地 React + UI 原语替身，完全不联网 -->
+<script src="react.js"></script>
+<script src="react-dom.js"></script>
+<script src="primitives.js"></script>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+const stage = $('stage');
+const dot = $('dot');
+const stateEl = $('state');
+
+const log = (s, cls) => {
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.textContent = s + '\n';
+  logEl.appendChild(span);
+  window.scrollTo(0, document.body.scrollHeight);
+};
+const post = (o) => {
+  try { window.webkit.messageHandlers.dsh.postMessage(o); } catch (e) {}
+};
+
+let reg = null;
+window.__ModuleLoader__ = { load: (m) => { reg = m; } };
+
+const deps = {};
+
+function boot() {
+  if (!window.React || !window.ReactDOM) {
+    dot.className = 'bad';
+    stateEl.textContent = '运行时缺失';
+    log('✗ React 没加载成功', 'bad');
+    post({ type: 'error', text: 'react missing' });
+    return false;
+  }
+  deps.react = window.React;
+  deps['react-dom'] = window.ReactDOM;
+  deps['react-dom/client'] = window.ReactDOM;
+  deps['@deepseek-ai/dsh-client-ui-primitives'] = window.DSHPrimitives || {};
+
+  dot.className = 'ok';
+  stateEl.textContent = '运行时就绪';
+  log('✓ react ' + (deps.react.version || '?'), 'ok');
+  log('✓ primitives 导出 ' + Object.keys(deps['@deepseek-ai/dsh-client-ui-primitives'] || {}).length + ' 项', 'ok');
+  post({ type: 'ready' });
+  return true;
+}
+
+window.DSH = {
+  ready: false,
+
+  init() {
+    this.ready = boot();
+    return this.ready;
+  },
+
+  load(id, src) {
+    reg = null;
+    try {
+      (0, eval)(src);
+    } catch (e) {
+      log('✗ ' + id + ' 语法错误: ' + e.message, 'bad');
+      return JSON.stringify({ ok: false, error: 'eval: ' + e.message });
+    }
+    if (!reg) {
+      return JSON.stringify({ ok: false, error: '没有调用 __ModuleLoader__.load' });
+    }
+
+    const requireShim = (n) => {
+      if (deps[n]) return deps[n];
+      log('  ⚠ 缺依赖 ' + n, 'dim');
+      return {};
+    };
+
+    try {
+      const out = reg.factory(requireShim) || {};
+      const keys = Object.keys(out);
+      log('✓ ' + (reg.id || id) + ' 已加载 · 导出 ' + keys.join(', '), 'ok');
+      stateEl.textContent = reg.id || id;
+      return JSON.stringify({ ok: true, id: reg.id || id, exports: keys });
+    } catch (e) {
+      log('✗ factory 失败: ' + e.message, 'bad');
+      log(String(e.stack || '').split('\n').slice(0, 3).join('\n'), 'dim');
+      return JSON.stringify({ ok: false, error: e.message });
+    }
+  },
+
+  clear() {
+    stage.innerHTML = '';
+    logEl.innerHTML = '';
+  }
+};
+
+window.DSH.init();
+</script>
+</body>
+</html>
