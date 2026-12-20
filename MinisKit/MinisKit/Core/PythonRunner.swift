@@ -27,6 +27,7 @@ final class PythonRunner: NSObject, ObservableObject {
 
     private var web: WKWebView?
     private var seq = 0
+    private var peekKeys: [Int:String] = [:]
     private var waits: [Int: CheckedContinuation<String, Never>] = [:]
     private var bootWaiters: [CheckedContinuation<Bool, Never>] = []
 
@@ -118,6 +119,7 @@ final class PythonRunner: NSObject, ObservableObject {
 
         return await withCheckedContinuation { c in
             waits[id] = c
+            peekKeys[id] = LiveTraceScope.key
             // runCode 是 async，返回 Promise；WKWebView 无法序列化会报
             // "type not supported"。结果实际走 postMessage 回传，
             // 所以这里不读返回值，也不把错误当失败。
@@ -151,6 +153,7 @@ final class PythonRunner: NSObject, ObservableObject {
     private func recycle(_ reason: String) {
         let pending = waits
         waits.removeAll()
+        peekKeys.removeAll()
         pending.values.forEach { $0.resume(returning: "error: 运行器已重置（\(reason)）") }
         flushBoot(false)
         if let w = web {
@@ -201,8 +204,13 @@ final class PythonRunner: NSObject, ObservableObject {
             state = .failed(msg)
             flushBoot(false)
 
+        case "trace":
+            if let id = d["id"] as? Int, let key = peekKeys[id], let text = d["text"] as? String {
+                TerminalFeed.shared.receive(key, text)
+            }
         case "result":
             let id = d["id"] as? Int ?? -1
+            peekKeys[id] = nil
             let text = d["text"] as? String ?? ""
             if let cont = waits.removeValue(forKey: id) {
                 cont.resume(returning: text)

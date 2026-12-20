@@ -6,7 +6,7 @@ enum ToolGuide {
         "dsh_web_list":"查看网页插件", "dsh_web_open":"打开插件页面", "dsh_web_status":"检查插件状态", "dsh_web_close":"关闭插件页面",
         "fs_read":"读取文件", "fs_list":"查看文件夹", "fs_search":"搜索文件内容", "fs_write":"写入文件", "fs_edit":"替换文本", "fs_tree":"查看目录树", "fs_copy":"复制文件", "fs_delete":"删除文件", "fs_move":"移动文件", "fs_mkdir":"新建文件夹",
         "web_search":"搜索网页", "web_read":"阅读网页", "web_to_markdown":"提取网页正文", "browser_navigate":"浏览网页", "http_request":"请求接口", "open_url":"打开链接", "download_file":"下载文件",
-        "python_exec":"运行 Python", "js_eval":"执行 JavaScript", "script_run":"运行共享脚本", "console_exec":"执行命令", "spawn_subagent":"分派子任务", "subagent_wait":"等待子任务", "subagent_list":"查看子任务", "memory_get":"查找记忆", "memory_write":"记录记忆", "skill_read":"读取技能", "skill_list":"查看技能", "weather":"查询天气", "json_tool":"处理 JSON", "diff_text":"比较文本", "image_info":"查看图片信息", "csv_preview":"预览表格", "ocr":"识别文字"
+        "python_exec":"运行 Python", "js_eval":"执行 JavaScript", "script_run":"运行共享脚本", "linux_exec":"运行 Alpine Linux 命令", "console_exec":"执行命令", "spawn_subagent":"分派子任务", "subagent_wait":"等待子任务", "subagent_list":"查看子任务", "memory_get":"查找记忆", "memory_write":"记录记忆", "skill_read":"读取技能", "skill_list":"查看技能", "weather":"查询天气", "json_tool":"处理 JSON", "diff_text":"比较文本", "image_info":"查看图片信息", "csv_preview":"预览表格", "ocr":"识别文字"
     ]
     static func title(_ name: String) -> String { titles[name] ?? name }
     static func example(_ name: String) -> [String:String] {
@@ -22,6 +22,7 @@ enum ToolGuide {
         case "fs_search": return ["keyword":"TODO", "path":"work/"]
         case "python_exec": return ["code":"print(sum(range(1, 101)))"]
         case "js_eval": return ["code":"[1,2,3].reduce((a,b) => a+b, 0)"]
+        case "linux_exec": return ["command":"uname -m; cat /etc/alpine-release; pwd"]
         case "console_exec": return ["command":"pwd"]
         case "json_tool": return ["action":"format", "json":"{\"hello\":\"Lumo\"}"]
         case "diff_text": return ["a":"版本 1", "b":"版本 2"]

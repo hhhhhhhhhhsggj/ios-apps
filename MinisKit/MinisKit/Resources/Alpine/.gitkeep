@@ -1,0 +1,9 @@
+# Resources/Alpine
+
+此目录由 CI 的 `MinisKit/ISHBuild/prepare-rootfs.sh` 生成（不入库二进制）：
+
+- `alpine-rootfs.zip`：iSH fakefs 树（alpine-rootfs/{data/**,meta.db}）
+- `manifest.json`：把 zip 绑定到固定 SHA256 的官方 Alpine minirootfs
+
+在 `project.yml` 中需以 folder reference 引入本目录（`type: folder`），
+App 内由 `Core/AlpineRoot.swift` 解包、校验并交给 `mount_root`。

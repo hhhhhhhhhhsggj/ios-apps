@@ -105,7 +105,7 @@ enum AgentAuditKit {
 
     /// 绕权与越界写入：脚本/终端/插件能绕过 fs_* 权限检查，其它写操作会碰 work/ 之外的区域
     /// 或改变全局状态，子任务一律禁用。子任务唯一能写的只有 fs_write / fs_edit（见 writableTools）。
-    static let escalationBlocked: Set<String> = ["python_exec", "js_eval", "script_run", "console_exec",
+    static let escalationBlocked: Set<String> = ["linux_exec", "python_exec", "js_eval", "script_run", "console_exec",
                                                  "download_file", "fs_delete", "fs_move", "fs_copy", "fs_mkdir",
                                                  "clipboard", "http_request",
                                                  "memory_write", "skill_write", "plugin_write",

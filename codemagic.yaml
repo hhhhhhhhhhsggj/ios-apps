@@ -21,12 +21,34 @@ workflows:
           brew install xcodegen || true
           xcodegen --version
 
+      - name: Prepare iSH dependencies and Alpine
+        script: |
+          set -eu
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install meson ninja llvm lld
+          cd MinisKit
+          bash ISHBuild/prepare-kernel.sh prepare
+          bash ISHBuild/prepare-rootfs.sh --packer=python
+          cp .ishbuild/ish/LICENSE.md MinisKit/Resources/Alpine/iSH-License.md
+          cp .ishbuild/ish/LICENSE.IOS MinisKit/Resources/Alpine/iSH-iOS.txt
+      - name: Boot actual ARM64 guest and verify shell I/O, workspace, timeout and interruption
+        script: |
+          set -eu
+          cd MinisKit
+          bash ISHBuild/test-host.sh --jobs 6 --timeout 120
+      - name: Cross compile iSH for iphoneos
+        script: |
+          set -eu
+          cd MinisKit
+          bash ISHBuild/prepare-kernel.sh --profile iphoneos all --jobs 6
       - name: Check tool conversation replay
         script: |
           set -e
           cd MinisKit
           xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/Models.swift MinisKit/Core/RunCheckpoint.swift MinisKit/Core/LLM.swift Tests/Protocol/Replay.swift -o /tmp/lumo-replay
           /tmp/lumo-replay
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/Models.swift MinisKit/Core/RunCheckpoint.swift MinisKit/Core/TerminalTrace.swift Tests/Terminal/TerminalCheck.swift -o /tmp/lumo-trace
+          /tmp/lumo-trace
           xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/ConsoleEngine.swift MinisKit/Core/ConsoleSelfTest.swift Tests/Console/NativeCheck.swift -o /tmp/lumo-console
           /tmp/lumo-console
           xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/WorkspaceSnapshots.swift Tests/Snapshots/SnapshotCheck.swift -o /tmp/lumo-snap

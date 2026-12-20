@@ -12,3 +12,8 @@ dsh-ios/DSH/Resources/runtime/deps.js
 
 # 系统
 .DS_Store
+
+MinisKit/.ishbuild/
+MinisKit/MinisKit/Resources/Alpine/*.zip
+MinisKit/MinisKit/Resources/Alpine/manifest.json
+__pycache__/

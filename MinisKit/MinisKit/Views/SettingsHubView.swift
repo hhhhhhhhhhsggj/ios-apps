@@ -57,6 +57,8 @@ struct SettingsHubView: View {
                 }
 
                 group("工具") {
+                    navRow("terminal.fill", [.teal, .indigo], "iSH · Alpine Linux", "真机启动自检 · 独立共享目录") { AlpineTerminalView() }
+                    rowDivider
                     // ViewBuilder 单块上限 10 个，分两组写
                     Group {
                         navRow("terminal.fill", [Color(white: 0.22), Color(white: 0.08)],

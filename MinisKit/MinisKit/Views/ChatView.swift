@@ -317,6 +317,7 @@ final class ChatEngine: ObservableObject {
         case 2: sysPrompt += "\n请展开充分回答，允许长文，分段写清依据、操作与限制，不要为简短省略关键内容。"
         default: sysPrompt += "\n按任务复杂度决定回复长度，简单问题简答，复杂问题允许详细长答。"
         }
+        sysPrompt += "\n若确实需要 Linux，在用户允许后使用 linux_exec。它以 /work 开始，只有此目录与 work/Alpine 对应。console_exec 是原生内置命令，不等同于 Linux。不要自动安装软件或重复有副作用的命令。"
         var reminded = false
         var round = 0
         while !bail() {

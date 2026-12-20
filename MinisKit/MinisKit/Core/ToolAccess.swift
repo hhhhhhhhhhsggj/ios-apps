@@ -9,7 +9,7 @@ enum ToolAccess {
     }
     static let mutations: Set<String> = ["fs_write", "fs_edit", "fs_mkdir", "fs_move", "fs_copy", "fs_delete", "download_file"]
     static func minimum(_ name: String, _ args: [String: Any] = [:]) -> Int {
-        if name == "install_app" || name == "script_run" { return 2 }
+        if name == "linux_exec" || name == "install_app" || name == "script_run" { return 2 }
         if mutations.contains(name) {
             let paths = ["path", "from", "to"].compactMap { args[$0] as? String }.map { ToolPath($0) }
             if paths.contains(where: { $0.area == "scripts" }) { return 2 }

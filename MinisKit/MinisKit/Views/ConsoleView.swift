@@ -67,6 +67,9 @@ struct ConsoleView: View {
             }
         }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink { AlpineTerminalView() } label: { Label("iSH", systemImage:"terminal.fill").labelStyle(.titleOnly) }
+            }
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
                 Button("完成") { focused = false }

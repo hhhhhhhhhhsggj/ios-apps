@@ -6,14 +6,24 @@
 <script>
 let py = null;
 let buf = [];
+let job = null, sentAt = 0, tail = '';
+function flushTrace() {
+  if (tail && job !== null) post({type:'trace',id:job,text:tail});
+  tail = ''; sentAt = Date.now();
+}
+function capture(line) {
+  buf.push(line);
+  tail = (tail + line + String.fromCharCode(10)).slice(-8192);
+  if (job !== null && Date.now() - sentAt > 100) flushTrace();
+}
 
 function post(o){ window.webkit.messageHandlers.py.postMessage(o); }
 
 (async function boot(){
   try {
     py = await loadPyodide({ indexURL: "./" });
-    py.setStdout({ batched: function(s){ buf.push(s); } });
-    py.setStderr({ batched: function(s){ buf.push(s); } });
+    py.setStdout({ batched: capture });
+    py.setStderr({ batched: capture });
     post({type:"ready"});
   } catch (e) {
     post({type:"error", text: "本地运行时加载失败: " + String(e)});
@@ -32,12 +42,14 @@ function syncFiles(json){
 
 // argvJson / stdinText 可选；传了就能支持 sys.argv 与 input()
 async function runCode(id, code, argvJson, stdinText){
+  if (job !== null) { post({type:"result", id:id, text:"error: Python 正在执行另一任务"}); return; }
   buf = [];
   let ret = "";
   if (!py) {
     post({type:"result", id:id, text:"error: Python 运行时未就绪"});
     return;
   }
+  job = id; sentAt = 0; tail = "";
   try {
     var argv = [];
     try { argv = JSON.parse(argvJson || "[]"); } catch (e) { argv = []; }
@@ -75,6 +87,7 @@ async function runCode(id, code, argvJson, stdinText){
   } catch (e) {
     buf.push("Traceback:\n" + String(e));
   }
+  flushTrace(); job = null;
   const out = buf.join("\n");
   post({type:"result", id:id, text:(out ? out + "\n" : "") + ret});
 }
