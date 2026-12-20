@@ -194,6 +194,7 @@ final class AppState: ObservableObject {
     func clearChat() {
         guard !isRunningContext else { return }
         messages.removeAll()
+        savePoint(nil)
         saveMessages()
         saveCurrentMessages()
         saveConversations()
@@ -206,6 +207,13 @@ final class AppState: ObservableObject {
            let v = try? JSONDecoder().decode([Conversation].self, from: d),
            !v.isEmpty {
             conversations = v.sorted { $0.updatedAt > $1.updatedAt }
+            for i in conversations.indices {
+                guard var point = conversations[i].checkpoint, !point.isPaused else { continue }
+                var c = conversations[i]
+                RunRecovery.reconcile(&c.messages, checkpoint: &point)
+                point.elapsed += max(0, c.updatedAt.timeIntervalSince(point.started))
+                point.phase = "paused"; c.checkpoint = point; conversations[i] = c
+            }
             // 恢复上次用的编程会话（找不到就留给 enterCode 重新挑）
             if let s = UserDefaults.standard.string(forKey: codeCurrentKey),
                let u = UUID(uuidString: s),

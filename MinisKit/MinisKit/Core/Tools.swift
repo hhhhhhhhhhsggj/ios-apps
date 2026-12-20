@@ -224,6 +224,7 @@ actor ToolRunner {
         all.append(askSpec)
         all += utilSpecs
         all += extraSpecs
+        all += MiniUtilities.specs
         all += PublicProjects.specs
         all += DSHWebBridge.specs
         all += dshSpecs
@@ -282,8 +283,25 @@ actor ToolRunner {
                 if let refusal = try prepareChange(name, args) { return refusal }
             } catch { return "error: 备份失败，已停止修改。\(error.localizedDescription)" }
         }
+
+        // 工作区 work/ 改动前先做轻量快照：快照失败就不许改，避免改完没法还原。
+        let before = captureWorkspaceSnapshot(name: name, args: args)
+        if let refusal = before.refusal { return refusal }
+        let snapshots = before.entries
+
         let output = await dispatch(name, args, arguments: arguments)
-        if ToolAccess.mutations.contains(name), !output.hasPrefix("error:") {
+
+        if output.hasPrefix("error:") {
+            // 失败且文件未变：丢掉这次快照，别让历史里全是噪声
+            WorkspaceSnapshots.shared.discardIfUnchanged(snapshots)
+            return output
+        }
+        // 工具说成功不算数：核对真实落盘结果，不一致就回滚并报错（不假成功）
+        if let problem = verifyWorkspaceChange(name: name, args: args, before: snapshots) {
+            let note = WorkspaceSnapshots.shared.rollback(snapshots)
+            return "error: \(problem)；\(note)"
+        }
+        if ToolAccess.mutations.contains(name) {
             let areas = Set(["path", "from", "to"].compactMap { args[$0] as? String }.map { ToolPath($0).area })
             await MainActor.run {
                 if areas.contains("scripts") { ScriptStore.shared.reload() }
@@ -307,6 +325,9 @@ actor ToolRunner {
         if name.hasPrefix("dsh_") {
             return await DSHBridge.shared.call(name, args: args)
         }
+
+        // MiniUtilities 扩展工具优先于内置小工具
+        if let result = await MiniUtilities.run(name, args) { return result }
 
         // 本地小工具优先
         if let r = await runExtra(name, args) { return r }
@@ -630,6 +651,71 @@ actor ToolRunner {
         return "已把 \(name) 交给分享面板。请在弹出的菜单里选「万能签」完成签名。"
     }
 
+    // MARK: 工作区快照（改前留档 / 核验 / 回滚）
+
+    /// 只为 work/ 里的 fs_write / fs_edit / fs_delete 留快照；creative、scripts 走 prepareChange 的备份。
+    private static func snapshotTarget(name: String, args: [String: Any]) -> String? {
+        guard ["fs_write", "fs_edit", "fs_delete"].contains(name),
+              let raw = args["path"] as? String else { return nil }
+        let p = ToolPath(raw)
+        guard p.valid, p.writable, p.area == "work", !p.parts.isEmpty else { return nil }
+        return "work/" + p.parts.joined(separator: "/")
+    }
+
+    private func captureWorkspaceSnapshot(name: String, args: [String: Any])
+        -> (entries: [WorkspaceSnapshot], refusal: String?) {
+        guard let target = Self.snapshotTarget(name: name, args: args) else { return ([], nil) }
+        do {
+            let entries = try WorkspaceSnapshots.shared.capture(target, reason: name)
+            return (entries, nil)
+        } catch {
+            return ([], "error: 修改前快照失败，已取消 \(name)：\(error.localizedDescription)")
+        }
+    }
+
+    /// 核验工具是否真的把改动写进去了；返回 nil 表示通过。
+    private func verifyWorkspaceChange(name: String, args: [String: Any],
+                                       before: [WorkspaceSnapshot]) -> String? {
+        guard !before.isEmpty,
+              let target = Self.snapshotTarget(name: name, args: args),
+              let url = ToolPath(target).url else { return nil }
+        let fm = FileManager.default
+
+        switch name {
+        case "fs_write":
+            guard let expected = (args["content"] as? String).map({ Data($0.utf8) }) else { return nil }
+            guard let current = try? Data(contentsOf: url) else {
+                return "写入后读不到 \(target)，改动没有落盘"
+            }
+            if current != expected {
+                return "写入后校验不一致：\(target) 的内容和预期不同"
+            }
+            return nil
+
+        case "fs_edit":
+            let old = args["old"] as? String ?? ""
+            let new = args["new"] as? String ?? ""
+            guard let current = try? Data(contentsOf: url) else {
+                return "替换后读不到 \(target)，改动没有落盘"
+            }
+            if old != new, let snap = before.first(where: { $0.kind == .file }),
+               let original = try? Data(contentsOf: WorkspaceSnapshots.shared.blobURL(for: snap)),
+               original == current {
+                return "替换未生效：\(target) 内容没有变化"
+            }
+            return nil
+
+        case "fs_delete":
+            if fm.fileExists(atPath: url.path) {
+                return "删除未生效：\(target) 仍然存在"
+            }
+            return nil
+
+        default:
+            return nil
+        }
+    }
+
     // MARK: 文件系统
 
     func list(_ path: String) -> String {
@@ -672,14 +758,18 @@ actor ToolRunner {
 
     func write(_ path: String, _ content: String) -> String {
         guard let u = resolve(path) else { return "error: 无效路径或符号链接" }
-        try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(),
-                                                 withIntermediateDirectories: true)
+        let data = Data(content.utf8)
         do {
-            try content.write(to: u, atomically: true, encoding: .utf8)
-            return "已写入 \(path)（\(content.count) 字符）"
+            // 同目录临时文件 + 原子替换：失败不会留下半截文件，也不毁掉原文件
+            try AtomicFile.write(data, to: u)
         } catch {
-            return "error: \(error.localizedDescription)"
+            return "error: 写入 \(path) 失败：\(error.localizedDescription)"
         }
+        // 读回核对，不确认成功就不报成功
+        guard let back = try? Data(contentsOf: u), back == data else {
+            return "error: 写入 \(path) 后校验不一致，未确认成功"
+        }
+        return "已写入 \(path)（\(content.count) 字符）"
     }
 
     /// 在文件树里搜关键词
@@ -746,11 +836,14 @@ actor ToolRunner {
         }
 
         do {
-            try text.write(to: u, atomically: true, encoding: .utf8)
-            return "已替换 \(all ? total : 1) 处，文件现在 \(text.count) 字符"
+            try AtomicFile.write(Data(text.utf8), to: u)
         } catch {
-            return "error: \(error.localizedDescription)"
+            return "error: 写入 \(path) 失败：\(error.localizedDescription)"
         }
+        guard let back = try? String(contentsOf: u, encoding: .utf8), back == text else {
+            return "error: 写入 \(path) 后校验不一致，未确认成功"
+        }
+        return "已替换 \(all ? total : 1) 处，文件现在 \(text.count) 字符"
     }
 
     /// 联网搜索（Bing 移动版页面解析）

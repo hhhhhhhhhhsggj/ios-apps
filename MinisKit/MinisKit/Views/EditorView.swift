@@ -22,6 +22,8 @@ struct EditorView: View {
     @State private var showBrowser = false
     @State private var showAPI = false
     @State private var showScripts = false
+    @State private var showHistory = false
+    @State private var snapshotError: String?
     @AppStorage("pref.workSortKey") private var sortRaw = WorkspaceSort.name.rawValue
     @AppStorage("pref.workSortAsc") private var sortAsc = true
     @Environment(\.colorScheme) private var scheme
@@ -78,6 +80,9 @@ struct EditorView: View {
                         reload()
                     } label: { Label("重新扫描", systemImage: "arrow.clockwise") }
                     Button {
+                        showHistory = true
+                    } label: { Label("历史快照（可还原）", systemImage: "clock.arrow.circlepath") }
+                    Button {
                         showScripts = true
                     } label: { Label("脚本（scripts/）", systemImage: "scroll.fill") }
                     Divider()
@@ -119,7 +124,17 @@ struct EditorView: View {
             Button("删除 \(item.name)", role: .destructive) { delete(item) }
             Button("取消", role: .cancel) {}
         } message: { item in
-            Text("将从 work/ 移除 \(item.rel)，无法恢复。")
+            Text("将从 work/ 移除 \(item.rel)。删除前会自动留一份快照，之后可在「历史快照」里一键还原。")
+        }
+        .sheet(isPresented: $showHistory, onDismiss: { reload() }) {
+            WorkspaceHistoryView()
+        }
+        .alert("操作未完成", isPresented: Binding(
+            get: { snapshotError != nil },
+            set: { if !$0 { snapshotError = nil } })) {
+            Button("好", role: .cancel) { snapshotError = nil }
+        } message: {
+            Text(snapshotError ?? "")
         }
         .sheet(isPresented: $showPreview) {
             PreviewSheet(source: previewSrc, title: previewTitle)
@@ -422,9 +437,30 @@ struct EditorView: View {
     }
 
     private func delete(_ item: WorkspaceItem) {
-        try? FileManager.default.removeItem(at: item.url)
+        // 删除前先留快照；快照失败就不删，保证可恢复
+        let snaps: [WorkspaceSnapshot]
+        do {
+            snaps = try WorkspaceSnapshots.shared.capture("work/" + item.rel, reason: "workspace_delete")
+        } catch {
+            snapshotError = "删除前快照失败，已取消删除：\(error.localizedDescription)"
+            return
+        }
+        do {
+            try FileManager.default.removeItem(at: item.url)
+        } catch {
+            WorkspaceSnapshots.shared.discardIfUnchanged(snaps)
+            snapshotError = "删除失败：\(error.localizedDescription)"
+            reload()
+            return
+        }
+        guard !FileManager.default.fileExists(atPath: item.url.path) else {
+            WorkspaceSnapshots.shared.discardIfUnchanged(snaps)
+            snapshotError = "删除后文件仍存在，操作未完成"
+            reload()
+            return
+        }
         reload()
-        SideloadStore.shared.log(.info, "已删除 \(item.rel)")
+        SideloadStore.shared.log(.info, "已删除 \(item.rel)（可在历史快照里还原）")
     }
 
     private func preview(_ item: WorkspaceItem) {

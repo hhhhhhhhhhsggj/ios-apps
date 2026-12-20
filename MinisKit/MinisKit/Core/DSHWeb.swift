@@ -497,6 +497,8 @@ final class DSHWebBridge: NSObject, ObservableObject {
     private var webView: WKWebView?
     private var pageLoaded = false
     private var waiters: [UUID: [CheckedContinuation<DSHWebLoadOutcome?, Never>]] = [:]
+    private var activeTicket: String?
+    private var postedResult: String?
     private var buffered: [UUID: DSHWebLoadOutcome] = [:]
 
     override init() {
@@ -599,8 +601,7 @@ final class DSHWebBridge: NSObject, ObservableObject {
             stageText = ""
             append("已调起视图 \(text)")
         case "outcome":
-            // 运行时把一次调起的结果记进 token 邮箱时发的通知（正文只带 token 前缀，结果本体仍由返回值/邮箱取）
-            append("网页端已回传一次调起结果")
+            if let id = d["token"] as? String, id == activeTicket, let json = d["json"] as? String { postedResult = json }
         case "view_closed":
             append("已关闭视图")
         case "open_tab":
@@ -721,6 +722,8 @@ final class DSHWebBridge: NSObject, ObservableObject {
         // 结果回传：带 token，运行时会同时把结果记进邮箱；WebKit 的返回值不一定是字符串，
         // 所以这里先拆信封，再兜底读邮箱，最后才报带类型/原始内容的诊断。
         let token = UUID().uuidString
+        activeTicket = token; postedResult = nil
+        defer { if activeTicket == token { activeTicket = nil; postedResult = nil } }
         let body = """
         try {
           if (!window.DSHWeb || typeof window.DSHWeb.openPlugin !== 'function') {
@@ -752,6 +755,10 @@ final class DSHWebBridge: NSObject, ObservableObject {
             "token": token
         ]
         let result = await callJS(web, body: body, args: args, timeout: 20)
+        guard request?.id == req.id, activeTicket == token else { return }
+        if let json = postedResult, Self.jsonObject(json)?["id"] as? String == plugin.id {
+            finish(req, Self.parse(json, plugin: plugin)); return
+        }
         switch result {
         case .failure(let error):
             if let e = error as? DSHWebBridgeError {
@@ -783,7 +790,7 @@ final class DSHWebBridge: NSObject, ObservableObject {
                     "WebKit 回传类型：\(Self.typeName(value))",
                     raw.isEmpty ? "" : "原始值：\(String(raw.prefix(160)))",
                     stage.isEmpty ? "" : "页面反馈：\(stage)",
-                    logs.suffix(2).isEmpty ? "" : "最近日志：\(logs.suffix(2).joined(separator: " / "))"
+                    ""
                 ].filter { !$0.isEmpty }.joined(separator: "；")
                 outcome.error += "（\(detail)）"
             }
@@ -1038,22 +1045,24 @@ final class DSHWebBridge: NSObject, ObservableObject {
 
     /// 带超时的 JS 调用：插件的 apply(ctx) 返回一个永不 resolve 的 Promise 时，不能把整个界面卡死。
     private func callJS(_ web: WKWebView, body: String, args: [String: Any], timeout: TimeInterval) async -> Result<Any, Error> {
-        do {
-            let value = try await withThrowingTaskGroup(of: Any?.self) { group -> Any? in
-                group.addTask {
-                    try await web.callAsyncJavaScript(body, arguments: args, in: nil, in: .page)
-                }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                    throw DSHWebBridgeError.timeout
-                }
-                guard let first = try await group.next() else { throw DSHWebBridgeError.timeout }
-                group.cancelAll()
-                return first
+        // Explicit completionHandler: avoid accidentally selecting the Void overload inside a task group.
+        await withCheckedContinuation { continuation in
+            var completed = false
+            let timer = Task { @MainActor in
+                do { try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) } catch { return }
+                guard !completed else { return }
+                completed = true
+                continuation.resume(returning: .failure(DSHWebBridgeError.timeout))
             }
-            return .success(value ?? NSNull())
-        } catch {
-            return .failure(error)
+            web.callAsyncJavaScript(body, arguments: args, in: nil, in: .page, completionHandler: { result in
+                guard !completed else { return }
+                completed = true
+                timer.cancel()
+                switch result {
+                case .success(let value): continuation.resume(returning: .success(value ?? NSNull()))
+                case .failure(let error): continuation.resume(returning: .failure(error))
+                }
+            })
         }
     }
 
@@ -1072,7 +1081,7 @@ final class DSHWebBridge: NSObject, ObservableObject {
             return s
         }
         // 有些 WebKit 版本对同步 return 的 async 包装不友好：再试一次 evaluateJavaScript。
-        if let v = try? await web.evaluateJavaScript(script),
+        if let v = try? await web.evaluateJavaScript("((token) => \(script))('\(token)')"),
            let s = Self.stringify(v), !s.isEmpty {
             return s
         }

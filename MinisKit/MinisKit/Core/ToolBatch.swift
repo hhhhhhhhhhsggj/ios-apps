@@ -43,30 +43,85 @@ enum ToolBatch {
         return nil
     }
 
-    static func run(_ group: [ToolCall], specs: [ToolSpec]) async -> [ChatMessage] {
+    /// 执行一组工具调用。
+    ///
+    /// - `onResult` 每完成一个子结果就回调一次，携带**原始 group 里的下标**与结果消息（用于边跑边展示）。
+    /// - 返回值仍然是原始顺序，与回调顺序无关。
+    /// - 失败会先分类：只有「临时网络 / 超时 / 限流」且工具属于幂等公开只读查询时，才退避重试最多
+    ///   `ToolFailure.maxRetries` 次；任务被取消（用户停止）立即停止；权限/参数/无匹配不重试，只附建议。
+    ///   原始报错文本永远保留在最前面。
+    static func run(_ group: [ToolCall], specs: [ToolSpec],
+                    onResult: (@MainActor (Int, ChatMessage) -> Void)? = nil) async -> [ChatMessage] {
         await withTaskGroup(of: (Int, ChatMessage).self) { tasks in
             for (i, call) in group.enumerated() {
                 tasks.addTask {
-                    let start = ProcessInfo.processInfo.systemUptime
-                    let out: String
-                    if Task.isCancelled { out = "error: 已取消" }
-                    else if let spec = specs.first(where: { $0.name == call.name }) {
-                        if let err = validate(call, against: spec) { out = err }
-                        else if ["ask_user", "install_app", "subagent_wait", "spawn_subagent", "python_exec", "script_run"].contains(call.name) {
-                            out = await ToolRunner.shared.run(name: call.name, arguments: call.arguments)
-                        } else {
-                            out = await ToolRunner.shared.runWithTimeout(name: call.name, arguments: call.arguments)
-                        }
-                    } else { out = "error: 工具未启用或权限不足：\(call.name)" }
-                    var message = ChatMessage(role: .tool, text: out.isEmpty ? "（无文本输出）" : out, toolName: call.name, toolCallID: call.id)
-                    message.elapsedMS = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                    let message = await perform(call, specs: specs)
                     return (i, message)
                 }
             }
             var ordered = [ChatMessage?](repeating: nil, count: group.count)
-            for await (i, m) in tasks { ordered[i] = m }
+            for await (i, m) in tasks {
+                ordered[i] = m
+                await onResult?(i, m)
+            }
             return ordered.compactMap { $0 }
         }
+    }
+
+    /// 单次工具执行 + 失败分类 + 有限退避重试，返回完整消息。
+    static func perform(_ call: ToolCall, specs: [ToolSpec]) async -> ChatMessage {
+        let start = ProcessInfo.processInfo.systemUptime
+        let out = await outcome(call, specs: specs)
+        var message = ChatMessage(role: .tool, text: out.isEmpty ? "（无文本输出）" : out, toolName: call.name, toolCallID: call.id)
+        message.elapsedMS = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        return message
+    }
+
+    /// 产生最终的文本结果（已含失败分类标注）。
+    static func outcome(_ call: ToolCall, specs: [ToolSpec]) async -> String {
+        let safe = ToolFailure.canRetry(tool: call.name)
+
+        if Task.isCancelled {
+            return ToolFailure.decorate("error: 已取消", kind: .cancelled, tool: call.name, retries: 0, retrySafe: safe)
+        }
+        guard let spec = specs.first(where: { $0.name == call.name }) else {
+            let raw = "error: 工具未启用或权限不足：\(call.name)"
+            return ToolFailure.decorate(raw, kind: .permission, tool: call.name, retries: 0, retrySafe: safe)
+        }
+        if let err = validate(call, against: spec) {
+            return ToolFailure.decorate(err, kind: .arguments, tool: call.name, retries: 0, retrySafe: safe)
+        }
+
+        let interactive = ["ask_user", "install_app", "subagent_wait", "spawn_subagent", "python_exec", "script_run"]
+        var retries = 0
+        var out = ""
+        while true {
+            if Task.isCancelled {
+                // 用户停止：不再发起新的尝试
+                if retries == 0 { out = "error: 已取消" }
+                break
+            }
+            if interactive.contains(call.name) {
+                out = await ToolRunner.shared.run(name: call.name, arguments: call.arguments)
+            } else {
+                out = await ToolRunner.shared.runWithTimeout(name: call.name, arguments: call.arguments)
+            }
+            guard let kind = ToolFailure.kind(of: out), kind.isTransient, safe,
+                  retries < ToolFailure.retryLimit(for: kind), !Task.isCancelled else { break }
+            retries += 1
+            let wait = ToolFailure.backoff(attempt: retries, kind: kind)
+            do { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            catch { break }   // 取消会把 sleep 打断，就此停止重试
+        }
+
+        // 用户停止：保留原始报错，并说明是中途停止而不是重试耗尽
+        if Task.isCancelled, ToolFailure.looksFailed(out), !out.contains(ToolFailure.marker) {
+            return out + "\n\n" + ToolFailure.marker + "已取消｜重试 \(retries) 次后按用户要求停止\n"
+                + ToolFailure.adviceMarker + "已按用户要求停止，不要自动重试；等待用户新的指示。"
+        }
+
+        guard let kind = ToolFailure.kind(of: out) else { return out }
+        return ToolFailure.decorate(out, kind: kind, tool: call.name, retries: retries, retrySafe: safe)
     }
 
     /// 不删本地消息。只压缩发给模型的旧长结果，最新一批保留原文。

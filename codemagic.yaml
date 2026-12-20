@@ -25,10 +25,12 @@ workflows:
         script: |
           set -e
           cd MinisKit
-          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/Models.swift MinisKit/Core/LLM.swift Tests/Protocol/Replay.swift -o /tmp/lumo-replay
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/Models.swift MinisKit/Core/RunCheckpoint.swift MinisKit/Core/LLM.swift Tests/Protocol/Replay.swift -o /tmp/lumo-replay
           /tmp/lumo-replay
           xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/ConsoleEngine.swift MinisKit/Core/ConsoleSelfTest.swift Tests/Console/NativeCheck.swift -o /tmp/lumo-console
           /tmp/lumo-console
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/WorkspaceSnapshots.swift Tests/Snapshots/SnapshotCheck.swift -o /tmp/lumo-snap
+          /tmp/lumo-snap
 
       - name: Fetch custom font
         script: |

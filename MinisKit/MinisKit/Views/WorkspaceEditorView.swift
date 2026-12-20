@@ -21,6 +21,8 @@ struct WorkspaceEditorView: View {
     @State private var showBrowser = false
     @State private var showAPI = false
     @State private var pendingDelete = false
+    @State private var showHistory = false
+    @State private var saveError: String?
     @AppStorage("pref.codeFont") private var codeFont: Double = 12.5
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -32,6 +34,10 @@ struct WorkspaceEditorView: View {
     private var editable: Bool { !WorkspaceFiles.isBinary(ext) }
     private var runnable: Bool { WorkspaceFiles.isRunnable(ext) }
     private var previewable: Bool { WorkspaceFiles.isPreviewable(ext) }
+    /// 最近一次可还原的快照（含「原本不存在」的记录）
+    private var latestSnapshot: WorkspaceSnapshot? {
+        WorkspaceSnapshots.shared.latest(for: "work/" + rel)
+    }
     private var lineCount: Int { text.isEmpty ? 0 : text.components(separatedBy: "\n").count }
     private var fileSize: Int {
         (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
@@ -104,6 +110,13 @@ struct WorkspaceEditorView: View {
                     } label: { Label("重新读取", systemImage: "arrow.clockwise") }
                     Divider()
                     Button {
+                        restoreLatest()
+                    } label: { Label("还原上一版本", systemImage: "arrow.uturn.backward") }
+                    Button {
+                        showHistory = true
+                    } label: { Label("历史快照（可还原）", systemImage: "clock.arrow.circlepath") }
+                    Divider()
+                    Button {
                         if dirty { save() }
                         showBrowser = true
                     } label: { Label("浏览器", systemImage: "globe") }
@@ -129,6 +142,16 @@ struct WorkspaceEditorView: View {
         .sheet(isPresented: $showPreview) {
             PreviewSheet(source: previewSrc, title: previewTitle)
         }
+        .sheet(isPresented: $showHistory, onDismiss: { load(force: true) }) {
+            WorkspaceHistoryView(rel: rel)
+        }
+        .alert("操作未完成", isPresented: Binding(
+            get: { saveError != nil },
+            set: { if !$0 { saveError = nil } })) {
+            Button("好", role: .cancel) { saveError = nil }
+        } message: {
+            Text(saveError ?? "")
+        }
         .sheet(item: Binding(
             get: { runURL.map { RunTarget(url: $0, rel: rel) } },
             set: { if $0 == nil { runURL = nil } })) { t in
@@ -151,7 +174,7 @@ struct WorkspaceEditorView: View {
             Button("删除", role: .destructive) { deleteFile() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将从 work/ 移除 \(rel)，无法恢复。")
+            Text("将从 work/ 移除 \(rel)。删除前会自动留一份快照，之后可在「历史快照」里一键还原。")
         }
     }
 
@@ -263,11 +286,20 @@ struct WorkspaceEditorView: View {
 
     private var missingView: some View {
         ScrollView {
-            LumoEmptyState(icon: "questionmark.folder.fill",
-                           title: "文件不存在",
-                           message: "可能已在别处删除或被重命名：\(rel)")
-                .padding(.horizontal, 16)
-                .padding(.top, 20)
+            VStack(spacing: 14) {
+                LumoEmptyState(icon: "questionmark.folder.fill",
+                               title: "文件不存在",
+                               message: "可能已在别处删除或被重命名：\(rel)。删除前的快照还在，可以直接还原回来。")
+                    .padding(.horizontal, 16)
+                    .padding(.top, 20)
+
+                if latestSnapshot != nil {
+                    LumoGradientButton(title: "从快照还原", icon: "arrow.uturn.backward") {
+                        restoreLatest()
+                    }
+                    .padding(.horizontal, 32)
+                }
+            }
         }
     }
 
@@ -353,15 +385,54 @@ struct WorkspaceEditorView: View {
     private func save() {
         guard editable, !missing else { return }
         let u = url
-        try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(),
-                                                 withIntermediateDirectories: true)
+        let data = Data(text.utf8)
+
+        // 1. 保存前先留改前快照：快照失败就老老实实不保存，并告诉用户
+        let snaps: [WorkspaceSnapshot]
         do {
-            try text.write(to: u, atomically: true, encoding: .utf8)
-            original = text
-            savedAt = Date()
+            snaps = try WorkspaceSnapshots.shared.capture("work/" + rel, reason: "editor_save")
         } catch {
-            SideloadStore.shared.log(.warn, "保存失败：\(rel)")
+            saveError = "保存前快照失败，未保存：\(error.localizedDescription)"
+            SideloadStore.shared.log(.warn, "保存前快照失败：\(rel)")
+            return
         }
+
+        // 2. 原子写：同目录临时文件 + 替换，失败不会留下半截文件
+        do {
+            try AtomicFile.write(data, to: u)
+        } catch {
+            // 没写成就把这次快照撤回，历史里不留废记录
+            WorkspaceSnapshots.shared.discardIfUnchanged(snaps)
+            saveError = "保存失败：\(error.localizedDescription)"
+            SideloadStore.shared.log(.warn, "保存失败：\(rel)")
+            return
+        }
+
+        // 3. 读回核对，确认落盘才算成功
+        guard let back = try? Data(contentsOf: u), back == data else {
+            WorkspaceSnapshots.shared.discardIfUnchanged(snaps)
+            saveError = "保存后校验不一致，未确认成功。可用「历史快照」还原上一版本。"
+            SideloadStore.shared.log(.warn, "保存校验失败：\(rel)")
+            return
+        }
+
+        original = text
+        savedAt = Date()
+    }
+
+    private func restoreLatest() {
+        guard let snap = latestSnapshot else {
+            saveError = "还没有可还原的快照"
+            return
+        }
+        do {
+            _ = try WorkspaceSnapshots.shared.restore(snap)
+        } catch {
+            saveError = "还原失败：\(error.localizedDescription)"
+            return
+        }
+        load(force: true)
+        savedAt = Date()
     }
 
     private func previewText() {
@@ -384,8 +455,27 @@ struct WorkspaceEditorView: View {
     }
 
     private func deleteFile() {
-        try? FileManager.default.removeItem(at: url)
-        SideloadStore.shared.log(.info, "已删除 \(rel)")
+        // 删除前留快照，失败就不删，保证文件可恢复
+        let snaps: [WorkspaceSnapshot]
+        do {
+            snaps = try WorkspaceSnapshots.shared.capture("work/" + rel, reason: "editor_delete")
+        } catch {
+            saveError = "删除前快照失败，未删除：\(error.localizedDescription)"
+            return
+        }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            WorkspaceSnapshots.shared.discardIfUnchanged(snaps)
+            saveError = "删除失败：\(error.localizedDescription)"
+            return
+        }
+        guard !FileManager.default.fileExists(atPath: url.path) else {
+            WorkspaceSnapshots.shared.discardIfUnchanged(snaps)
+            saveError = "删除后文件仍存在，操作未完成"
+            return
+        }
+        SideloadStore.shared.log(.info, "已删除 \(rel)（可在历史快照里还原）")
         dismiss()
     }
 }

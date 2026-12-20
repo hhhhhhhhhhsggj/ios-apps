@@ -891,6 +891,7 @@
       lastJSON = json
       if (!token) return json
       outcomes[token] = json
+      try { post({ type: "outcome", token: token, json: json }) } catch (_) {}
       order.push(token)
       while (order.length > 8) {
         var old = order.shift()

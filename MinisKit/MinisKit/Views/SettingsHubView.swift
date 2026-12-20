@@ -23,6 +23,8 @@ struct SettingsHubView: View {
         ScrollView {
             VStack(spacing: 16) {
                 hero
+                // 清晰流畅模式：默认开启，放在最上面做显眼入口，随时可切回原画质
+                LumoCrispCard()
                 quickGrid
 
                 group("通用") {

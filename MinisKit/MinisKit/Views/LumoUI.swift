@@ -66,14 +66,42 @@ enum LumoTheme {
     }
 }
 
+// MARK: - 清晰流畅模式（默认开启）
+
+/// 全局画质开关：`pref.crisp` 默认为 true（没写过这个偏好也按 true 处理）。
+/// 开启时减少毛玻璃、模糊光斑、阴影与循环动画，布局与信息层级不变；关掉即恢复到原来的光感画质。
+enum LumoCrisp {
+    static let key = "pref.crisp"
+
+    /// 未写入过偏好时按「清晰流畅」处理
+    static var isOn: Bool {
+        let d = UserDefaults.standard
+        guard d.object(forKey: key) != nil else { return true }
+        return d.bool(forKey: key)
+    }
+}
+
 // MARK: - 是否允许动效
 
 enum LumoMotion {
-    /// 用户关掉动画 / 系统减弱动态时返回 false
+    /// 用户关掉动画 / 系统减弱动态 / 清晰流畅模式 → false
     static func allowed(_ reduceMotion: Bool) -> Bool {
         if reduceMotion { return false }
+        if LumoCrisp.isOn { return false }
         if UserDefaults.standard.bool(forKey: "dev.noAnim") { return false }
         return true
+    }
+}
+
+extension View {
+    /// 清晰模式下完全不生成阴影层（省掉离屏渲染）
+    @ViewBuilder
+    func lumoShadow(_ color: Color, radius: CGFloat, y: CGFloat, enabled: Bool) -> some View {
+        if enabled, radius > 0 {
+            self.shadow(color: color, radius: radius, x: 0, y: y)
+        } else {
+            self
+        }
     }
 }
 
@@ -87,41 +115,47 @@ struct LumoAuraBackground: View {
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("pref.crisp") private var crisp = true
     @State private var drift = false
 
     private var dark: Bool { onDark || scheme == .dark }
-    private var animate: Bool { LumoMotion.allowed(reduceMotion) }
+    private var animate: Bool { !crisp && LumoMotion.allowed(reduceMotion) }
 
     var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            ZStack {
-                base
-                orb(color: LumoTheme.blue, size: w * 1.05, opacity: dark ? 0.34 : 0.20)
-                    .blur(radius: 90)
-                    .offset(x: (drift ? -0.06 : -0.22) * w,
-                            y: (drift ? -0.06 : -0.14) * h)
-                orb(color: LumoTheme.violet, size: w * 0.95, opacity: dark ? 0.30 : 0.17)
-                    .blur(radius: 100)
-                    .offset(x: (drift ? 0.28 : 0.16) * w,
-                            y: (drift ? 0.62 : 0.74) * h)
-                orb(color: LumoTheme.cyan, size: w * 0.75, opacity: dark ? 0.16 : 0.11)
-                    .blur(radius: 95)
-                    .offset(x: (drift ? -0.30 : -0.12) * w,
-                            y: (drift ? 0.86 : 0.72) * h)
+        ZStack {
+            base
+            if !crisp {
+                // 原画质：三团大半径模糊光斑 + 慢速漂移
+                GeometryReader { geo in
+                    let w = geo.size.width
+                    let h = geo.size.height
+                    ZStack {
+                        orb(color: LumoTheme.blue, size: w * 1.05, opacity: dark ? 0.34 : 0.20)
+                            .blur(radius: 90)
+                            .offset(x: (drift ? -0.06 : -0.22) * w,
+                                    y: (drift ? -0.06 : -0.14) * h)
+                        orb(color: LumoTheme.violet, size: w * 0.95, opacity: dark ? 0.30 : 0.17)
+                            .blur(radius: 100)
+                            .offset(x: (drift ? 0.28 : 0.16) * w,
+                                    y: (drift ? 0.62 : 0.74) * h)
+                        orb(color: LumoTheme.cyan, size: w * 0.75, opacity: dark ? 0.16 : 0.11)
+                            .blur(radius: 95)
+                            .offset(x: (drift ? -0.30 : -0.12) * w,
+                                    y: (drift ? 0.86 : 0.72) * h)
+                    }
+                    .frame(width: w, height: h)
+                    .clipped()
+                    .onAppear {
+                        guard animate else { return }
+                        withAnimation(.easeInOut(duration: 13).repeatForever(autoreverses: true)) {
+                            drift = true
+                        }
+                    }
+                }
             }
-            .frame(width: w, height: h)
-            .clipped()
-            .opacity(max(0.05, min(1, intensity)))
         }
         .ignoresSafeArea()
-        .onAppear {
-            guard animate else { return }
-            withAnimation(.easeInOut(duration: 13).repeatForever(autoreverses: true)) {
-                drift = true
-            }
-        }
+        .opacity(max(0.05, min(1, intensity)))
         .accessibilityHidden(true)
     }
 
@@ -153,22 +187,24 @@ struct LumoCardModifier: ViewModifier {
     var elevated: Bool = true
     var material: Bool = true
     @Environment(\.colorScheme) private var scheme
+    /// 清晰流畅（默认开）：去毛玻璃、去阴影，只留实色底 + 细描边
+    @AppStorage("pref.crisp") private var crisp = true
 
     func body(content: Content) -> some View {
         let base = tint ?? LumoTheme.violet
+        let glass = material && !crisp
+        let solid: AnyShapeStyle = AnyShapeStyle(scheme == .dark
+                                                 ? Color(white: crisp ? 0.12 : 0.11).opacity(crisp ? 1 : 0.92)
+                                                 : Color.white.opacity(crisp ? 0.94 : 0.86))
         content
             .background {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(material
-                          ? AnyShapeStyle(Material.ultraThinMaterial)
-                          : AnyShapeStyle(scheme == .dark
-                                          ? Color(white: 0.11).opacity(0.92)
-                                          : Color.white.opacity(0.86)))
+                    .fill(glass ? AnyShapeStyle(Material.ultraThinMaterial) : solid)
                     .overlay {
                         RoundedRectangle(cornerRadius: radius, style: .continuous)
                             .fill(LinearGradient(
-                                colors: [base.opacity(scheme == .dark ? 0.17 : 0.065),
-                                         LumoTheme.blue.opacity(scheme == .dark ? 0.06 : 0.02),
+                                colors: [base.opacity(scheme == .dark ? (crisp ? 0.10 : 0.17) : 0.065),
+                                         LumoTheme.blue.opacity(scheme == .dark ? (crisp ? 0.035 : 0.06) : 0.02),
                                          Color.clear],
                                 startPoint: .topLeading, endPoint: .bottomTrailing))
                     }
@@ -177,16 +213,15 @@ struct LumoCardModifier: ViewModifier {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(LinearGradient(
                         colors: [Color.white.opacity(scheme == .dark ? 0.20 : 0.85),
-                                 base.opacity(scheme == .dark ? 0.22 : 0.16),
+                                 base.opacity(scheme == .dark ? (crisp ? 0.30 : 0.22) : 0.16),
                                  Color.white.opacity(scheme == .dark ? 0.03 : 0.30)],
                         startPoint: .topLeading, endPoint: .bottomTrailing),
                         lineWidth: 0.8)
             }
-            .shadow(color: Color.black.opacity(scheme == .dark ? 0.38 : 0.07),
-                    radius: elevated ? 13 : 0,
-                    x: 0, y: elevated ? 6 : 0)
-            .shadow(color: scheme == .dark ? Color.clear : LumoTheme.violet.opacity(0.06),
-                    radius: elevated ? 6 : 0, x: 0, y: elevated ? 2 : 0)
+            .lumoShadow(Color.black.opacity(scheme == .dark ? 0.38 : 0.07),
+                        radius: elevated ? 13 : 0, y: elevated ? 6 : 0, enabled: !crisp)
+            .lumoShadow(scheme == .dark ? Color.clear : LumoTheme.violet.opacity(0.06),
+                        radius: elevated ? 6 : 0, y: elevated ? 2 : 0, enabled: !crisp)
     }
 }
 
@@ -209,6 +244,7 @@ struct LumoIconTile: View {
     var gradient: [Color] = [LumoTheme.blue, LumoTheme.violet]
     var size: CGFloat = 30
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+    @AppStorage("pref.crisp") private var crisp = true
 
     private var side: CGFloat { min(size * min(scale, 1.32), size * 1.32) }
 
@@ -222,7 +258,7 @@ struct LumoIconTile: View {
                 ZStack {
                     LinearGradient(colors: gradient.isEmpty ? [LumoTheme.blue, LumoTheme.violet] : gradient,
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
-                    LumoTheme.sheen
+                    if !crisp { LumoTheme.sheen }
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: side * 0.28, style: .continuous))
@@ -230,8 +266,8 @@ struct LumoIconTile: View {
                 RoundedRectangle(cornerRadius: side * 0.28, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.6)
             }
-            .shadow(color: (gradient.first ?? LumoTheme.violet).opacity(0.38),
-                    radius: side * 0.14, x: 0, y: side * 0.07)
+            .lumoShadow((gradient.first ?? LumoTheme.violet).opacity(0.38),
+                        radius: side * 0.14, y: side * 0.07, enabled: !crisp)
             .accessibilityHidden(true)
     }
 }
@@ -245,6 +281,7 @@ struct PermissionOrb: View {
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("pref.crisp") private var crisp = true
     @State private var pulse = false
     @State private var spin = false
 
@@ -256,16 +293,16 @@ struct PermissionOrb: View {
         }
     }
 
-    private var animate: Bool { LumoMotion.allowed(reduceMotion) }
+    private var animate: Bool { !crisp && LumoMotion.allowed(reduceMotion) }
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(RadialGradient(colors: [tint.opacity(0.55), tint.opacity(0)],
+                .fill(RadialGradient(colors: [tint.opacity(crisp ? 0.35 : 0.55), tint.opacity(0)],
                                      center: .center, startRadius: 0, endRadius: size * 1.35))
                 .frame(width: size * 2.7, height: size * 2.7)
                 .scaleEffect(pulse ? 1.12 : 1.0)
-                .opacity(pulse ? 0.9 : 0.55)
+                .opacity(pulse ? 0.9 : (crisp ? 0.75 : 0.55))
                 .animation(animate
                            ? .easeInOut(duration: 2.0).repeatForever(autoreverses: true)
                            : nil,
@@ -295,9 +332,9 @@ struct PermissionOrb: View {
                 )
                 .frame(width: size, height: size)
                 .overlay {
-                    Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.7)
+                    Circle().strokeBorder(Color.white.opacity(crisp ? 0.38 : 0.55), lineWidth: 0.7)
                 }
-                .shadow(color: tint.opacity(0.55), radius: 3.5, x: 0, y: 1.5)
+                .lumoShadow(tint.opacity(0.55), radius: 3.5, y: 1.5, enabled: !crisp)
         }
         .frame(width: size * 1.4, height: size * 1.4)
         .contentShape(Circle())
@@ -312,14 +349,15 @@ struct PermissionOrb: View {
 
 // MARK: - 按压动效
 
-/// 轻按回弹，用于卡片、图标按钮
+/// 轻按回弹，用于卡片、图标按钮（清晰流畅模式下只留轻微的透明度反馈，不做缩放回弹）
 struct LumoPressStyle: ButtonStyle {
     var scale: CGFloat = 0.97
+    private var flat: Bool { LumoCrisp.isOn }
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? scale : 1)
-            .opacity(configuration.isPressed ? 0.92 : 1)
-            .animation(.spring(response: 0.30, dampingFraction: 0.72),
+            .scaleEffect(flat ? 1 : (configuration.isPressed ? scale : 1))
+            .opacity(configuration.isPressed ? (flat ? 0.72 : 0.92) : 1)
+            .animation(flat ? nil : .spring(response: 0.30, dampingFraction: 0.72),
                        value: configuration.isPressed)
     }
 }
@@ -328,11 +366,12 @@ struct LumoPressStyle: ButtonStyle {
 struct LumoGlowButtonStyle: ButtonStyle {
     var enabled: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var glow: Bool { enabled && LumoMotion.allowed(reduceMotion) }
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.90 : (enabled ? 1.0 : 0.96))
-            .shadow(color: enabled ? LumoTheme.violet.opacity(0.40) : .clear,
-                    radius: configuration.isPressed ? 3 : 9, x: 0, y: 4)
+            .lumoShadow(LumoTheme.violet.opacity(0.40),
+                        radius: configuration.isPressed ? 3 : 9, y: 4, enabled: glow)
             .animation(LumoMotion.allowed(reduceMotion)
                        ? .spring(response: 0.30, dampingFraction: 0.65)
                        : nil,
@@ -364,11 +403,14 @@ struct LumoSectionTitle: View {
     }
 }
 
-/// 等待中三点律动
+/// 等待中三点律动（清晰流畅模式下静止显示三个点，不做循环动画）
 struct LumoThinkingDots: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @AppStorage("pref.crisp") private var crisp = true
     @State private var phase = false
+
+    private var animate: Bool { !crisp && LumoMotion.allowed(reduceMotion) }
 
     var body: some View {
         HStack(spacing: 4) {
@@ -376,9 +418,9 @@ struct LumoThinkingDots: View {
                 Circle()
                     .fill(LumoTheme.gradient)
                     .frame(width: 5.5, height: 5.5)
-                    .scaleEffect(phase ? 1.0 : 0.55)
-                    .opacity(phase ? 1.0 : 0.45)
-                    .animation(LumoMotion.allowed(reduceMotion)
+                    .scaleEffect(animate ? (phase ? 1.0 : 0.55) : 1.0)
+                    .opacity(animate ? (phase ? 1.0 : 0.45) : 0.8)
+                    .animation(animate
                                ? .easeInOut(duration: 0.55)
                                     .repeatForever(autoreverses: true)
                                     .delay(Double(i) * 0.16)
@@ -396,10 +438,11 @@ struct LumoThinkingDots: View {
 struct LumoHeroOrb: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @AppStorage("pref.crisp") private var crisp = true
     @State private var spin = false
     @State private var breath = false
 
-    private var animate: Bool { LumoMotion.allowed(reduceMotion) }
+    private var animate: Bool { !crisp && LumoMotion.allowed(reduceMotion) }
 
     var body: some View {
         ZStack {
@@ -459,10 +502,11 @@ struct LumoHeroOrb: View {
     }
 }
 
-/// 卡片进场：淡入 + 轻微上浮；关闭动效时直接显示
+/// 卡片进场：淡入 + 轻微上浮；清晰流畅 / 关闭动效时直接显示
 struct LumoAppear: ViewModifier {
     var delay: Double = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("pref.crisp") private var crisp = true
     @State private var shown = false
 
     func body(content: Content) -> some View {
@@ -470,7 +514,7 @@ struct LumoAppear: ViewModifier {
             .opacity(shown ? 1 : 0)
             .offset(y: shown ? 0 : 10)
             .onAppear {
-                guard LumoMotion.allowed(reduceMotion), !shown else {
+                guard !crisp, LumoMotion.allowed(reduceMotion), !shown else {
                     shown = true
                     return
                 }

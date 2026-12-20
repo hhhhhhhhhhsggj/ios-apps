@@ -86,7 +86,7 @@ struct ChatMessage: Identifiable, Equatable, Codable {
     var localOrigin: String? = nil
     /// 限定兼容接口的回传范围，不跨服务商或模型复用。
     var reasoningScope: String? = nil
-    var modelVisible: Bool { localOrigin == nil }
+    var modelVisible: Bool { localOrigin == nil && !(role == .system && text == "已停止") }
     /// 服务端返回的 reasoning_content，工具循环按原值回传。
     var reasoning: String? = nil
     /// 发送时间（可选，兼容旧数据）
@@ -256,6 +256,7 @@ struct Conversation: Identifiable, Codable, Equatable {
     var pinned: Bool? = nil
     /// chat = 普通对话；code = 编程终端（分开存）
     var kind: String? = nil
+    var checkpoint: RunCheckpoint? = nil
     var messages: [ChatMessage] = []
     var createdAt = Date()
     var updatedAt = Date()

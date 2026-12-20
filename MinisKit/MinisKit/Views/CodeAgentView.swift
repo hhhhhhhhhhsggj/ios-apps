@@ -79,7 +79,7 @@ struct CodeAgentView: View {
         ("/models", "模型列表"), ("/ls", "列目录"), ("/read", "读文件"),
         ("/write", "写文件"), ("/edit", "改文件"), ("/search", "搜文件"),
         ("/exec", "跑命令"), ("/py", "跑 Python"), ("/web", "联网搜"),
-        ("/perm", "工具权限"), ("/rounds", "工具轮次"), ("/stop", "停止"),
+        ("/perm", "工具权限"), ("/rounds", "工具轮次"), ("/stop", "停止"), ("/resume", "继续"),
         ("/retry", "重跑"), ("/clear", "清屏"), ("/help", "帮助")
     ]
 
@@ -776,6 +776,8 @@ struct CodeAgentView: View {
             }
             append(.info, lines.joined(separator: "\n") + "\n用 /model <名字> 切换", to: id)
 
+        case "/resume":
+            ChatEngine.shared.resume(st)
         case "/rounds":
             if let v = Int(rest == "无限制" ? "-1" : rest), ToolRounds.steps.contains(v) {
                 let n = v

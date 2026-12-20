@@ -16,6 +16,9 @@ struct DesktopWindow: Identifiable {
     /// 窗口内字号倍率（0.9 ~ 1.3），每个窗口互不影响
     var fontScale: CGFloat = 1
     /// 是否最大化
+    var portraitCenter: CGPoint?
+    var portraitSize: CGSize?
+    var portraitZoomed = false
     var zoomed: Bool = false
     /// 最大化前的位置 / 大小，用于还原
     var savedCenter: CGPoint? = nil
@@ -127,7 +130,7 @@ enum DesktopWindowStyle {
         case .mac: return max(30, m.s(32))
         case .win95: return max(28, m.s(28))
         case .winxp: return max(30, m.s(32))
-        case .linux: return max(28, m.s(30))
+        case .linux: return max(36, m.s(36))
         case .material: return max(36, m.s(40))
         }
     }
@@ -323,11 +326,15 @@ struct DesktopWindowFrame<Content: View>: View {
     }
 
     /// 铺满工作区：横屏时是「最大化」的窗口，竖屏单栏时是前台窗口（不写回模型，横屏几何保持不变）
-    private var fillsArea: Bool { m.portrait || window.zoomed }
+    private var fillsArea: Bool { (m.portrait && style != .linux) || window.zoomed }
 
     private var size: CGSize {
         if fillsArea {
             return m.clampWindowSize(workArea.size, in: workArea)
+        }
+        if style == .linux, window.size == nil {
+            let fraction: CGFloat = m.portrait ? 0.90 : 0.76
+            return m.clampWindowSize(CGSize(width: workArea.width * fraction, height: workArea.height * 0.78), in: workArea)
         }
         let want = window.size ?? m.defaultWindowSize(in: workArea)
         return m.clampWindowSize(want, in: workArea)
@@ -375,6 +382,9 @@ struct DesktopWindowFrame<Content: View>: View {
             TapGesture().onEnded { onFocus() }
         )
         .position(x: center.x, y: center.y)
+        .onChange(of: m.portrait) { _, _ in
+            dragBase = nil; resizeBase = nil; resizeBaseCenter = nil
+        }
     }
 
     // MARK: 标题栏
@@ -405,7 +415,7 @@ struct DesktopWindowFrame<Content: View>: View {
         .contentShape(Rectangle())
         .gesture(titleDrag)
         .simultaneousGesture(
-            TapGesture(count: 2).onEnded { if !m.portrait { onZoom() } }
+            TapGesture(count: 2).onEnded { if !m.portrait || style == .linux { onZoom() } }
         )
     }
 
@@ -459,9 +469,7 @@ struct DesktopWindowFrame<Content: View>: View {
         case .linux:
             HStack(spacing: m.s(6)) {
                 linuxButton("[Aa]", color: Color(red: 0.55, green: 0.95, blue: 0.62), action: stepFont)
-                if !m.portrait {
-                    linuxButton("[+]", color: Color(red: 0.55, green: 0.95, blue: 0.62), action: onZoom)
-                }
+                linuxButton(window.zoomed ? "[−]" : "[+]", color: Color(red: 0.55, green: 0.95, blue: 0.62), action: onZoom)
                 linuxButton("[x]", color: Color(red: 1.0, green: 0.48, blue: 0.45), action: onClose)
             }
         case .material:
@@ -555,7 +563,7 @@ struct DesktopWindowFrame<Content: View>: View {
         DragGesture(minimumDistance: 6, coordinateSpace: CoordinateSpace.named("desktop"))
             .onChanged { value in
                 guard !fillsArea else { return }
-                if dragBase == nil { dragBase = center }
+                if dragBase == nil { dragBase = center; if style == .linux { onFocus() } }
                 let base = dragBase ?? center
                 let target = CGPoint(x: base.x + value.translation.width,
                                      y: base.y + value.translation.height)
@@ -583,7 +591,7 @@ struct DesktopWindowFrame<Content: View>: View {
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: max(9, m.s(10)), weight: .bold))
+                    .font(.system(size: style == .linux ? 16 : max(9, m.s(10)), weight: .bold))
                     .foregroundStyle(gripColor)
                     .padding(.trailing, style == .win95 ? 0 : m.s(4))
                     .padding(.bottom, style == .win95 ? 0 : m.s(4))
@@ -600,6 +608,7 @@ struct DesktopWindowFrame<Content: View>: View {
             .onChanged { value in
                 guard !fillsArea else { return }
                 if resizeBase == nil {
+                    if style == .linux { onFocus() }
                     resizeBase = size
                     resizeBaseCenter = center
                 }

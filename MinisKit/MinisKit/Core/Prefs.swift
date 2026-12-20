@@ -118,6 +118,7 @@ struct PreferencesView: View {
     @ObservedObject private var prefs = Prefs.shared
     @ObservedObject private var wallpaper = Wallpaper.shared
     @ObservedObject private var themeStore = ThemeStore.shared
+    @State private var previewWallpaper = false
     @State private var wallItem: PhotosPickerItem?
     @EnvironmentObject private var ai: AppState
     @EnvironmentObject private var sideload: SideloadStore
@@ -128,6 +129,11 @@ struct PreferencesView: View {
 
     var body: some View {
         Form {
+            Section("壁纸预览") {
+                Button { previewWallpaper = true } label: { Label("全屏预览 · 纯壁纸 / 对话效果", systemImage: "viewfinder") }
+                    .disabled(wallpaper.image == nil && wallpaper.style == "none")
+                    .fullScreenCover(isPresented: $previewWallpaper) { WallpaperPreview() }
+            }
             Section("主题") {
                 Picker("界面主题", selection: Binding(
                     get: { themeStore.theme },
@@ -204,7 +210,7 @@ struct PreferencesView: View {
                     Task {
                         if let d = try? await item.loadTransferable(type: Data.self),
                            let img = UIImage(data: d) {
-                            await MainActor.run { wallpaper.set(img) }
+                            await MainActor.run { wallpaper.style = "none"; wallpaper.set(img) }
                         }
                         await MainActor.run { wallItem = nil }
                     }
@@ -214,9 +220,10 @@ struct PreferencesView: View {
                     Image(uiImage: img)
                         .resizable()
                         .scaledToFill()
-                        .frame(height: 88)
+                        .frame(height: 150)
                         .frame(maxWidth: .infinity)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture { previewWallpaper = true }
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text("缩放").font(.caption)
@@ -236,7 +243,7 @@ struct PreferencesView: View {
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
-                        Slider(value: $wallpaper.dim, in: 0.3...0.95, step: 0.05)
+                        Slider(value: $wallpaper.dim, in: 0...0.95, step: 0.05)
                     }
 
                     HStack(spacing: 8) {

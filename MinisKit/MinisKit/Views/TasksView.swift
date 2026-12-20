@@ -428,6 +428,8 @@ struct MemoryPanel: View {
     @State private var editing = false
     @State private var open: Set<String> = []
     @State private var query = ""
+    @State private var draft = ""
+    @State private var remembered = false
 
     private var dailies: [(name: String, text: String)] {
         let k = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -437,9 +439,20 @@ struct MemoryPanel: View {
         }
     }
 
+    private func entries(_ scope: String) -> [MemoryStore.Entry] {
+        mem.entries.filter { $0.scope == scope }
+    }
+
+    private var draftIsEmpty: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                LumoSectionTitle(title: "记住一条")
+                rememberCard
+
                 LumoSectionTitle(title: "长期记忆")
                 globalCard
 
@@ -480,6 +493,10 @@ struct MemoryPanel: View {
                         dailyCard
                     }
                 }
+
+                if mem.hiddenCount > 0 {
+                    hiddenFooter
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 4)
@@ -488,6 +505,63 @@ struct MemoryPanel: View {
         .scrollDismissesKeyboard(.interactively)
         .onAppear { mem.reload() }
     }
+
+    // MARK: 显式记住一条
+
+    private var rememberCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                LumoIconTile(symbol: "square.and.pencil",
+                             gradient: [LumoTheme.blue, LumoTheme.violet],
+                             size: 30)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("写入今日日志")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(remembered ? "已记住 · 可在下方今日日志里逐条隐藏或重新显示"
+                                    : "写一条想让我记住的事，随时可以隐藏")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 0)
+
+                Button {
+                    let ok = mem.remember(draft)
+                    remembered = ok
+                    if ok {
+                        draft = ""
+                        open.insert(MemoryStore.dayName(Date()))
+                    }
+                } label: {
+                    Text("记住")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(draftIsEmpty ? Color.secondary : LumoTheme.violet)
+                }
+                .buttonStyle(.plain)
+                .disabled(draftIsEmpty)
+            }
+
+            TextField("例如：周五下午不要安排会议", text: $draft, axis: .vertical)
+                .font(.footnote)
+                .lineLimit(1...4)
+                .padding(10)
+                .background(Color.primary.opacity(0.045),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.6)
+                }
+                .onChange(of: draft) { _, _ in remembered = false }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lumoCard(radius: 22, tint: LumoTheme.blue)
+    }
+
+    // MARK: 长期记忆
 
     private var globalCard: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -548,7 +622,7 @@ struct MemoryPanel: View {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.6)
                     }
-            } else {
+            } else if entries("GLOBAL").isEmpty {
                 Text(mem.global.isEmpty ? "(空) 在对话里说「记住…」就会写到这里" : mem.global)
                     .font(.system(size: 12.5, design: .monospaced))
                     .foregroundStyle(mem.global.isEmpty ? Color.secondary : Color.primary)
@@ -557,12 +631,25 @@ struct MemoryPanel: View {
                     .padding(10)
                     .background(Color.primary.opacity(0.04),
                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(entries("GLOBAL")) { e in
+                        if e.id != entries("GLOBAL").first?.id {
+                            LumoRowDivider(leading: 15)
+                        }
+                        entryRow(e)
+                    }
+                }
+                .background(Color.primary.opacity(0.04),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
         .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .lumoCard(radius: 22, tint: LumoTheme.violet)
     }
+
+    // MARK: 每日日志
 
     private var dailyCard: some View {
         VStack(spacing: 0) {
@@ -600,18 +687,99 @@ struct MemoryPanel: View {
                     .buttonStyle(.plain)
 
                     if open.contains(d.name) {
-                        Text(d.text.isEmpty ? "(空)" : d.text)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 15)
-                            .padding(.bottom, 12)
+                        let list = entries(d.name)
+                        if list.isEmpty {
+                            Text(d.text.isEmpty ? "(空)" : d.text)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 15)
+                                .padding(.bottom, 12)
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(list) { e in
+                                    if e.id != list.first?.id {
+                                        LumoRowDivider(leading: 15)
+                                    }
+                                    entryRow(e)
+                                }
+                            }
+                            .padding(.bottom, 4)
+                        }
                     }
                 }
             }
         }
         .lumoCard(radius: 22)
+    }
+
+    // MARK: 单条记忆（隐藏 / 重新显示）
+
+    private func entryRow(_ e: MemoryStore.Entry) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                if !e.heading.isEmpty || e.isHidden {
+                    HStack(spacing: 6) {
+                        if !e.heading.isEmpty {
+                            Text(e.heading.replacingOccurrences(of: "## ", with: ""))
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
+                        if e.isHidden {
+                            Text("已隐藏")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.orange)
+                        }
+                    }
+                }
+                Text(e.text)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(e.isHidden ? Color.secondary : Color.primary)
+                    .strikethrough(e.isHidden, color: .secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Button {
+                mem.toggleHidden(e)
+            } label: {
+                Label(e.isHidden ? "重新显示" : "隐藏",
+                      systemImage: e.isHidden ? "eye" : "eye.slash")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(e.isHidden ? LumoTheme.violet : Color.secondary)
+                    .fixedSize()
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 12)
+    }
+
+    private var hiddenFooter: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "eye.slash")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.orange)
+                Text("已隐藏 \(mem.hiddenCount) 条")
+                    .font(.footnote.weight(.medium))
+                Spacer(minLength: 0)
+                Button("全部重新显示") {
+                    mem.unhideAll()
+                }
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(LumoTheme.violet)
+                .buttonStyle(.plain)
+            }
+            Text("隐藏只是标记：原 .md 记录仍然保留，但不会再出现在 memory_get 的任何检索结果里。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lumoCard(radius: 18)
     }
 
     private func toggle(_ name: String) {
@@ -622,6 +790,7 @@ struct MemoryPanel: View {
         }
     }
 }
+
 
 // MARK: - 技能
 

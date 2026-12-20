@@ -23,6 +23,15 @@ import Foundation
         precondition(JSONSerialization.isValidJSONObject(body))
         let other = await llm.openAIMessages("", history, provider: Provider(), hasTools: true)
         precondition(other.allSatisfy { $0["reasoning_content"] == nil })
+        var interrupted = call
+        interrupted.toolCalls.append(ToolCall(id: "y", name: "fs_edit", arguments: "{}"))
+        var cp = RunCheckpoint()
+        cp.messageID = interrupted.id; cp.pendingIDs = ["y"]
+        var paused = [ChatMessage.user("unit"), interrupted, ChatMessage(role: .tool, text: "saved", toolCallID: "x")]
+        RunRecovery.reconcile(&paused, checkpoint: &cp)
+        precondition(paused.count == 4 && paused[2].text == "saved" && paused[3].toolCallID == "y")
+        precondition(cp.uncertain == ["fs_edit"] && !ChatMessage.system("已停止").modelVisible)
+        precondition(LLMService.sanitize(paused) == paused)
         print("Lumo replay checks passed")
     }
 }

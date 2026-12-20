@@ -94,8 +94,8 @@ final class Wallpaper: ObservableObject {
 
     func set(_ img: UIImage) {
         // 压缩存储，避免占空间
-        let small = Self.downscale(img, maxSide: 1400)
-        if let d = small.jpegData(compressionQuality: 0.82) {
+        let small = Self.downscale(img, maxSide: 3000)
+        if let d = small.jpegData(compressionQuality: 0.95) {
             try? d.write(to: fileURL, options: .atomic)
         }
         image = small
@@ -157,12 +157,14 @@ final class Wallpaper: ObservableObject {
     }
 
     static func downscale(_ img: UIImage, maxSide: CGFloat) -> UIImage {
-        let w = img.size.width, h = img.size.height
+        let w = img.size.width * img.scale, h = img.size.height * img.scale
         guard w > 0, h > 0 else { return img }
         let s = min(1, maxSide / max(w, h))
         guard s < 1 else { return img }
         let size = CGSize(width: w * s, height: h * s)
-        return UIGraphicsImageRenderer(size: size).image { _ in
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
             img.draw(in: CGRect(origin: .zero, size: size))
         }
     }

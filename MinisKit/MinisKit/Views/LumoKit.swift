@@ -5,6 +5,8 @@ import SwiftUI
 // 工作区、控制台、任务、设置这些常用页面共用这一套小部件，
 // 视觉规则全部来自 Views/LumoUI.swift：蓝紫克制、深浅色双值、跟随动态字体。
 // 只放「结构件」，不放业务逻辑。
+// 清晰流畅模式（pref.crisp，默认 true）下：卡片去毛玻璃 / 去阴影、按钮去高光与投影，
+// 设置页由 LumoCrispCard 提供显眼的总开关；关掉即恢复原光感画质。
 
 // MARK: - 搜索框
 
@@ -14,6 +16,8 @@ struct LumoSearchField: View {
     @Binding var text: String
     var onSubmit: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
+    /// 清晰流畅模式：浅色也不再用毛玻璃
+    @AppStorage("pref.crisp") private var crisp = true
 
     var body: some View {
         HStack(spacing: 8) {
@@ -43,7 +47,8 @@ struct LumoSearchField: View {
         .background {
             Capsule().fill(scheme == .dark
                            ? AnyShapeStyle(Color.white.opacity(0.07))
-                           : AnyShapeStyle(Material.ultraThinMaterial))
+                           : (crisp ? AnyShapeStyle(Color.black.opacity(0.045))
+                                    : AnyShapeStyle(Material.ultraThinMaterial)))
         }
         .overlay {
             Capsule().strokeBorder(LinearGradient(
@@ -61,6 +66,7 @@ struct LumoSegmentBar: View {
     @Binding var selection: Int
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("pref.crisp") private var crisp = true
 
     var body: some View {
         HStack(spacing: 4) {
@@ -68,7 +74,7 @@ struct LumoSegmentBar: View {
                 let on = (i == selection)
                 Button {
                     guard i != selection else { return }
-                    if LumoMotion.allowed(reduceMotion) {
+                    if !crisp, LumoMotion.allowed(reduceMotion) {
                         withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                             selection = i
                         }
@@ -86,8 +92,8 @@ struct LumoSegmentBar: View {
                         .background {
                             if on {
                                 Capsule().fill(LumoTheme.solidGradient)
-                                    .shadow(color: LumoTheme.violet.opacity(0.30),
-                                            radius: 6, x: 0, y: 3)
+                                    .lumoShadow(LumoTheme.violet.opacity(0.30),
+                                                radius: 6, y: 3, enabled: !crisp)
                             }
                         }
                         .contentShape(Capsule())
@@ -167,6 +173,7 @@ struct LumoGradientButton: View {
     var icon: String = "plus"
     var enabled: Bool = true
     let action: () -> Void
+    @AppStorage("pref.crisp") private var crisp = true
 
     var body: some View {
         Button(action: action) {
@@ -183,19 +190,91 @@ struct LumoGradientButton: View {
             .background {
                 ZStack {
                     Capsule().fill(LumoTheme.solidGradient)
-                    LumoTheme.sheen.clipShape(Capsule())
+                    if !crisp { LumoTheme.sheen.clipShape(Capsule()) }
                 }
                 .opacity(enabled ? 1 : 0.45)
             }
             .overlay {
                 Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.6)
             }
-            .shadow(color: enabled ? LumoTheme.violet.opacity(0.28) : Color.clear,
-                    radius: 8, x: 0, y: 4)
+            .lumoShadow(LumoTheme.violet.opacity(0.28), radius: 8, y: 4,
+                        enabled: enabled && !crisp)
         }
         .buttonStyle(LumoPressStyle(scale: 0.98))
         .disabled(!enabled)
         .accessibilityLabel(title)
+    }
+}
+
+// MARK: - 清晰流畅模式开关
+
+/// 设置页顶部的画质开关卡片：默认开启清晰流畅（减少毛玻璃 / 模糊 / 阴影 / 循环动画），
+/// 关掉即刻回到原来的光感画质。直接读写 `pref.crisp`，与 LumoUI 里各组件同一个 key。
+struct LumoCrispCard: View {
+    @AppStorage("pref.crisp") private var crisp = true
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                LumoIconTile(symbol: crisp ? "bolt.fill" : "sparkles",
+                             gradient: crisp
+                                ? [LumoTheme.cyan, LumoTheme.blue]
+                                : [LumoTheme.violet, Color(red: 0.83, green: 0.36, blue: 0.93)],
+                             size: 36)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("清晰流畅模式")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        LumoPill(text: crisp ? "默认 · 已开启" : "原画质",
+                                 icon: crisp ? "checkmark.circle.fill" : "wand.and.stars",
+                                 tint: crisp ? Color(red: 0.18, green: 0.72, blue: 0.48) : LumoTheme.violet)
+                    }
+                    Text(crisp
+                         ? "已减少毛玻璃、模糊光斑、阴影与循环动画，更省电、滚动更跟手。关掉可回到原来的光感画质。"
+                         : "正在用原来的光感画质（毛玻璃 / 柔光 / 阴影 / 动效）。卡顿或发热时可打开清晰流畅。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                }
+
+                Spacer(minLength: 6)
+
+                Toggle("", isOn: $crisp)
+                    .labelsHidden()
+                    .tint(LumoTheme.blue)
+                    .accessibilityLabel("清晰流畅模式")
+                    .accessibilityValue(crisp ? "开启" : "关闭")
+            }
+            .padding(.horizontal, 15)
+            .padding(.vertical, 13)
+
+            LumoRowDivider(leading: 15)
+
+            HStack(spacing: 6) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+                Text("全局即时生效：对话、设置、工作区等 iOS 原生界面；Win95 / XP / Linux / macOS 等桌面主题保留自己的风格。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 15)
+            .padding(.vertical, 10)
+        }
+        .lumoCard(radius: 22, tint: LumoTheme.violet)
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(LumoTheme.gradient, lineWidth: 1.0)
+                .opacity(scheme == .dark ? 0.62 : 0.42)
+        }
+        .lumoAppear()
     }
 }
 
