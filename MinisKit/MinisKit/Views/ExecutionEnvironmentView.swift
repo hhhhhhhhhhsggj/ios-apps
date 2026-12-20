@@ -33,7 +33,6 @@ struct ExecutionEnvironmentView: View {
                 header
                 modelCard
                 toolsCard
-                environmentCard
                 networkCard
                 backgroundCard
                 permissionStatusCard
