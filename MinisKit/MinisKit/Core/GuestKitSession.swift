@@ -395,7 +395,7 @@ final class GuestKitVT {
     // MARK: 输入字节
 
     func feed(_ data: Data) {
-        for byte in data { feed(byte) }
+        for byte in data { feed(byte: byte) }
     }
 
     func feed(byte: UInt8) {
