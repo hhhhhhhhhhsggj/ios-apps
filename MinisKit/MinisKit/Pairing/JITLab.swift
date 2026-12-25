@@ -129,7 +129,7 @@ enum JITLab {
             available: exec.allowed,
             detail: exec.allowed
                 ? "已经可以申请可执行内存，JIT 直接可用。"
-                : "内核拒绝 PROT_EXEC 内存（errno \(exec.errno)）：需要 dynamic-codesigning 权限，或处在调试器下。"))
+                : "内核拒绝 PROT_EXEC 内存（errno \(exec.code)）：需要 dynamic-codesigning 权限，或处在调试器下。"))
         routes.append(JITRoute(
             name: "TrollStore（dynamic-codesigning）",
             available: dyn,
