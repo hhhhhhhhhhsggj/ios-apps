@@ -20,7 +20,26 @@ import CryptoKit
 
 // MARK: - 目录条目
 
-struct LocalModelSpec: Identifiable, Codable, Hashable {
+// MARK: - 下载源（官方 Hugging Face / 用户自定义镜像）
+
+/// 下载源只影响「从哪里取字节」，不改变目录固定的 revision、字节数与 SHA-256。
+/// 自定义镜像必须沿用 Hugging Face 的路径结构 `/<repo>/resolve/<revision>/<file>`，
+/// 落盘前仍按目录里的固定 SHA-256 与字节数校验，不一致的镜像内容一律丢弃。
+enum LocalModelDownloadSource: String, Codable, CaseIterable, Identifiable, Sendable {
+    case huggingFace
+    case customMirror
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .huggingFace: return "Hugging Face 官方"
+        case .customMirror: return "自定义镜像"
+        }
+    }
+}
+
+struct LocalModelSpec: Identifiable, Codable, Hashable, Sendable {
     /// 稳定标识（同时是已安装记录的主键）
     let id: String
     /// 模型家族，如 "Qwen2.5"
@@ -65,6 +84,23 @@ struct LocalModelSpec: Identifiable, Codable, Hashable {
         comps.host = "huggingface.co"
         comps.path = "/\(repoID)/resolve/\(revision)/\(fileName)"
         return comps.url ?? URL(string: "https://huggingface.co/\(repoID)/resolve/\(revision)/\(fileName)")!
+    }
+
+    /// 按当前下载源生成直链：官方源固定 huggingface.co；自定义镜像只替换根地址，
+    /// 仓库路径、固定 revision 与文件名保持不变。镜像根地址无效时返回 nil（绝不静默回退官方）。
+    func downloadURL(for source: LocalModelDownloadSource, mirrorBaseURL: String?) -> URL? {
+        switch source {
+        case .huggingFace:
+            return downloadURL
+        case .customMirror:
+            guard let base = LocalModelKit.normalizedMirrorBaseURL(mirrorBaseURL),
+                  var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+                return nil
+            }
+            let prefix = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
+            comps.path = prefix + "/\(repoID)/resolve/\(revision)/\(fileName)"
+            return comps.url
+        }
     }
 
     var humanSize: String { LocalModelKit.formatBytes(byteCount) }
@@ -268,6 +304,32 @@ enum LocalModelKit {
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return base.appendingPathComponent("LocalModels", isDirectory: true)
+    }
+
+    /// 规范化并校验用户填写的镜像根地址：只接受 https、无账号/查询/片段、路径不含 `..`；
+    /// 去掉末尾 `/`，返回可直接拼接 `/<repo>/resolve/<revision>/<file>` 的根 URL。
+    static func normalizedMirrorBaseURL(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        guard var comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(), scheme == "https",
+              let host = comps.host, !host.isEmpty,
+              comps.user == nil, comps.password == nil,
+              comps.query == nil, comps.fragment == nil else {
+            return nil
+        }
+        var path = comps.path
+        if path.contains("..") { return nil }
+        while path.hasSuffix("/") { path.removeLast() }
+        comps.scheme = "https"
+        comps.path = path
+        guard let url = comps.url, url.host != nil else { return nil }
+        let text = url.absoluteString
+        if text.hasSuffix("/") {
+            return URL(string: String(text.dropLast()))
+        }
+        return url
     }
 
     static func partURL(for finalURL: URL) -> URL {
@@ -605,6 +667,9 @@ struct LocalModelRecord: Codable, Equatable, Identifiable {
 struct LocalModelPersistedState: Codable {
     var version: Int = 1
     var records: [LocalModelRecord] = []
+    /// 新增字段用可选类型：旧版 state.json 没有这两个键时仍能正常解码，不会被当成损坏而丢记录。
+    var downloadSource: LocalModelDownloadSource? = nil
+    var mirrorBaseURL: String? = nil
 }
 
 // MARK: - 运行期状态
@@ -1053,10 +1118,15 @@ final class LocalModelStore: ObservableObject {
     @Published private(set) var isImporting = false
     @Published private(set) var importBytesDone: Int64 = 0
     @Published private(set) var importTotalBytes: Int64 = 0
+    /// 当前下载源：只决定从官方 HF 还是用户自定义镜像取字节；校验值始终来自目录固定常量。
+    @Published private(set) var downloadSource: LocalModelDownloadSource = .huggingFace
+    @Published private(set) var mirrorBaseURL: String = ""
 
     private var records: [String: LocalModelRecord] = [:]
     private var transfers: [String: LocalModelTransfer] = [:]
     private var queue: [String] = []
+    /// 正在进行的传输实际使用的下载地址（写入安装记录时用，避免把镜像下载记成官方地址）。
+    private var activeSourceURLs: [String: URL] = [:]
 
     // MARK: 初始化
 
@@ -1157,24 +1227,77 @@ final class LocalModelStore: ObservableObject {
         reloadFromDisk()
     }
 
+    // MARK: 下载源切换
+
+    /// 当前源对指定模型解析出的下载地址；自定义镜像无效时为 nil（下载会明确报错，不偷偷换回官方）。
+    func downloadURL(for spec: LocalModelSpec) -> URL? {
+        spec.downloadURL(for: downloadSource, mirrorBaseURL: mirrorBaseURL)
+    }
+
+    /// 当前源的主机名（界面展示用）。
+    var downloadSourceHost: String {
+        switch downloadSource {
+        case .huggingFace:
+            return "huggingface.co"
+        case .customMirror:
+            return LocalModelKit.normalizedMirrorBaseURL(mirrorBaseURL)?.host ?? mirrorBaseURL
+        }
+    }
+
+    /// 当前是否有传输正在运行（切换下载源时用于给出准确提示）。
+    var activeTransferCount: Int { transfers.count }
+
+    /// 切换下载源。切到自定义镜像时校验并规范化地址；失败返回错误文案且不改动当前选择。
+    /// 已经开始的传输保持原地址；暂停后继续、或新发起的下载使用新源，最终都以固定 SHA-256 为准。
+    @discardableResult
+    func setDownloadSource(_ source: LocalModelDownloadSource, mirrorBaseURL: String? = nil) -> String? {
+        switch source {
+        case .huggingFace:
+            downloadSource = .huggingFace
+            if let mirrorBaseURL {
+                self.mirrorBaseURL = mirrorBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            lastError = nil
+            persist()
+            return nil
+        case .customMirror:
+            let raw = mirrorBaseURL ?? self.mirrorBaseURL
+            guard let normalized = LocalModelKit.normalizedMirrorBaseURL(raw) else {
+                return "镜像地址无效：请填写 https:// 开头的根地址（例如 https://hf-mirror.com），不要带账号、查询参数或片段。"
+            }
+            mirrorBaseURL = normalized.absoluteString
+            downloadSource = .customMirror
+            lastError = nil
+            persist()
+            return nil
+        }
+    }
+
     // MARK: 下载 / 导入前告知
 
-    /// 下载确认文案：明确网络流量、本地存储、内存建议与许可
+    /// 下载确认文案：明确网络流量、下载源、本地存储、内存建议与许可
     func disclosure(for spec: LocalModelSpec) -> LocalModelDisclosure {
         let part = rawPartBytes(for: spec)
         let already = min(part, spec.byteCount)
         let remaining = max(0, spec.byteCount - already)
         let free = freeDiskBytes
+        let sourceText: String
+        switch downloadSource {
+        case .huggingFace:
+            sourceText = "来源是 Hugging Face 官方直链、固定版本 \(spec.revision.prefix(10))…"
+        case .customMirror:
+            sourceText = "来源是用户自定义镜像 \(downloadSourceHost)、固定版本 \(spec.revision.prefix(10))…（目录固定的字节数与 SHA-256 不变）"
+        }
         var lines: [String] = []
         if remaining > 0 {
             let prefix = already > 0 ? "（将从 \(LocalModelKit.formatBytes(already)) 处断点继续）" : ""
-            lines.append("网络流量：约 \(LocalModelKit.formatBytes(remaining))\(prefix)。来源是 Hugging Face 官方直链、固定版本 \(spec.revision.prefix(10))…；若未连 Wi-Fi，这部分流量会计入蜂窝数据，建议在 Wi-Fi 下下载。")
+            lines.append("网络流量：约 \(LocalModelKit.formatBytes(remaining))\(prefix)。\(sourceText)；若未连 Wi-Fi，这部分流量会计入蜂窝数据，建议在 Wi-Fi 下下载。")
         } else {
             lines.append("网络流量：不需要。临时文件已下载完整，只做本地 SHA-256 校验后落盘。")
         }
         lines.append("本地存储：约 \(LocalModelKit.formatBytes(spec.byteCount))。先写入同目录的临时 `.part` 文件，校验通过后原子重命名为 \(spec.fileName)，两者不重复占用。")
         lines.append("内存建议：运行期峰值约 \(LocalModelKit.formatBytes(Int64(spec.peakMemoryMB) * 1_000_000))（理论估算：权重 + 上下文 \(spec.contextLength) token 的 KV 缓存 + 运行时开销，并非真机实测），建议设备内存 ≥ \(spec.recommendedDeviceRAMGB) GB。")
-        lines.append("校验与保护：下载完成后按固定 SHA-256 校验，不通过会丢弃临时文件；已存在的同名模型不会被覆盖。可随时暂停 / 继续 / 取消，已下载的部分会保留以便续传。")
+        lines.append("校验与保护：无论使用官方直链还是自定义镜像，下载完成后都按目录固定的字节数与 SHA-256 校验；不一致会丢弃临时文件、绝不落盘。已存在的同名模型不会被覆盖。可随时暂停 / 继续 / 取消，已下载的部分会保留以便续传。")
         if let free {
             let enough = free >= remaining + LocalModelKit.diskSafetyMargin
             lines.append("当前可用存储：约 \(LocalModelKit.formatBytes(free))" + (enough ? "，空间充足。" : "，空间不足，请先清理后再下载。"))
@@ -1183,9 +1306,12 @@ final class LocalModelStore: ObservableObject {
             lines.append("注意：\(warning)")
         }
         lines.append("许可：\(spec.license)。\(spec.licenseNote)")
+        let title = downloadSource == .customMirror
+            ? "从自定义镜像下载 \(spec.displayName)？"
+            : "下载 \(spec.displayName)？"
         return LocalModelDisclosure(id: "download:\(spec.id)",
                                     kind: .download,
-                                    title: "下载 \(spec.displayName)？",
+                                    title: title,
                                     networkBytes: remaining,
                                     localBytes: spec.byteCount,
                                     freeSpaceBytes: free,
@@ -1231,6 +1357,13 @@ final class LocalModelStore: ObservableObject {
         if transfers[spec.id] != nil || queue.contains(spec.id) { return }
         if case .verifying = entries[index].status { return }
         lastError = nil
+        if downloadURL(for: spec) == nil {
+            let message = "当前下载源地址无效：请在下载源设置里填写 https:// 开头的镜像根地址，或切回 Hugging Face 官方。"
+            entries[index].status = .failed(message)
+            entries[index].errorMessage = message
+            lastError = message
+            return
+        }
 
         // 磁盘空间检查（已有断点只算剩余部分 + 余量）
         let existing = rawPartBytes(for: spec)
@@ -1351,7 +1484,9 @@ final class LocalModelStore: ObservableObject {
             lastError = LocalModelError.notInstalled(id).errorDescription
             return
         }
-        let expected = entries[index].spec?.sha256 ?? records[id]?.actualSHA256
+        let expected = entries[index].spec?.sha256
+            ?? records[id]?.expectedSHA256
+            ?? records[id]?.actualSHA256
         entries[index].status = .verifying
         entries[index].bytesPerSecond = 0
         entries[index].errorMessage = nil
@@ -1387,6 +1522,7 @@ final class LocalModelStore: ObservableObject {
             entries[idx].errorMessage = ok ? nil : message
             lastError = ok ? nil : message
             if var record = records[id] {
+                if record.expectedSHA256 == nil { record.expectedSHA256 = expected ?? record.actualSHA256 }
                 record.actualSHA256 = actual
                 record.verified = ok
                 records[id] = record
@@ -1459,7 +1595,7 @@ final class LocalModelStore: ObservableObject {
                                       specID: destination.matchedSpec?.id,
                                       displayName: destination.matchedSpec?.displayName ?? candidate.fileName,
                                       byteCount: size,
-                                      expectedSHA256: destination.matchedSpec?.sha256,
+                                      expectedSHA256: destination.matchedSpec?.sha256 ?? sha256.lowercased(),
                                       actualSHA256: sha256.lowercased(),
                                       verified: true,
                                       isImported: destination.matchedSpec == nil,
@@ -1523,6 +1659,10 @@ final class LocalModelStore: ObservableObject {
             return
         }
         let partURL = LocalModelKit.partURL(for: finalURL)
+        guard let sourceURL = downloadURL(for: spec) else {
+            failEntry(spec.id, message: "当前下载源地址无效：请填写 https:// 开头的镜像根地址，或切回 Hugging Face 官方。")
+            return
+        }
         var existing = LocalModelKit.fileSize(partURL) ?? 0
         if existing > spec.byteCount {
             // 脏断点，丢弃重来
@@ -1530,18 +1670,20 @@ final class LocalModelStore: ObservableObject {
             existing = 0
         }
         if existing >= spec.byteCount, spec.byteCount > 0 {
-            // 上次已下载完整但校验被中断 → 直接进入校验
+            // 上次已下载完整但校验被中断 → 直接进入校验（仍按目录固定 SHA-256，不信任已有字节）
             entries[index].status = .verifying
             entries[index].bytesDone = existing
             entries[index].bytesPerSecond = 0
-            Task { await self.finishDownload(spec.id) }
+            activeSourceURLs[spec.id] = sourceURL
+            Task { await self.finishDownload(spec.id, sourceURL: sourceURL) }
             return
         }
         entries[index].status = .downloading
         entries[index].bytesDone = existing
         entries[index].bytesPerSecond = 0
         entries[index].errorMessage = nil
-        let transfer = LocalModelTransfer(sourceURL: spec.downloadURL,
+        activeSourceURLs[spec.id] = sourceURL
+        let transfer = LocalModelTransfer(sourceURL: sourceURL,
                                           partURL: partURL,
                                           expectedBytes: spec.byteCount,
                                           existingBytes: existing)
@@ -1563,6 +1705,7 @@ final class LocalModelStore: ObservableObject {
             entries[index].bytesPerSecond = bps
         case .paused(let done):
             transfers.removeValue(forKey: id)
+            activeSourceURLs.removeValue(forKey: id)
             guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
             entries[index].status = .paused
             entries[index].bytesDone = done
@@ -1570,6 +1713,7 @@ final class LocalModelStore: ObservableObject {
             pump()
         case .cancelled:
             transfers.removeValue(forKey: id)
+            activeSourceURLs.removeValue(forKey: id)
             guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
             entries[index].status = .available
             entries[index].bytesDone = 0
@@ -1578,6 +1722,7 @@ final class LocalModelStore: ObservableObject {
             pump()
         case .failed(let message):
             transfers.removeValue(forKey: id)
+            activeSourceURLs.removeValue(forKey: id)
             guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
             let kept = entries[index].spec.map { min(rawPartBytes(for: $0), $0.byteCount) } ?? entries[index].bytesDone
             entries[index].status = .failed(message)
@@ -1588,11 +1733,12 @@ final class LocalModelStore: ObservableObject {
             pump()
         case .completed(let written):
             transfers.removeValue(forKey: id)
+            let usedSource = activeSourceURLs.removeValue(forKey: id)
             guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
             entries[index].status = .verifying
             entries[index].bytesDone = written
             entries[index].bytesPerSecond = 0
-            Task { await self.finishDownload(id) }
+            Task { await self.finishDownload(id, sourceURL: usedSource) }
         }
     }
 
@@ -1605,7 +1751,7 @@ final class LocalModelStore: ObservableObject {
     }
 
     /// 落盘后的校验与发布（后台线程读盘，不阻塞主线程）
-    private func finishDownload(_ id: String) async {
+    private func finishDownload(_ id: String, sourceURL: URL?) async {
         guard let index = entries.firstIndex(where: { $0.id == id }), let spec = entries[index].spec else { return }
         guard let finalURL = LocalModelKit.safeChild(named: spec.fileName, in: modelsDirectory) else {
             failEntry(id, message: LocalModelError.pathEscape.errorDescription ?? "路径越界")
@@ -1632,6 +1778,7 @@ final class LocalModelStore: ObservableObject {
             let size = LocalModelKit.fileSize(finalURL) ?? spec.byteCount
             let verified = digest.lowercased() == spec.sha256
             let now = Date()
+            let usedSource = sourceURL ?? downloadURL(for: spec) ?? spec.downloadURL
             records[id] = LocalModelRecord(id: id,
                                            fileName: spec.fileName,
                                            specID: id,
@@ -1641,7 +1788,7 @@ final class LocalModelStore: ObservableObject {
                                            actualSHA256: digest,
                                            verified: verified,
                                            isImported: false,
-                                           sourceURL: spec.downloadURL.absoluteString,
+                                           sourceURL: usedSource.absoluteString,
                                            installedAt: now)
             entries[idx].status = .installed(verified: verified)
             entries[idx].verified = verified
@@ -1670,6 +1817,24 @@ final class LocalModelStore: ObservableObject {
     private func reloadFromDisk() {
         let fm = FileManager.default
         let persisted = loadPersistedState()
+
+        // 恢复用户选择的下载源；旧版 state.json 没有这两个键 → 保持官方源。
+        if let storedMirror = persisted.mirrorBaseURL {
+            mirrorBaseURL = storedMirror
+        }
+        if let storedSource = persisted.downloadSource {
+            switch storedSource {
+            case .huggingFace:
+                downloadSource = .huggingFace
+            case .customMirror:
+                if LocalModelKit.normalizedMirrorBaseURL(mirrorBaseURL) != nil {
+                    downloadSource = .customMirror
+                } else {
+                    downloadSource = .huggingFace
+                    lastError = "已保存的自定义镜像地址无效，已回到 Hugging Face 官方源。"
+                }
+            }
+        }
 
         // 清理上次崩溃残留的导入暂存文件（导入不可续，需重新选文件）
         if let names = try? fm.contentsOfDirectory(atPath: modelsDirectory.path) {
@@ -1719,7 +1884,7 @@ final class LocalModelStore: ObservableObject {
                                                        actualSHA256: entry.actualSHA256,
                                                        verified: verified,
                                                        isImported: false,
-                                                       sourceURL: spec.downloadURL.absoluteString,
+                                                       sourceURL: old?.sourceURL ?? spec.downloadURL.absoluteString,
                                                        installedAt: stamp)
                 try? fm.removeItem(at: partURL)
             } else if let partSize = LocalModelKit.fileSize(partURL), partSize > 0 {
@@ -1741,8 +1906,12 @@ final class LocalModelStore: ObservableObject {
             guard !LocalModelCatalog.all.contains(where: { $0.fileName == record.fileName }) else { continue }
             guard let finalURL = LocalModelKit.safeChild(named: record.fileName, in: modelsDirectory),
                   let size = LocalModelKit.fileSize(finalURL), size > 0 else { continue }
-            let verified = record.verified && record.actualSHA256 != nil
+            // 导入时记下的 SHA-256 / 大小就是这台机器的校验锚点：
+            // 文件在外部被改过（大小变化）就不能再显示「已校验」；旧记录没有 expectedSHA256 时用当时算出的哈希补锚点。
+            let sizeOK = record.byteCount <= 0 || size == record.byteCount
+            let verified = record.verified && record.actualSHA256 != nil && sizeOK
             var fixed = record
+            if fixed.expectedSHA256 == nil { fixed.expectedSHA256 = record.actualSHA256 }
             fixed.byteCount = size
             fixed.verified = verified
             newRecords[record.id] = fixed
@@ -1756,7 +1925,7 @@ final class LocalModelStore: ObservableObject {
                                                    installedAt: record.installedAt,
                                                    verified: verified,
                                                    actualSHA256: record.actualSHA256,
-                                                   errorMessage: nil))
+                                                   errorMessage: verified ? nil : (sizeOK ? nil : "文件大小与导入时不一致，请重新校验或重新导入")))
         }
         importedEntries.sort { ($0.installedAt ?? .distantPast) > ($1.installedAt ?? .distantPast) }
 
@@ -1776,7 +1945,10 @@ final class LocalModelStore: ObservableObject {
     }
 
     private func persist() {
-        let state = LocalModelPersistedState(version: 1, records: recordsArray.sorted { $0.id < $1.id })
+        let state = LocalModelPersistedState(version: 1,
+                                             records: recordsArray.sorted { $0.id < $1.id },
+                                             downloadSource: downloadSource,
+                                             mirrorBaseURL: mirrorBaseURL.isEmpty ? nil : mirrorBaseURL)
         do {
             try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
             let encoder = JSONEncoder()

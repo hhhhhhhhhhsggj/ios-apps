@@ -117,7 +117,25 @@ FOUND="$(find "${TMP}/unzip" -maxdepth 4 -type d -name 'llama.xcframework' | hea
 
 mkdir -p "${DEST_DIR}"
 rm -rf "${DEST}"
-cp -R "${FOUND}" "${DEST}"
+# iSH 文件系统可能禁止创建 ZIP 里的 macOS framework 符号链接；只复制 iOS arm64 slice，
+# 并把其内部 Versions/Current 链接展开为真实文件，避免准备阶段因权限中断。
+mkdir -p "${DEST}/ios-arm64"
+python3 - "${FOUND}/ios-arm64/llama.framework" "${DEST}/ios-arm64/llama.framework" <<'PY'
+import os, shutil, sys
+src, dst = sys.argv[1:]
+def copy_tree(a, b):
+    os.makedirs(b, exist_ok=True)
+    for name in os.listdir(a):
+        x, y = os.path.join(a,name), os.path.join(b,name)
+        if os.path.islink(x):
+            target = os.path.realpath(x)
+            if os.path.isdir(target): copy_tree(target,y)
+            else: shutil.copy2(target,y)
+        elif os.path.isdir(x): copy_tree(x,y)
+        else: shutil.copy2(x,y)
+copy_tree(src,dst)
+PY
+cp "${FOUND}/Info.plist" "${DEST}/Info.plist"
 chmod -R u+w "${DEST}"
 
 verify_tree || fail "解压后的 xcframework 不完整"

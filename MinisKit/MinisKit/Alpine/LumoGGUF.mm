@@ -666,6 +666,12 @@ int32_t lumo_gguf_generate(lumo_gguf_session * s,
 
         const int32_t rc = llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch);
         if (rc != 0) {
+            if (s->stop.load(std::memory_order_relaxed)) {
+                // abort_callback 触发的返回码不是真正的解码失败：按“用户停止”上报，
+                // 上层据此把已生成内容（此处为空）正常收尾，而不是抛推理错误。
+                lumo_set_error(error, error_size, "已停止");
+                return LUMO_GGUF_ERR_CANCELED;
+            }
             char msg[128];
             snprintf(msg, sizeof(msg), "处理提示失败（llama_process 返回 %d，可能上下文/内存不足）", rc);
             lumo_set_error(error, error_size, msg);
@@ -733,6 +739,10 @@ int32_t lumo_gguf_generate(lumo_gguf_session * s,
         llama_batch_ext_set_output_logits(s->batch, idx, true);
         const int32_t rc = llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch);
         if (rc != 0) {
+            if (s->stop.load(std::memory_order_relaxed)) {
+                // 停止请求被 abort_callback 截断当前解码：当作正常收尾，保留已生成的文本。
+                break;
+            }
             char msg[128];
             snprintf(msg, sizeof(msg), "生成中断（llama_process 返回 %d）", rc);
             lumo_set_error(error, error_size, msg);

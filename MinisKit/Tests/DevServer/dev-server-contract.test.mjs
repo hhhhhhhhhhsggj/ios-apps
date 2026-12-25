@@ -186,3 +186,48 @@ test('行为测试覆盖关键路径，且不扫描/探测真机网络', () => {
   assert.match(check, /inet_addr\("127\.0\.0\.1"\)/)
   assert.doesNotMatch(check, /URLSession|NWBrowser|nmap|curl /)
 })
+
+test('重启等待旧 listener 释放，端口冲突明确提示（不伪装成功）', () => {
+  assert.match(core, /static let listenerReleaseTimeout: TimeInterval = 2\.5/)
+  assert.match(core, /awaitRetiredListenerRelease\(\)/)
+  assert.match(core, /private func awaitRetiredListenerRelease\(timeout: TimeInterval = DevHTTPServer\.listenerReleaseTimeout\)/)
+  assert.match(core, /private final class ListenerLifecycle/)
+  assert.match(core, /func markReleased\(\)/)
+  assert.match(core, /func waitForRelease\(timeout: TimeInterval\)/)
+  // 等待发生在调用线程而不是状态队列，旧 listener 的取消回调才不会被自己的队列堵住
+  assert.match(core, /guard let lifecycle = queue\.sync\(execute: \{ retiredLifecycle \}\) else \{ return \}/)
+  assert.match(core, /old\.stateUpdateHandler = \{ \[weak lifecycle\] state in/)
+  // 端口冲突：waiting / failed 里的 EADDRINUSE 都要立刻给出 portInUse，而不是等到超时
+  assert.match(core, /^    case portInUse\(UInt16\)$/m)
+  assert.match(core, /端口 \\\(port\) 已被占用/)
+  assert.match(core, /static func isAddressInUse\(_ error: NWError\) -> Bool/)
+  assert.match(core, /code == \.EADDRINUSE/)
+  assert.match(core, /case \.waiting\(let error\):\s*\n\s*\/\/ 端口被占用时系统会先进入 waiting/)
+  assert.match(core, /gate\.signalPortConflict\(\)/)
+  assert.match(core, /if gate\.portConflict \{/)
+  assert.match(core, /throw recordFailure\(\.portInUse\(UInt16\(clamping: requestedPort\)\)\)/)
+  // 运行期 waiting 不再直接丢弃服务：只记录原因，恢复 ready 后清空
+  assert.match(core, /private func listenerDidWaitOnQueue\(_ error: NWError\)/)
+  assert.match(core, /private func listenerDidRecoverOnQueue\(\)/)
+  assert.match(core, /value\.listenerIssue = listenerIssue/)
+  assert.match(core, /value\.portConflict = portConflict/)
+  // 视图把端口冲突与暂不可用明确显示出来，并区分端口占用/超时文案
+  assert.match(view, /snapshot\.portConflict/)
+  assert.match(view, /snapshot\.listenerIssue/)
+  assert.match(view, /case \.portInUse\(let busyPort\):/)
+  assert.match(view, /不会假装连接成功/)
+})
+
+test('work/Sites 走持久回环服务器，不再用一次性端口或 loadFileURL', () => {
+  assert.match(core, /func siteURL\(relativePath: String\) throws -> URL/)
+  assert.match(core, /running \? \(port, lanEnabled, token\) : nil/)
+  assert.match(core, /actualPort = try start\(port: DevHTTPServer\.defaultPort, exposure: \.loopbackOnly\)/)
+  assert.match(core, /http:\/\/127\.0\.0\.1:\\\(actualPort\)\\\(path\)/)
+  const bus = src('MinisKit/Core/BrowserBus.swift')
+  assert.match(bus, /static func isLoopbackOrigin\(_ url: URL\) -> Bool/)
+  assert.match(bus, /try DevHTTPServer\.shared\.siteURL\(relativePath: path\)/)
+  assert.match(bus, /private func openLocalSite\(_ url: URL, reveal show: Bool\)/)
+  assert.match(bus, /self\.webView\.loadHTMLString\(Self\.siteErrorHTML\(text\), baseURL: nil\)/)
+  // 本地站点不再走短生命周期的 loadFileURL（只有非 Sites 的本地文件预览仍保留）
+  assert.match(bus, /func openFile\(_ u: URL, reveal: Bool = true\)/)
+})

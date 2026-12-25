@@ -10,6 +10,8 @@ import UIKit
                 runtimeRow("后台保护", "waveform.path.ecg", protection.state)
             }
             Divider().padding(.leading,44)
+            NavigationLink { MemoryDiagnosticsView() } label: { runtimeRow("内存与性能", "memorychip", "可调预算") }
+            Divider().padding(.leading,44)
             Button { market = true } label: { runtimeRow("本地模型市场", "cpu", "GGUF") }
             Divider().padding(.leading,44)
             NavigationLink { DevServerView() } label: { runtimeRow("本机开发服务", "network", "HTTP") }
@@ -44,23 +46,26 @@ import UIKit
     @State private var confirm = false
     @State private var confirmStop = false
     @AppStorage("lumo.eco") private var eco = true
-    private var temperature: String {
-        switch guardState.thermal {
-        case .nominal: return "正常"
-        case .fair: return "温热"
-        case .serious: return "较热 · 降载"
-        case .critical: return "过热 · 已暂停高负载功能"
-        @unknown default: return "未知"
+    private var temperature: String { guardState.thermalText }
+    private var memoryText: String {
+        if guardState.memoryPressure { return "告急 · 已释放模型与缓存" }
+        if let at = guardState.lastReliefAt {
+            return "已降载 " + at.formatted(date: .omitted, time: .shortened)
         }
+        return "正常"
     }
     var body: some View {
         Form {
             Section {
                 LabeledContent("保护状态",value:guardState.state)
-                Toggle("后台音频", isOn:$prefs.keepAlive)
+                LabeledContent("当前任务",value:guardState.taskText)
+                Toggle("后台音频", isOn:Binding(get:{prefs.keepAlive},set:{ on in
+                    prefs.keepAlive = on
+                    guardState.audio(on)
+                })).disabled(guardState.thermal == .critical)
                 Toggle("低精度定位",isOn:Binding(get:{guardState.positionEnabled},set:{ on in
                     if on { confirm = true } else { guardState.locationMode(false) }
-                }))
+                })).disabled(guardState.thermal == .critical)
                 Text(guardState.note).font(.footnote).foregroundStyle(.secondary)
                 Button("关闭全部保护",role:.destructive) { prefs.keepAlive = false; guardState.locationMode(false) }
             } header: { Text("按需启用") } footer: {
@@ -70,7 +75,14 @@ import UIKit
                 Toggle("节能优先",isOn:$eco)
                 LabeledContent("系统低电量模式",value:guardState.lowPower ? "开" : "关")
                 LabeledContent("热状态",value:temperature)
-                Text("节能优先将本地模型限制在两线程；高温时降低上下文和输出上限，收到内存警告时释放模型。") .font(.footnote).foregroundStyle(.secondary)
+                LabeledContent("内存状态",value:memoryText)
+                if !guardState.lastRelief.isEmpty {
+                    Text(guardState.lastRelief).font(.caption).foregroundStyle(.secondary)
+                }
+                if guardState.memoryPressure {
+                    Button("内存已释放，恢复按任务评估") { guardState.clearMemoryPressure() }
+                }
+                Text("节能优先将本地模型限制在两线程；高温时降低上下文和输出上限；过热、内存警告或低电量时停止后台音频与定位（只让出可再生的内存，不删除用户数据）。") .font(.footnote).foregroundStyle(.secondary)
             }
             Section("Lumo 自身任务") {
                 LabeledContent("本应用 PID",value:String(ProcessInfo.processInfo.processIdentifier))

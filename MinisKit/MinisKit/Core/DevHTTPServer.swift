@@ -24,6 +24,7 @@ enum DevServerError: LocalizedError, Equatable {
     case lanRequiresConfirmation
     case siteRootUnavailable(String)
     case listenerFailed(String)
+    case portInUse(UInt16)
     case timedOut
 
     var errorDescription: String? {
@@ -36,8 +37,10 @@ enum DevServerError: LocalizedError, Equatable {
             return "站点目录不可用：\(reason)"
         case .listenerFailed(let reason):
             return "监听失败：\(reason)"
+        case .portInUse(let port):
+            return "端口 \(port) 已被占用：请更换端口，或先停止占用该端口的服务后重试（未启动，不会伪装成已连接）"
         case .timedOut:
-            return "启动超时，请更换端口后重试"
+            return "启动超时（旧监听可能尚未释放端口），请稍后重试或更换端口"
         }
     }
 }
@@ -71,6 +74,10 @@ struct DevServerSnapshot: Equatable {
     var chunkBytes = 0
     var startedAt: Date?
     var lastError: String?
+    /// 监听暂时不可用（系统挂起、端口被占用等）时的说明；恢复为 nil。
+    var listenerIssue: String?
+    /// 最近一次启动是否因端口冲突失败。
+    var portConflict = false
     var logs: [DevServerLogEntry] = []
 }
 
@@ -505,10 +512,10 @@ enum DevSiteListing {
                 var st = stat()
                 guard Darwin.lstat(full, &st) == 0 else { continue }
                 if kind == S_IFDIR {
-                    entries.append(DevFileEntry(path: rel, type: "directory", size: 0, modified: Int(st.st_mtimespec.tv_sec)))
+                    entries.append(DevFileEntry(path: rel, type: "directory", size: 0, modified: Int(st.st_mtime)))
                     walk(rel, depth: depth + 1)
                 } else if kind == S_IFREG {
-                    entries.append(DevFileEntry(path: rel, type: "file", size: Int64(st.st_size), modified: Int(st.st_mtimespec.tv_sec)))
+                    entries.append(DevFileEntry(path: rel, type: "file", size: Int64(st.st_size), modified: Int(st.st_mtime)))
                 }
             }
         }
@@ -688,6 +695,10 @@ final class DevHTTPServer {
     static let defaultSendTimeout: TimeInterval = 30
     static let defaultChunkSize = 256 * 1024
     static let defaultMaxLogs = 200
+    /// 重启时等待旧 listener 真正释放监听套接字的最长时间（秒）。
+    static let listenerReleaseTimeout: TimeInterval = 2.5
+    /// 启动等待 listener 就绪的最长时间（秒）。
+    static let startupTimeout: TimeInterval = 4
 
     let workRoot: URL
     let siteRoot: URL
@@ -704,6 +715,12 @@ final class DevHTTPServer {
     private let mainNotify = DispatchQueue.main
 
     private var listener: NWListener?
+    /// 当前 listener 的生命周期标记：被取消后由状态回调标记释放，重启时等待它。
+    private var currentLifecycle: ListenerLifecycle?
+    /// 已请求取消、但仍可能在释放中的旧 listener。
+    private var retiredLifecycle: ListenerLifecycle?
+    private var listenerIssue: String?
+    private var portConflict = false
     private var records: [ObjectIdentifier: ConnRecord] = [:]
     private var running = false
     private var port: UInt16 = 0
@@ -764,6 +781,8 @@ final class DevHTTPServer {
         value.chunkBytes = chunkSize
         value.startedAt = startedAt
         value.lastError = lastError
+        value.listenerIssue = listenerIssue
+        value.portConflict = portConflict
         value.logs = logs
         return value
     }
@@ -803,6 +822,8 @@ final class DevHTTPServer {
             throw recordFailure(.invalidPort)
         }
         stop()
+        // 重启竞态：先等上一次的 listener 真正释放监听套接字，再绑定新端口。
+        awaitRetiredListenerRelease()
         do {
             try prepareSiteRoot()
         } catch let error as DevServerError {
@@ -835,8 +856,17 @@ final class DevHTTPServer {
             switch state {
             case .ready:
                 gate.signalReady()
+            case .waiting(let error):
+                // 端口被占用时系统会先进入 waiting；必须立刻给出明确提示，而不是等超时。
+                if DevHTTPServer.isAddressInUse(error) {
+                    gate.signalPortConflict()
+                }
             case .failed(let error):
-                gate.signalFailure(error.localizedDescription)
+                if DevHTTPServer.isAddressInUse(error) {
+                    gate.signalPortConflict()
+                } else {
+                    gate.signalFailure(error.localizedDescription)
+                }
             case .cancelled:
                 gate.signalCancelled()
             default:
@@ -844,7 +874,13 @@ final class DevHTTPServer {
             }
         }
         newListener.start(queue: queue)
-        let waitResult = gate.wait(timeout: 4)
+        let waitResult = gate.wait(timeout: DevHTTPServer.startupTimeout)
+        if gate.portConflict {
+            newListener.stateUpdateHandler = nil
+            newListener.newConnectionHandler = nil
+            newListener.cancel()
+            throw recordFailure(.portInUse(UInt16(clamping: requestedPort)))
+        }
         if case .timedOut = waitResult {
             newListener.stateUpdateHandler = nil
             newListener.newConnectionHandler = nil
@@ -858,6 +894,8 @@ final class DevHTTPServer {
             throw recordFailure(.listenerFailed(failure))
         }
         guard gate.ready, let actualPort = newListener.port?.rawValue, actualPort > 0 else {
+            newListener.stateUpdateHandler = nil
+            newListener.newConnectionHandler = nil
             newListener.cancel()
             throw recordFailure(.listenerFailed("未能获取监听端口"))
         }
@@ -873,14 +911,29 @@ final class DevHTTPServer {
             self.token = newToken
             self.startedAt = Date()
             self.lastError = nil
+            self.listenerIssue = nil
+            self.portConflict = false
             self.totalRequests = 0
             self.bytesSent = 0
             self.streamedFiles = 0
             self.chunkedFiles = 0
             self.logs.removeAll()
-            newListener.stateUpdateHandler = { [weak self] state in
-                if case .failed(let error) = state {
-                    self?.handleUnexpectedListenerFailureOnQueue(error.localizedDescription)
+            // 运行期状态：只把 ready/waiting/failed 反映到快照，不因短暂 waiting 就丢弃用户的服务意图。
+            let lifecycle = ListenerLifecycle()
+            self.currentLifecycle = lifecycle
+            newListener.stateUpdateHandler = { [weak self, weak lifecycle] state in
+                switch state {
+                case .ready:
+                    self?.listenerDidRecoverOnQueue()
+                case .waiting(let error):
+                    self?.listenerDidWaitOnQueue(error)
+                case .failed(let error):
+                    lifecycle?.markReleased()
+                    self?.handleUnexpectedListenerFailureOnQueue(error)
+                case .cancelled:
+                    lifecycle?.markReleased()
+                default:
+                    break
                 }
             }
             self.publishOnQueue()
@@ -897,10 +950,26 @@ final class DevHTTPServer {
 
     private func stopInternalOnQueue(reason: String?) {
         let wasRunning = running
-        listener?.stateUpdateHandler = nil
-        listener?.newConnectionHandler = nil
-        listener?.cancel()
-        listener = nil
+        if let old = listener {
+            old.newConnectionHandler = nil
+            if let lifecycle = currentLifecycle {
+                // 安装只负责「标记已释放」的回调：start() 会等待它，避免同端口重启竞态。
+                old.stateUpdateHandler = { [weak lifecycle] state in
+                    switch state {
+                    case .cancelled, .failed:
+                        lifecycle?.markReleased()
+                    default:
+                        break
+                    }
+                }
+                retiredLifecycle = lifecycle
+            } else {
+                old.stateUpdateHandler = nil
+            }
+            old.cancel()
+            listener = nil
+            currentLifecycle = nil
+        }
         let active = Array(records.values)
         records.removeAll()
         for rec in active {
@@ -912,6 +981,7 @@ final class DevHTTPServer {
         lanIPs = []
         token = ""
         startedAt = nil
+        listenerIssue = nil
         if let reason = reason {
             lastError = reason
         }
@@ -924,10 +994,97 @@ final class DevHTTPServer {
         stopInternalOnQueue(reason: "监听中断：\(reason)")
     }
 
+    /// 等待上一次停止的 listener 真正释放端口。
+    /// 等待发生在调用线程（而不是状态队列），所以旧 listener 的取消回调仍能正常到达。
+    private func awaitRetiredListenerRelease(timeout: TimeInterval = DevHTTPServer.listenerReleaseTimeout) {
+        guard let lifecycle = queue.sync(execute: { retiredLifecycle }) else { return }
+        lifecycle.waitForRelease(timeout: timeout)
+        queue.sync {
+            if retiredLifecycle === lifecycle {
+                retiredLifecycle = nil
+            }
+        }
+    }
+
+    /// 运行期恢复 ready：清掉暂不可用的提示。
+    private func listenerDidRecoverOnQueue() {
+        guard running else { return }
+        guard listenerIssue != nil || portConflict else { return }
+        listenerIssue = nil
+        portConflict = false
+        publishOnQueue()
+    }
+
+    /// 运行期进入 waiting（例如 App 被系统挂起，或端口暂时被占用）：保留运行意图，只把原因写进快照。
+    private func listenerDidWaitOnQueue(_ error: NWError) {
+        guard running else { return }
+        let conflict = DevHTTPServer.isAddressInUse(error)
+        let issue: String
+        if conflict {
+            issue = "监听暂不可用：端口 \(port) 被占用或尚未释放"
+        } else {
+            issue = "监听暂不可用：\(error.localizedDescription)（系统可能已挂起本服务）"
+        }
+        guard listenerIssue != issue || portConflict != conflict else { return }
+        listenerIssue = issue
+        portConflict = conflict
+        publishOnQueue()
+    }
+
+    /// 是否为「地址已在使用」类错误（端口冲突）。
+    static func isAddressInUse(_ error: NWError) -> Bool {
+        if case let .posix(code) = error {
+            return code == .EADDRINUSE
+        }
+        return false
+    }
+
+    /// work/Sites 里的文件对应的持久回环地址。
+    /// · 服务已在运行时复用当前端口（保持运行，直到用户在面板手动停止）；
+    /// · 未运行时在默认端口（8080）启动持久回环服务；
+    /// · 端口被占用时抛出 `.portInUse`，由调用方明确提示，不伪装成连接成功。
+    func siteURL(relativePath: String) throws -> URL {
+        let existing: (port: UInt16, lan: Bool, token: String)? = queue.sync {
+            running ? (port, lanEnabled, token) : nil
+        }
+        let actualPort: UInt16
+        var lan = false
+        var sessionToken = ""
+        if let existing, existing.port > 0 {
+            actualPort = existing.port
+            lan = existing.lan
+            sessionToken = existing.token
+        } else {
+            actualPort = try start(port: DevHTTPServer.defaultPort, exposure: .loopbackOnly)
+        }
+        let raw = relativePath.isEmpty ? "/" : relativePath
+        let path = raw.hasPrefix("/") ? raw : "/" + raw
+        var text = "http://127.0.0.1:\(actualPort)\(path)"
+        if lan && !sessionToken.isEmpty {
+            // 局域网模式下回环请求也要令牌：交给服务端 303 换取 HttpOnly 会话 Cookie。
+            text += (path.contains("?") ? "&" : "?") + "token=" + sessionToken
+        }
+        if let url = URL(string: text) { return url }
+        let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "/"
+        var fallback = "http://127.0.0.1:\(actualPort)\(encoded)"
+        if lan && !sessionToken.isEmpty {
+            fallback += "?token=" + sessionToken
+        }
+        guard let url = URL(string: fallback) else {
+            throw recordFailure(.listenerFailed("无法生成站点地址"))
+        }
+        return url
+    }
+
     private func recordFailure(_ error: DevServerError) -> DevServerError {
         let text = error.errorDescription ?? "启动失败"
         queue.sync {
             lastError = text
+            if case .portInUse = error {
+                portConflict = true
+            } else {
+                portConflict = false
+            }
             publishOnQueue()
         }
         return error
@@ -1521,11 +1678,51 @@ final class DevHTTPServer {
         }
     }
 
+    /// 标记一个 listener 是否已经真正释放（进入 cancelled / failed）。
+    private final class ListenerLifecycle {
+        private let lock = NSLock()
+        private var released = false
+        private let semaphore = DispatchSemaphore(value: 0)
+
+        var isReleased: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return released
+        }
+
+        func markReleased() {
+            lock.lock()
+            let first = !released
+            released = true
+            lock.unlock()
+            if first { semaphore.signal() }
+        }
+
+        func waitForRelease(timeout: TimeInterval) {
+            if isReleased { return }
+            _ = semaphore.wait(timeout: .now() + timeout)
+        }
+    }
+
     private final class StartGate {
         private let semaphore = DispatchSemaphore(value: 0)
         private let lock = NSLock()
         private var readyFlag = false
         private var failureFlag: String?
+        private var conflictFlag = false
+
+        func signalPortConflict() {
+            lock.lock()
+            conflictFlag = true
+            lock.unlock()
+            semaphore.signal()
+        }
+
+        var portConflict: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return conflictFlag
+        }
 
         func signalReady() {
             lock.lock()

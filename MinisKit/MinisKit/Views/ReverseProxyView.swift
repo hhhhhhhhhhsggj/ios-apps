@@ -5,6 +5,15 @@ import SwiftUI
 struct ReverseProxyView: View {
     @ObservedObject private var store = ReverseProxyStore.shared
     @State private var loginTarget: ReverseTarget?
+    @State private var oauthSession: OAuthSession?
+    @State private var creditsText = ""
+    @State private var creditsLoading = false
+
+    struct OAuthSession: Identifiable {
+        let id = UUID()
+        let state: String
+        let url: URL
+    }
 
     var body: some View {
         Form {
@@ -92,7 +101,10 @@ struct ReverseProxyView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("已绑定 \(acc.domain)").font(.footnote)
+                                Text("已绑定 \(acc.domain)" + (acc.mode == "oauth" ? " · OAuth" : "")).font(.footnote)
+                                if let extra = acc.nickname ?? acc.uid {
+                                    Text(extra).font(.caption2).foregroundStyle(.secondary)
+                                }
                                 Text("\(acc.cookieCount) 个 Cookie · \(acc.boundAt.formatted(date: .abbreviated, time: .shortened))")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
@@ -107,7 +119,46 @@ struct ReverseProxyView: View {
                         Button {
                             loginTarget = t
                         } label: {
-                            Label("登录并绑定账号", systemImage: "person.crop.circle.badge.plus")
+                            Label("网页登录并绑定 Cookie", systemImage: "person.crop.circle.badge.plus")
+                        }
+                        if t.id == "workbuddy" {
+                            Button {
+                                Task { @MainActor in
+                                    store.log("正在获取 WorkBuddy 登录页…")
+                                    let r = await store.beginWorkBuddyLogin()
+                                    switch r {
+                                    case .success(let pair):
+                                        oauthSession = OAuthSession(state: pair.state, url: pair.authURL)
+                                    case .failure(let msg):
+                                        store.log(msg)
+                                    }
+                                }
+                            } label: {
+                                Label("WorkBuddy OAuth 登录并绑定 Token", systemImage: "key.fill")
+                            }
+                        }
+                    }
+                    if t.id == "workbuddy" {
+                        Button {
+                            guard !creditsLoading else { return }
+                            creditsLoading = true
+                            Task { @MainActor in
+                                creditsText = await store.fetchWorkBuddyCredits()
+                                creditsLoading = false
+                            }
+                        } label: {
+                            HStack {
+                                Label("查询积分", systemImage: "creditcard")
+                                if creditsLoading { Spacer(); ProgressView() }
+                            }
+                        }
+                        .disabled(creditsLoading)
+                        if !creditsText.isEmpty {
+                            Text(creditsText)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     Text("在 App 内打开登录页，登录完成后点「完成绑定」，该站点的 Cookie 会保存（文件保护）并在反代转发时自动带上。未绑定也可以只用上面的额外请求头里的 Token。")
@@ -134,6 +185,10 @@ struct ReverseProxyView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $loginTarget) { t in
             AccountLoginView(target: t)
+        }
+        .sheet(item: $oauthSession) { sess in
+            AccountLoginView(target: store.targets.first(where: { $0.id == "workbuddy" }) ?? ReverseTarget(id: "workbuddy", name: "WorkBuddy"),
+                             oauthState: sess.state, initialURL: sess.url)
         }
     }
 }

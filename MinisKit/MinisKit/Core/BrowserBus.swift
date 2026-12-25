@@ -7,7 +7,19 @@ final class BrowserBus: NSObject, ObservableObject {
     static let shared = BrowserBus()
 
     let webView: WKWebView
-    @Published var isOpen = false
+    /// 浮窗展示状态：对外只允许「显示」。工具返回、sheet 收起等外部把 isOpen 写成 false 都会被忽略，
+    /// 浮窗只由用户点 × / 关闭（`closeByUser()`）收起，不因 AI 工具结束自动关闭。
+    @Published private var openState = false
+    var isOpen: Bool {
+        get { openState }
+        set {
+            if newValue { openState = true }
+        }
+    }
+    /// AI 在后台准备好了页面但默认没有弹出浮窗；用户点击浏览器入口即可查看。
+    @Published var hasUnseenPage = false
+    /// 本机站点未能打开时的明确原因（例如端口被占用）。
+    @Published var siteError: String?
     @Published var pageTitle = "浏览器"
     @Published var urlText = ""
     @Published var loading = false
@@ -31,23 +43,101 @@ final class BrowserBus: NSObject, ObservableObject {
 
     // MARK: 打开/关闭
 
+    /// 打开一个网址。
+    /// · 回环地址（DevHTTPServer 提供的 work/Sites）：走持久回环服务加载，**不**自动弹出浮窗；用户点浏览器入口才查看；
+    /// · 其它网址：调用方（open_url 的 show:true 分支）已明确要求展示，因此这里展示浮窗。
     func open(_ raw: String, title: String? = nil) {
-        isOpen = true
         guard let u = Self.normalize(raw) else { return }
+        if Self.isLoopbackOrigin(u) {
+            openLocalSite(u, reveal: false)
+            return
+        }
+        siteError = nil
         urlText = u.absoluteString
+        reveal()
         webView.load(URLRequest(url: u))
     }
 
-    /// 打开工作区里的本地文件（html / svg / 图片）
-    func openFile(_ u: URL) {
-        isOpen = true
+    /// 打开工作区里的本地文件（html / svg / 图片）——这是本地预览本身，直接展示。
+    func openFile(_ u: URL, reveal: Bool = true) {
+        siteError = nil
         urlText = u.absoluteString
         let dir = u.deletingLastPathComponent()
+        if reveal { self.reveal() }
         webView.loadFileURL(u, allowingReadAccessTo: dir)
         note("打开本地文件 \(u.lastPathComponent)")
     }
 
-    func close() { isOpen = false }
+    /// 展示浮窗（用户点击浏览器入口 / 调用方明确要求展示）。
+    func reveal() {
+        openState = true
+        hasUnseenPage = false
+    }
+
+    /// 用户主动关闭浮窗（× / 「关闭」）。工具结束不会走到这里。
+    func closeByUser() {
+        openState = false
+        hasUnseenPage = false
+    }
+
+    /// 兼容旧调用：只表示用户关闭。
+    func close() { closeByUser() }
+
+    // MARK: 本机回环站点（work/Sites）
+
+    /// 是否为回环 http 地址（DevHTTPServer 的本地站点端口）。
+    static func isLoopbackOrigin(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "http", let host = url.host?.lowercased() else { return false }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
+    /// 通过 DevHTTPServer 的持久回环端口加载 work/Sites 里的页面。
+    /// 服务已在运行时复用当前端口；未运行则在默认端口启动并保持运行，直到用户在服务面板手动停止。
+    /// 端口被占用等错误会写入 `siteError` 并显示错误页，明确告知用户，不伪装成已连接。
+    private func openLocalSite(_ url: URL, reveal show: Bool) {
+        let path = url.path.isEmpty ? "/" : url.path
+        loading = true
+        siteError = nil
+        hasUnseenPage = !show
+        Task { @MainActor [weak self] in
+            do {
+                let target = try await Task.detached(priority: .userInitiated) {
+                    try DevHTTPServer.shared.siteURL(relativePath: path)
+                }.value
+                guard let self else { return }
+                self.loading = false
+                self.siteError = nil
+                self.urlText = target.absoluteString
+                if show { self.reveal() }
+                self.webView.load(URLRequest(url: target))
+                self.note("打开本地站点 \(path)")
+            } catch {
+                guard let self else { return }
+                let text = error.localizedDescription
+                self.loading = false
+                self.siteError = text
+                self.pageTitle = "本机服务未就绪"
+                self.urlText = "about:blank"
+                self.note("本地站点未能打开：\(text)")
+                // 端口冲突必须让用户看到，所以这里主动展示错误页。
+                self.reveal()
+                self.webView.loadHTMLString(Self.siteErrorHTML(text), baseURL: nil)
+            }
+        }
+    }
+
+    private static func siteErrorHTML(_ message: String) -> String {
+        let escaped = message
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        return """
+        <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>本机服务未就绪</title>
+        <style>body{font:16px -apple-system,sans-serif;padding:28px;line-height:1.6;color:#111}h1{font-size:17px}p{color:#444;word-break:break-word}</style>
+        </head><body><h1>本机开发服务没有就绪</h1><p>\(escaped)</p><p>请到「设置 → 后台保护 → 本机开发服务」查看端口占用，更换端口后重试。</p></body></html>
+        """
+    }
 
     private func note(_ text: String) {
         lastAction = text
@@ -61,7 +151,7 @@ final class BrowserBus: NSObject, ObservableObject {
         let title = pageTitle
         let url = urlText
         handoff = "【当前页面】\(title)\n\(url)\n\n\(text)"
-        isOpen = false
+        closeByUser()
     }
 
     static func normalize(_ raw: String) -> URL? {
@@ -80,14 +170,32 @@ final class BrowserBus: NSObject, ObservableObject {
 
     // MARK: 模型可调用的操作
 
-    func navigate(_ raw: String) async -> String {
+    /// AI 发起的导航：默认**不**弹出浮窗（`reveal` 默认 false），只把页面准备在后台，用户点击浏览器入口即可查看。
+    /// 浮窗不会因为工具返回而关闭，也不会因为工具结束被系统 sheet 收起（见 `isOpen` 的写入规则）。
+    func navigate(_ raw: String, reveal show: Bool = false) async -> String {
         isAIDriving = true
         defer { isAIDriving = false }
         guard let u = Self.normalize(raw) else { return "error: url 无效" }
-        isOpen = true
+        if Self.isLoopbackOrigin(u) {
+            openLocalSite(u, reveal: show)
+            for _ in 0..<12 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if !loading { break }
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if let error = siteError {
+                return "error: 本机站点未能打开：\(error)"
+            }
+            let siteTitle = webView.title ?? pageTitle
+            pageTitle = siteTitle
+            return "已在本机回环端口打开：\(urlText)（\(siteTitle)）"
+        }
+        siteError = nil
         urlText = u.absoluteString
         loading = true
+        hasUnseenPage = !show
         webView.load(URLRequest(url: u))
+        if show { reveal() }
         // 等页面基本就绪
         for _ in 0..<12 {
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -97,7 +205,8 @@ final class BrowserBus: NSObject, ObservableObject {
         let t = webView.title ?? "(无标题)"
         pageTitle = t
         note("打开 \(u.host ?? "")")
-        return "已打开：\(u.absoluteString)\n标题：\(t)"
+        // 导航只返回状态；正文必须由 browser_text/browser_* 明确请求，避免污染聊天框。
+        return "已打开网页：\(t)（正文未读取；需要内容时再调用 browser_text；界面未自动弹出，点浏览器按钮可查看）"
     }
 
     func evaluate(_ js: String) async -> String {
@@ -307,7 +416,9 @@ struct WebSheet: View {
                         .background(Color(.secondarySystemBackground),
                                     in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         .onSubmit {
-                            _ = Task { await bus.navigate(address) }
+                            // 用户在界面上主动输入地址：属于用户操作，直接展示当前浮窗。
+                            bus.reveal()
+                            _ = Task { await bus.navigate(address, reveal: true) }
                         }
                 }
                 .padding(.horizontal, 10)
@@ -364,14 +475,14 @@ struct WebSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") {
-                        bus.close()
+                        bus.closeByUser()
                         dismiss()
                     }
                     .fontWeight(.semibold)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        bus.close()
+                        bus.closeByUser()
                         dismiss()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -436,9 +547,10 @@ struct FloatingBrowser: View {
                     } } label: {
                         Image(systemName: minimized ? "plus.rectangle" : "minus.circle").font(.system(size: 14))
                     }
-                    Button { bus.isOpen = false } label: {
+                    Button { bus.closeByUser() } label: {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(.secondary)
                     }
+                    .accessibilityLabel("关闭浮窗")
                 }
                 .padding(.horizontal, 10).padding(.vertical, 8)
                 .background(Color(uiColor:.secondarySystemBackground))
@@ -452,6 +564,16 @@ struct FloatingBrowser: View {
 
                 if !minimized {
                     Divider()
+                    if let siteError = bus.siteError, !siteError.isEmpty {
+                        Text(siteError)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.08))
+                    }
                     WebSheet()
                 }
             }

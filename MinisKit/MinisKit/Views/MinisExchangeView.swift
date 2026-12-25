@@ -8,13 +8,14 @@ import UniformTypeIdentifiers
     @State private var running = false
     @State private var exporting = false
     @State private var confirm = false
+    @State private var authorized = false
     @State private var result = "尚未同步"
     @State private var date: Date?
     var body: some View {
         Form {
             Section("共享位置") {
                 Toggle("使用授权的文件夹",isOn:Binding(get:{folder != nil},set:{ on in
-                    if on { picker = true } else { folder=nil; result="已断开，不保留文件夹授权"; date=nil }
+                    if on { picker = true } else { folder=nil; authorized=false; result="已断开，不保留文件夹授权"; date=nil }
                 })).disabled(running)
                 if let folder {
                     LabeledContent("文件夹",value:folder.lastPathComponent)
@@ -24,9 +25,13 @@ import UniformTypeIdentifiers
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("手动同步") {
+                Toggle("授权本次同步",isOn:$authorized)
+                    .disabled(running || folder == nil)
                 Button("从共享文件夹取回") { exporting=false; confirm=true }
+                    .disabled(!authorized)
                 Button("发送到共享文件夹") { exporting=true; confirm=true }
-                Text("仅交换 work/Exchange/ 与所选文件夹顶层的常见文档、图像及源文件。只新增，跳过重名、隐藏文件和链接；最多检查 100 个文件，单文件 32 MiB，总计 128 MiB。不自动运行或删除任何文件。")
+                    .disabled(!authorized)
+                Text("每次同步都要先在这里手动授权并再次确认；授权只对本次有效，完成后自动收回。仅交换 work/Exchange/ 与所选文件夹顶层的常见文档、图像及源文件。只新增，跳过重名、隐藏文件和链接；最多检查 100 个文件，单文件 32 MiB，总计 128 MiB。不自动运行、不覆盖、不删除任何文件。")
                     .font(.footnote).foregroundStyle(.secondary)
             }.disabled(running || folder == nil)
             Section("同步状态") {
@@ -41,24 +46,46 @@ import UniformTypeIdentifiers
             }
         }.navigationTitle("Minis 文件交换")
         .fileImporter(isPresented:$picker, allowedContentTypes:[.folder]) { selection in
-            switch selection { case .success(let url): folder=url; result="已选文件夹，等待确认同步"; date=nil
-            case .failure(let error): result=error.localizedDescription }
+            switch selection {
+            case .success(let url):
+                guard !Self.isInsideExchange(url) else {
+                    folder=nil; authorized=false; result="不能选择 Minis 自己的工作目录 work/Exchange，请改用「文件」里的专用文件夹"; date=nil
+                    return
+                }
+                folder=url; authorized=false; result="已选文件夹，等待手动授权并确认同步"; date=nil
+            case .failure(let error): result=error.localizedDescription
+            }
+        }
+        .onDisappear {
+            // 离开页面即放弃本次文件夹授权，不保留可复用的安全作用域访问。
+            folder=nil; authorized=false
         }
         .confirmationDialog(exporting ? "将 Exchange 中的文件发送到所选目录？" : "将所选目录的文件复制到 Exchange？",isPresented:$confirm,titleVisibility:.visible) {
             Button("确认复制") { sync() }
             Button("取消",role:.cancel) {}
         } message: { Text("请只选择准备共享的目录。其它可访问该目录的应用将能读取导出的内容。") }
     }
+    /// 所选目录不能落在 Minis 自己的 work/Exchange 里（避免自我复制）。
+    private nonisolated static func isInsideExchange(_ url: URL) -> Bool {
+        guard let local=ToolPath("work/Exchange").url else { return false }
+        let chosen=url.standardizedFileURL.resolvingSymlinksInPath().path
+        let root=local.standardizedFileURL.resolvingSymlinksInPath().path
+        return chosen == root || chosen.hasPrefix(root + "/")
+    }
+
     private func sync() {
-        guard let folder,!running else { return }; running=true; result="正在复制…"
+        guard let folder,!running,authorized else { return }
+        running=true; result="正在复制…"
         let out=exporting
         Task { @MainActor in
             result = await Task.detached(priority:.utility) { Self.copy(folder,out) }.value
             date=Date(); running=false
+            authorized=false   // 手动授权只用一次
         }
     }
     private nonisolated static func copy(_ folder:URL,_ out:Bool)->String {
-        guard folder.startAccessingSecurityScopedResource() else { return "系统未授予文件夹访问权，请重新选择。" }
+        if (try? folder.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) == true { return "不接受符号链接目录，请重新选择。" }
+        guard folder.startAccessingSecurityScopedResource() else { return "系统未授予文件夹访问权，请重新选择并手动授权。" }
         defer { folder.stopAccessingSecurityScopedResource() }
         guard let local=ToolPath("work/Exchange").url else { return "工作目录不可用" }
         let fm=FileManager.default

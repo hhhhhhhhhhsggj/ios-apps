@@ -419,6 +419,52 @@ struct DevServerCheck {
         try expect(invalidPortRejected, "特权/非法端口应被拒绝")
         try expect(!server.snapshot().isRunning, "非法端口后不应运行")
 
+        // 13b) 重启竞态与端口冲突：同端口重启要等旧 listener 释放；端口被占用必须明确报错
+        let fixedPort = try server.start(port: 0, exposure: .loopbackOnly)
+        server.stop()
+        let rebound = try server.start(port: Int(fixedPort), exposure: .loopbackOnly)
+        try expect(rebound == fixedPort, "同一端口重启应能复用固定端口（需等旧 listener 释放）")
+        let localSite = try server.siteURL(relativePath: "/index.html")
+        try expect(localSite.absoluteString == "http://127.0.0.1:\(rebound)/index.html", "work/Sites 应通过正在运行的回环端口访问：\(localSite.absoluteString)")
+        let localHome = try server.siteURL(relativePath: "")
+        try expect(localHome.absoluteString == "http://127.0.0.1:\(rebound)/", "空相对路径应指向站点根：\(localHome.absoluteString)")
+        let servedSite = try request(port: rebound, path: "/index.html", host: "127.0.0.1:\(rebound)")
+        try expect(servedSite.status == 200 && servedSite.body == indexHTML, "持久回环端口应能读到站点文件")
+        server.stop()
+
+        let blocker = socket(AF_INET, SOCK_STREAM, 0)
+        try expect(blocker >= 0, "应能创建占位 socket")
+        var blockAddr = sockaddr_in()
+        blockAddr.sin_family = sa_family_t(AF_INET)
+        blockAddr.sin_port = 0
+        blockAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bindRC = withUnsafePointer(to: &blockAddr) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(blocker, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        try expect(bindRC == 0, "占位 socket 应绑定成功")
+        _ = listen(blocker, 1)
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) { pointer -> Int32 in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(blocker, sa, &boundLen)
+            }
+        }
+        let busyPort = UInt16(bigEndian: boundAddr.sin_port)
+        var conflictMessage = ""
+        do {
+            _ = try server.start(port: Int(busyPort), exposure: .loopbackOnly)
+        } catch {
+            conflictMessage = error.localizedDescription
+        }
+        close(blocker)
+        try expect(conflictMessage.contains("已被占用"), "端口冲突必须明确提示，实际：\(conflictMessage)")
+        try expect(server.snapshot().portConflict, "快照应标记端口冲突")
+        try expect(!server.snapshot().isRunning, "端口冲突后不应处于运行状态")
+        server.stop()
+
         // 14) 局域网：必须显式确认；令牌 + Cookie + 私有来源校验；令牌轮换
         let lanServer = DevHTTPServer(workRoot: work, maxConcurrency: 3, headerTimeout: 2, sendTimeout: 5)
         var lanRejected = false

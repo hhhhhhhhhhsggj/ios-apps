@@ -37,6 +37,9 @@ struct LoginWebView: UIViewRepresentable {
 @MainActor
 struct AccountLoginView: View {
     let target: ReverseTarget
+    /// OAuth 设备授权模式：非空时点「完成绑定」用 state 换取 Token（WorkBuddy）
+    var oauthState: String? = nil
+    var initialURL: URL? = nil
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = ReverseProxyStore.shared
 
@@ -101,8 +104,13 @@ struct AccountLoginView: View {
                 }
             }
             .onAppear {
-                urlText = target.loginURL ?? ""
-                if loginURL == nil, let u = normalizedURL { loginURL = u }
+                if let initial = initialURL {
+                    urlText = initial.absoluteString
+                    loginURL = initial
+                } else {
+                    urlText = target.loginURL ?? ""
+                    if loginURL == nil, let u = normalizedURL { loginURL = u }
+                }
             }
         }
     }
@@ -117,6 +125,23 @@ struct AccountLoginView: View {
 
     private func captureCookies() {
         guard !loading else { return }
+        if let state = oauthState {
+            loading = true
+            status = "正在用 state 换取 Token…"
+            Task { @MainActor in
+                let r = await store.completeWorkBuddyLogin(state: state)
+                loading = false
+                switch r {
+                case .success(let acc):
+                    status = "已绑定 WorkBuddy（\(acc.nickname ?? acc.uid ?? "账号")）"
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    dismiss()
+                case .failure(let msg):
+                    status = msg
+                }
+            }
+            return
+        }
         loading = true
         status = "正在读取站点 Cookie…"
         let host = loginURL?.host ?? normalizedURL?.host ?? ""

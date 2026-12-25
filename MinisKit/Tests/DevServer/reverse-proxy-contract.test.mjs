@@ -83,7 +83,13 @@ test('账号绑定：打开登录页 → 完成绑定 → Cookie 写入受保护
   // 日志不打印 Cookie 内容
   assert.doesNotMatch(server, /log\([^\n]*header/)
   // 设置页提供登录入口与解绑
-  assert.match(view, /登录并绑定账号/)
+  assert.match(view, /网页登录并绑定 Cookie/)
+  assert.match(view, /WorkBuddy OAuth 登录并绑定 Token/)
+  assert.match(server, /func beginWorkBuddyLogin\(\) async/)
+  assert.match(server, /func completeWorkBuddyLogin\(state: String\) async/)
+  assert.match(server, /get-user-resource/)
+  assert.match(server, /v2\/plugin\/auth\/token\?state=/)
+  assert.match(server, /forHTTPHeaderField: "Authorization"\)/)
   assert.match(view, /store\.unbindAccount\(t\.id\)/)
   assert.match(view, /AccountLoginView\(target: t\)/)
   assert.match(view, /TextField\("登录页 URL/)

@@ -140,10 +140,20 @@ struct DevServerView: View {
                     infoRow("启动时间", started.formatted(date: .omitted, time: .standard))
                 }
             }
+            if let issue = snapshot.listenerIssue, !issue.isEmpty {
+                Label(issue, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if !message.isEmpty {
                 Text(message).font(.caption).foregroundStyle(snapshot.isRunning ? Color.secondary : Color.red)
             } else if let error = snapshot.lastError, !error.isEmpty {
                 Text(error).font(.caption).foregroundStyle(.red)
+            }
+            if snapshot.portConflict {
+                Text("端口被占用：请更换端口，或先停止占用该端口的服务。当前没有启动监听，不会假装连接成功。")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         } header: {
             Text("服务状态")
@@ -447,9 +457,19 @@ struct DevServerView: View {
             do {
                 let actual = try await Task.detached(priority: .userInitiated) {
                     let exposure: DevServerExposure = allowLAN ? .lan(confirmed: true) : .loopbackOnly
+                    // 重启时会在内部等待旧 listener 真正释放端口，再绑定新端口。
                     return try DevHTTPServer.shared.start(port: portValue, exposure: exposure)
                 }.value
                 message = allowLAN ? "已启动：局域网模式，端口 \(actual)" : "已启动：仅本机 127.0.0.1:\(actual)"
+            } catch let error as DevServerError {
+                switch error {
+                case .portInUse(let busyPort):
+                    message = "端口 \(busyPort) 已被占用：请更换端口（例如 8090），或先停止占用该端口的服务后重试。"
+                case .timedOut:
+                    message = "启动超时：上次监听的端口可能还没释放，请稍等一两秒重试，或更换端口。"
+                default:
+                    message = error.localizedDescription
+                }
             } catch { message = error.localizedDescription }
         }
     }

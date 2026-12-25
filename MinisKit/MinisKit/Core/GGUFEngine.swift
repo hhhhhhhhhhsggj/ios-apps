@@ -79,14 +79,37 @@ public struct GGUFBudget: Sendable, Equatable {
     /// KV 缓存用 Q8_0 代替 F16（约省一半 KV 内存；会强制打开 flash attention）。
     /// 默认关闭：老设备/个别架构上量化 KV 兼容性不如 F16，需要极致省内存时再打开。
     public var quantizedKVCache: Bool = false
+    /// 一次生成保留/交付的文本上限（UTF-8 字节）；0 = 按设备内存自动（低内存 48 KiB，其它 96 KiB）。
+    /// 触顶后引擎请求停止并保留已生成内容，避免异常模型把主线程上的累积字符串撑爆。
+    public var maxCapturedBytes: Int = 0
 
     public init() {}
 
-    /// 按设备内存/核心数生成保守的默认预算。
-    /// ≤ 3.5 GB：1024 上下文 / 192 新 token；≤ 5.5 GB：1536 / 256；更大：2048 / 384。
+    /// 设备物理内存（GiB）。
+    public static var physicalGiB: Double {
+        Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+    }
+
+    /// 低内存设备（< 3.5 GiB）：上下文、线程、输出缓存都再收紧一档。
+    public static var isLowMemoryDevice: Bool { physicalGiB < 3.5 }
+
+    /// 当前是否处于需要降载的状态（低电量 / 较热 / 过热）。
+    public static var isConstrained: Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled || info.thermalState == .serious || info.thermalState == .critical
+    }
+
+    /// 生效的输出缓存上限（字节）。
+    public var capturedByteLimit: Int {
+        maxCapturedBytes > 0 ? maxCapturedBytes : (GGUFBudget.isLowMemoryDevice ? 49_152 : 98_304)
+    }
+
+    /// 按设备内存/核心数/热状态生成保守的默认预算。
+    /// ≤ 3.5 GB：1024 上下文 / 192 新 token / 最多 2 线程；≤ 5.5 GB：1536 / 256；更大：2048 / 384。
     public static func adaptive() -> GGUFBudget {
         var budget = GGUFBudget()
-        let gib = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        let info = ProcessInfo.processInfo
+        let gib = physicalGiB
         if gib < 3.5 {
             budget.maxContextTokens = 1024
             budget.maxNewTokens = 192
@@ -97,8 +120,24 @@ public struct GGUFBudget: Sendable, Equatable {
             budget.maxContextTokens = 2048
             budget.maxNewTokens = 384
         }
-        let cores = ProcessInfo.processInfo.activeProcessorCount
-        budget.threads = max(1, min(4, cores / 2))
+        let cores = info.activeProcessorCount
+        // 低内存设备最多 2 线程：少一个线程就少一份计算缓冲与调度抖动。
+        let threadCap = gib < 3.5 ? 2 : 4
+        budget.threads = max(1, min(threadCap, cores / 2))
+        // 低电量/热状态直接降档，调用方不必各自重复同样的判断。
+        if info.isLowPowerModeEnabled {
+            budget.threads = min(2, budget.threads)
+            budget.maxContextTokens = min(1536, budget.maxContextTokens)
+        }
+        if info.thermalState == .serious {
+            budget.threads = 1
+            budget.maxContextTokens = min(768, budget.maxContextTokens)
+            budget.maxNewTokens = min(96, budget.maxNewTokens)
+        } else if info.thermalState == .critical {
+            budget.threads = 1
+            budget.maxContextTokens = min(512, budget.maxContextTokens)
+            budget.maxNewTokens = min(48, budget.maxNewTokens)
+        }
         return budget
     }
 
@@ -106,7 +145,8 @@ public struct GGUFBudget: Sendable, Equatable {
     func makeConfig() -> lumo_gguf_config {
         var config = lumo_gguf_default_config()
         config.n_ctx = UInt32(max(256, min(maxContextTokens, 32768)))
-        config.n_batch = UInt32(max(16, min(128, max(256, maxContextTokens))))
+        // min(128, n_ctx)：小上下文不再按 128 申请批缓冲，批大小也限制提示分块。
+        config.n_batch = UInt32(max(16, min(128, maxContextTokens)))
         config.n_threads = Int32(max(0, min(threads, 8)))
         config.n_gpu_layers = -1 // 自动：有 Metal 才用 GPU
         config.max_tokens = UInt32(max(1, maxNewTokens))
@@ -128,6 +168,43 @@ public struct GGUFBudget: Sendable, Equatable {
     }
 }
 
+// MARK: - 会话加载指纹
+
+/// 会被 `lumo_gguf_open` 固化进 session 的字段快照。
+/// 桥在 open 时就建好上下文与采样器链（`s->cfg` 也会被 generate 读取 max_tokens/max_seconds），
+/// 所以其中任何一项变了都必须重开 session —— 否则「改预算/改温度」对已加载的模型完全不生效。
+fileprivate struct GGUFLoadKey: Equatable {
+    let nCtx: UInt32
+    let nBatch: UInt32
+    let threads: Int32
+    let gpuLayers: Int32
+    let maxTokens: UInt32
+    let maxSeconds: UInt32
+    let temperature: Float
+    let topP: Float
+    let topK: UInt32
+    let repeatPenalty: Float
+    let repeatLastN: Int32
+    let seed: UInt32
+    let flags: UInt32
+
+    init(_ c: lumo_gguf_config) {
+        nCtx = c.n_ctx
+        nBatch = c.n_batch
+        threads = c.n_threads
+        gpuLayers = c.n_gpu_layers
+        maxTokens = c.max_tokens
+        maxSeconds = c.max_seconds
+        temperature = c.temperature
+        topP = c.top_p
+        topK = c.top_k
+        repeatPenalty = c.repeat_penalty
+        repeatLastN = c.repeat_last_n
+        seed = c.seed
+        flags = c.flags
+    }
+}
+
 // MARK: - 内部线程安全小件
 
 /// 会话槽：持有 C 会话指针与它对应的模型路径。
@@ -137,24 +214,29 @@ private final class GGUFSessionSlot: @unchecked Sendable {
     private let lock = NSLock()
     private var pointer: OpaquePointer?
     private var loadedPath: String?
+    private var loadedKey: GGUFLoadKey?
 
     func openIfNeeded(path newPath: String,
                       config: UnsafePointer<lumo_gguf_config>,
                       error: UnsafeMutablePointer<CChar>,
                       errorSize: Int) -> OpaquePointer? {
+        let newKey = GGUFLoadKey(config.pointee)
         lock.lock()
         let current = pointer
         let currentPath = loadedPath
+        let currentKey = loadedKey
         lock.unlock()
 
-        if let current, currentPath == newPath {
+        // 同一模型且加载参数没变才复用；模型切换或预算/采样参数变化都先释放旧会话。
+        if let current, currentPath == newPath, currentKey == newKey {
             return current
         }
         if let current {
-            // 换模型：先摘掉指针（停止请求从此无副作用），再慢慢释放。
+            // 换模型/换预算：先摘掉指针（停止请求从此无副作用），再慢慢释放。
             lock.lock()
             pointer = nil
             loadedPath = nil
+            loadedKey = nil
             lock.unlock()
             lumo_gguf_close(current)
         }
@@ -162,6 +244,7 @@ private final class GGUFSessionSlot: @unchecked Sendable {
         lock.lock()
         pointer = opened
         loadedPath = opened != nil ? newPath : nil
+        loadedKey = opened != nil ? newKey : nil
         lock.unlock()
         return opened
     }
@@ -190,6 +273,7 @@ private final class GGUFSessionSlot: @unchecked Sendable {
         let current = pointer
         pointer = nil
         loadedPath = nil
+        loadedKey = nil
         lock.unlock()
         if let current {
             lumo_gguf_close(current)
@@ -276,12 +360,19 @@ public final class GGUFEngine: ObservableObject {
     /// 是否正在加载/生成。只由主线程写。
     @Published public private(set) var busy: Bool = false
 
+    /// 当前驻留（或正在载入）的模型路径；`nil` = 没有模型占着内存。只由主线程写。
+    @Published public private(set) var loadedModel: String?
+
     /// 资源与采样预算。默认按设备内存自动收敛；在 `generate` 开始时取快照。
-    public var budget: GGUFBudget
+    @Published public var budget: GGUFBudget
 
     private let worker: DispatchQueue
     private let slot = GGUFSessionSlot()
     private let stopFlag = GGUFStopFlag()
+    /// 主线程侧镜像：最近一次交给 worker 的加载指纹；变了就要先释放旧会话。
+    private var loadedKey: GGUFLoadKey?
+    /// `unload()` 的版本号：卸载请求发出后，正在收尾的那次 generate 不许再把模型标回“已驻留”。
+    private var unloadEpoch = 0
 
     public init(budget: GGUFBudget = .adaptive()) {
         self.budget = budget
@@ -296,8 +387,9 @@ public final class GGUFEngine: ObservableObject {
     ///   - model: 本地 `.gguf` 文件 URL（沙盒内/安全作用域内的真实文件）。
     ///   - prompt: 用户纯文本。角色标记、系统提示、停止符等全部由桥按模型内置聊天模板构建；
     ///     模板缺失或无法识别时依次回退 chatml → 纯文本补全格式。
-    ///   - onToken: 主线程增量回调，按顺序收到每次新增的完整 UTF-8 文本片段。
-    /// - Returns: 本次生成的全部文本（等于 `onToken` 片段按序拼接；用户 `stop()` 时返回已交付的部分）。
+    /// - onToken: 主线程增量回调，按顺序收到新增的完整 UTF-8 文本片段（已按 50–100ms 合并节流）。
+    /// - Returns: 本次生成的全部文本（等于 `onToken` 片段按序拼接；用户 `stop()` 时返回已交付的部分；
+    ///   输出缓存达到上限时附一行提示并提前停止）。
     /// - Throws: `GGUFError`（忙碌/空输入/模型或上下文失败/提示过长/生成失败）或 `CancellationError`。
     public func generate(model: URL,
                          prompt: String,
@@ -305,7 +397,7 @@ public final class GGUFEngine: ObservableObject {
         guard !busy else { throw GGUFError.busy }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw GGUFError.emptyPrompt }
-        guard model.isFileURL, FileManager.default.isReadableFile(atPath: model.path) else {
+        guard model.isFileURL else {
             throw GGUFError.modelMissing(model.lastPathComponent)
         }
         // 防御性上限：纯文本超过 1 MiB 已经没有意义，也不该在主线程上编码。
@@ -318,10 +410,22 @@ public final class GGUFEngine: ObservableObject {
         stopFlag.set(false)
 
         let budgetSnapshot = budget
+        let keySnapshot = GGUFLoadKey(budgetSnapshot.makeConfig())
+        let epoch = unloadEpoch
         let modelPath = model.path
         let slot = self.slot
         let worker = self.worker
         let stopFlag = self.stopFlag
+
+        // 模型切换、或预算/采样参数变化：先在同一串行队列上释放旧会话，
+        // 保证「旧模型 + 旧 KV」在新模型加载前就还回去，同时把主线程侧的标记归零。
+        if loadedModel != modelPath || loadedKey != keySnapshot {
+            loadedModel = nil
+            loadedKey = nil
+            worker.async {
+                slot.close()
+            }
+        }
 
         let (stream, continuation) = AsyncStream<String>.makeStream(of: String.self)
         let streamBox = GGUFStreamBox(continuation)
@@ -337,7 +441,22 @@ public final class GGUFEngine: ObservableObject {
                            resultBox: resultBox)
         }
 
+        // 输出缓存上限：低内存设备更小；到顶就停，而不是无限往主线程字符串里追加。
+        let byteLimit = max(4_096, budgetSnapshot.capturedByteLimit)
+        // 流式节流：把增量合并到 50–100ms 一批再交付，减少 MainActor 切换与 SwiftUI 重排。
+        let emitInterval: TimeInterval = GGUFBudget.isLowMemoryDevice ? 0.09 : 0.06
         var accumulated = ""
+        var pendingText = ""
+        var capturedBytes = 0
+        var truncated = false
+        var lastEmit = 0.0
+        func emitPending() {
+            guard !pendingText.isEmpty else { return }
+            let piece = pendingText
+            pendingText = ""
+            onToken(piece)
+        }
+
         for await delta in stream {
             if Task.isCancelled {
                 // 任务被取消：尽早让 decoder 停下，但继续排空流，避免悬挂。
@@ -348,9 +467,37 @@ public final class GGUFEngine: ObservableObject {
             if stopFlag.isSet {
                 continue // 已经按下停止：丢弃尚未交付的增量，等待流收尾
             }
-            accumulated += delta
-            onToken(delta)
+            if capturedBytes >= byteLimit {
+                truncated = true
+                self.stopFlag.set(true)
+                slot.requestStop()
+                continue
+            }
+            let room = byteLimit - capturedBytes
+            var piece = delta
+            if piece.utf8.count > room {
+                piece = Self.utf8Prefix(piece, maxBytes: room)
+                truncated = true
+                self.stopFlag.set(true)
+                slot.requestStop()
+            }
+            if piece.isEmpty { continue }
+            accumulated += piece
+            pendingText += piece
+            capturedBytes += piece.utf8.count
+            let now = ProcessInfo.processInfo.systemUptime
+            if lastEmit == 0 || now - lastEmit >= emitInterval {
+                lastEmit = now
+                emitPending()
+            }
         }
+        if truncated && !Task.isCancelled {
+            // 说明原因，不伪造任何生成内容；提示同样走 onToken，保持「返回值 = 片段拼接」。
+            let marker = "\n…[已达本机输出上限，自动停止]"
+            accumulated += marker
+            pendingText += marker
+        }
+        emitPending()
 
         if Task.isCancelled {
             self.stopFlag.set(true)
@@ -360,11 +507,33 @@ public final class GGUFEngine: ObservableObject {
 
         switch resultBox.take() {
         case .success:
+            if unloadEpoch == epoch {
+                loadedModel = modelPath
+                loadedKey = keySnapshot
+            }
             return accumulated
         case .failure(let error):
             // 用户主动停止时，即使桥报“未产出任何 token 就取消”，也当作正常收尾（返回已交付文本）。
             if stopFlag.isSet, let ggufError = error as? GGUFError, case .cancelled = ggufError {
+                if unloadEpoch == epoch {
+                    loadedModel = modelPath
+                    loadedKey = keySnapshot
+                }
                 return accumulated
+            }
+            if let ggufError = error as? GGUFError {
+                switch ggufError {
+                case .loadFailed, .contextFailed, .modelMissing:
+                    // 旧模型已在加载前释放，这里不能继续声称有模型驻留。
+                    loadedModel = nil
+                    loadedKey = nil
+                default:
+                    // 提示过长/解码失败时会话仍驻留：如实标记，避免下一次生成白等一次重载。
+                    if unloadEpoch == epoch {
+                        loadedModel = modelPath
+                        loadedKey = keySnapshot
+                    }
+                }
             }
             throw error
         }
@@ -385,10 +554,35 @@ public final class GGUFEngine: ObservableObject {
         if busy {
             slot.requestStop()
         }
+        unloadEpoch &+= 1
+        loadedModel = nil
+        loadedKey = nil
         let slot = self.slot
         worker.async {
             slot.close()
         }
+    }
+
+    /// 内存警告 / 过热时的统一入口：停止本次生成并释放模型与 KV 缓存。
+    /// 与 `unload()` 等价，只是让调用点语义清楚；不阻塞主线程，也不改动任何真实运行状态。
+    public func releaseMemory() {
+        unload()
+    }
+
+    /// 把字符串截到不超过 `maxBytes` 个 UTF-8 字节，且不切断任何字符。
+    nonisolated private static func utf8Prefix(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        if text.utf8.count <= maxBytes { return text }
+        var out = ""
+        out.reserveCapacity(maxBytes)
+        var used = 0
+        for ch in text {
+            let width = ch.utf8.count
+            if used + width > maxBytes { break }
+            out.append(ch)
+            used += width
+        }
+        return out
     }
 
     // MARK: 后台 worker（全部 llama.cpp 调用都在这里）
@@ -405,6 +599,14 @@ public final class GGUFEngine: ObservableObject {
         var config = budget.makeConfig()
         let errorCapacity = 512
         var errorBuffer = [CChar](repeating: 0, count: errorCapacity)
+
+        // 0) 文件可读性检查放在 worker 上做：主线程不碰任何文件 I/O。
+        guard FileManager.default.isReadableFile(atPath: modelPath) else {
+            let name = URL(fileURLWithPath: modelPath).lastPathComponent
+            resultBox.set(.failure(GGUFError.modelMissing(name)))
+            streamBox.finish()
+            return
+        }
 
         // 1) 加载（或复用）模型 + 上下文。阻塞在后台队列上。
         let opened: OpaquePointer? = withUnsafePointer(to: &config) { configPointer in
@@ -436,22 +638,22 @@ public final class GGUFEngine: ObservableObject {
         let byteCount = max(0, promptCString.count - 1)
         let contextPointer = Unmanaged.passUnretained(streamBox).toOpaque()
 
-        var status: Int = LUMO_GGUF_ERR_INTERNAL
+        var status: Int32 = LUMO_GGUF_ERR_INTERNAL
         promptCString.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
-            status = Int(lumo_gguf_generate(
+            status = lumo_gguf_generate(
                 session,
                 base,
                 byteCount,
                 { context, bytes, length in
                     guard let context, length > 0 else { return }
-                    let box = Unmanaged<GGUFStreamBox>.fromOpaque(context).takeUnretainedValue()
+                    let box = Unmanaged<GGUFStreamBox>.fromOpaque(UnsafeRawPointer(context)).takeUnretainedValue()
                     box.yield(bytes: bytes, length: length)
                 },
                 contextPointer,
                 &errorBuffer,
                 errorCapacity
-            ))
+            )
         }
 
         // 4) 汇报结果（先写结果再关流，消费端读完流一定拿得到结果）。

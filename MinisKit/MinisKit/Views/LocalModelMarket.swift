@@ -64,6 +64,8 @@ struct LocalModelMarket: View {
     @State private var deletePrompt: LocalModelEntry?
     @State private var showImporter = false
     @State private var showMethodology = false
+    @State private var showMirrorEditor = false
+    @State private var mirrorDraft = ""
     @State private var actionError: String?
     @State private var notice: String?
 
@@ -78,6 +80,7 @@ struct LocalModelMarket: View {
         NavigationStack {
             List {
                 headerRow
+                sourceSection
 
                 if let message = actionError {
                     errorRow(message)
@@ -88,9 +91,9 @@ struct LocalModelMarket: View {
                         catalogRow(entry)
                     }
                 } header: {
-                    sectionHeader("推荐模型 · 已实测官方直链（\(store.catalogEntries.count) 个）")
+                    sectionHeader("推荐模型 · 已实测目录（\(store.catalogEntries.count) 个）")
                 } footer: {
-                    Text("下载直链固定在具体提交版本，大小与 SHA-256 来自官方元数据并用 Range 探测核对；这里展示的是元数据核验，不是真机跑分。")
+                    Text("目录固定到具体提交版本，大小与 SHA-256 来自官方元数据并用 Range 探测核对；无论官方直链还是自定义镜像，落盘前都按同一组固定值校验。这里展示的是元数据核验，不是真机跑分。")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
@@ -194,6 +197,19 @@ struct LocalModelMarket: View {
         } message: {
             Text("\(LocalModelCatalog.methodology)\n\n最近一次实测：\(LocalModelCatalog.verifiedAt)（UTC）。\n\n\(LocalModelKit.resourceNote)\n\n内存建议 = 权重体积 + 上下文 KV 缓存 + 运行时开销的理论估算，不是真机测试结果。")
         }
+        .alert("自定义下载镜像", isPresented: $showMirrorEditor) {
+            TextField("https://hf-mirror.com", text: $mirrorDraft)
+            Button("保存并启用") {
+                if let message = store.setDownloadSource(.customMirror, mirrorBaseURL: mirrorDraft) {
+                    actionError = message
+                } else {
+                    notice = "已启用自定义镜像：\(store.downloadSourceHost)"
+                }
+            }
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("只替换下载根地址（必须 https），路径仍为 /<仓库>/resolve/<固定提交>/<文件名>。无论用哪个源，最终都按目录固定的字节数与 SHA-256 校验，不一致就丢弃。")
+        }
         .onDisappear {
             releaseCandidate()
         }
@@ -274,6 +290,96 @@ struct LocalModelMarket: View {
             if case .installed = entry.status { return sum + 1 }
             return sum
         }
+    }
+
+    // MARK: 下载源（官方 HF / 用户自定义镜像）
+
+    private var sourceSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .foregroundStyle(LumoTheme.blue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("下载源")
+                        .font(.subheadline.weight(.semibold))
+                    Text(store.downloadSource == .huggingFace
+                         ? "Hugging Face 官方 · huggingface.co"
+                         : "自定义镜像 · \(store.downloadSourceHost)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
+                sourceButton("官方 HF", icon: "globe", active: store.downloadSource == .huggingFace) {
+                    actionError = nil
+                    if let message = store.setDownloadSource(.huggingFace) {
+                        actionError = message
+                    } else if store.activeTransferCount > 0 {
+                        notice = "已切回官方源；正在传输的任务仍用原地址，暂停后继续才使用新源。"
+                    } else {
+                        notice = "下载源：Hugging Face 官方"
+                    }
+                }
+                sourceButton("自定义镜像", icon: "arrow.triangle.branch", active: store.downloadSource == .customMirror) {
+                    actionError = nil
+                    if LocalModelKit.normalizedMirrorBaseURL(store.mirrorBaseURL) != nil {
+                        if let message = store.setDownloadSource(.customMirror) {
+                            actionError = message
+                        } else if store.activeTransferCount > 0 {
+                            notice = "已启用镜像 \(store.downloadSourceHost)；正在传输的任务仍用原地址，暂停后继续才使用新源。"
+                        } else {
+                            notice = "下载源：\(store.downloadSourceHost)"
+                        }
+                    } else {
+                        mirrorDraft = store.mirrorBaseURL
+                        showMirrorEditor = true
+                    }
+                }
+            }
+
+            if store.downloadSource == .customMirror {
+                Button {
+                    mirrorDraft = store.mirrorBaseURL
+                    showMirrorEditor = true
+                } label: {
+                    Label("修改镜像地址…", systemImage: "pencil")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(LumoTheme.violet)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("官方源与自定义镜像只改变下载地址，固定 revision 不变；完成后始终按目录固定的字节数与 SHA-256 校验，镜像内容不一致会被丢弃，不会落盘。切换只影响新发起或继续的下载。")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lumoCard(radius: 16, elevated: false)
+        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    private func sourceButton(_ title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(active ? Color.white : LumoTheme.violet)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity)
+                .background(active ? LumoTheme.violet : Color(uiColor: .tertiarySystemFill),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(LumoPressStyle())
     }
 
     // MARK: 错误条

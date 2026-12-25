@@ -36,6 +36,19 @@ struct BoundAccount: Codable, Equatable, Identifiable {
     var domain: String
     var cookieCount: Int
     var boundAt: Date
+    /// cookie（网页登录抓 Cookie）或 oauth（OAuth 设备授权拿 Token）
+    var mode: String? = nil
+    var uid: String? = nil
+    var nickname: String? = nil
+    var tokenExpiresAt: Date? = nil
+}
+
+struct ProxyToken: Codable, Equatable {
+    var accessToken: String
+    var refreshToken: String? = nil
+    var uid: String? = nil
+    var realmDomain: String? = nil
+    var expiresAt: Date? = nil
 }
 
 @MainActor
@@ -68,6 +81,178 @@ final class ReverseProxyStore: ObservableObject {
     private var configFile: URL { root.appendingPathComponent("config.json") }
     private var accountsFile: URL { root.appendingPathComponent("accounts.json") }
     private func cookieFile(_ id: String) -> URL { root.appendingPathComponent("cookies-\(id).txt") }
+    private func tokenFile(_ id: String) -> URL { root.appendingPathComponent("token-\(id).json") }
+
+    func saveToken(_ id: String, _ token: ProxyToken) {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        if let d = try? enc.encode(token) {
+            let f = tokenFile(id)
+            try? d.write(to: f, options: .atomic)
+            try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: f.path)
+        }
+    }
+
+    func loadToken(_ id: String) -> ProxyToken? {
+        guard let d = try? Data(contentsOf: tokenFile(id)) else { return nil }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        return try? dec.decode(ProxyToken.self, from: d)
+    }
+
+    private func bearerToken(for id: String) -> String? { loadToken(id)?.accessToken }
+
+    // MARK: WorkBuddy OAuth 设备授权（参考开源 workbuddy2api 的公开流程）
+
+    private static let wbBaseCN = "https://copilot.tencent.com"
+    private static let wbOriginCN = "https://www.codebuddy.cn"
+
+    /// 第一步：POST /v2/plugin/auth/state?platform=CLI 拿 state 与授权登录页 URL
+    func beginWorkBuddyLogin() async -> Result<(state: String, authURL: URL), String> {
+        guard let url = URL(string: Self.wbBaseCN + "/v2/plugin/auth/state?platform=CLI") else {
+            return .failure("URL 无效")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.wbOriginCN, forHTTPHeaderField: "Origin")
+        req.setValue(Self.wbOriginCN + "/", forHTTPHeaderField: "Referer")
+        req.setValue("CLI", forHTTPHeaderField: "X-Platform")
+        req.httpBody = Data("{}".utf8)
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            let root = (obj["data"] as? [String: Any]) ?? obj
+            guard let state = root["state"] as? String, !state.isEmpty,
+                  let auth = root["authUrl"] as? String, let u = URL(string: auth) else {
+                return .failure("登录状态返回异常：\(String(decoding: data.prefix(180), as: UTF8.self))")
+            }
+            log("WorkBuddy OAuth：已获取登录页")
+            return .success((state, u))
+        } catch {
+            return .failure("无法连接 WorkBuddy：\(error.localizedDescription)")
+        }
+    }
+
+    /// 第二步：用户在登录页完成后，GET /v2/plugin/auth/token?state= 取 accessToken，再取账号信息
+    func completeWorkBuddyLogin(state: String) async -> Result<BoundAccount, String> {
+        func get(_ path: String, extra: [String: String] = [:]) async throws -> Data {
+            guard let url = URL(string: Self.wbBaseCN + path) else { throw URLError(.badURL) }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 25
+            req.setValue(Self.wbOriginCN, forHTTPHeaderField: "Origin")
+            req.setValue(Self.wbOriginCN + "/", forHTTPHeaderField: "Referer")
+            for (k, v) in extra { req.setValue(v, forHTTPHeaderField: k) }
+            let (d, _) = try await URLSession.shared.data(for: req)
+            return d
+        }
+        do {
+            let encoded = state.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? state
+            let data = try await get("/v2/plugin/auth/token?state=" + encoded)
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            let root = (obj["data"] as? [String: Any]) ?? obj
+            guard let token = root["accessToken"] as? String, !token.isEmpty else {
+                return .failure("还没有拿到 Token：请确认已在登录页完成登录。\(String(decoding: data.prefix(120), as: UTF8.self))")
+            }
+            var uid = (root["uid"] as? String) ?? ""
+            var nickname = (root["nickname"] as? String) ?? ""
+            let domain = (root["domain"] as? String) ?? ""
+            let refresh = root["refreshToken"] as? String
+            let expiresIn = (root["expiresIn"] as? Double) ?? Double(root["expiresIn"] as? Int ?? 3600)
+            // 账号信息补充（尽力而为，失败不影响绑定）
+            if let acc = try? await get("/v2/plugin/login/account?state=" + encoded,
+                                       extra: ["Authorization": "Bearer " + token]),
+               let aobj = (try? JSONSerialization.jsonObject(with: acc)) as? [String: Any] {
+                let aroot = (aobj["data"] as? [String: Any]) ?? aobj
+                if uid.isEmpty, let u = aroot["uid"] as? String { uid = u }
+                if nickname.isEmpty, let n = aroot["nickname"] as? String { nickname = n }
+            }
+            let tok = ProxyToken(accessToken: token, refreshToken: refresh, uid: uid.isEmpty ? nil : uid,
+                                 realmDomain: domain.isEmpty ? nil : domain,
+                                 expiresAt: Date().addingTimeInterval(expiresIn))
+            saveToken("workbuddy", tok)
+            let acc = BoundAccount(id: "workbuddy", domain: domain.isEmpty ? "copilot.tencent.com" : domain,
+                                   cookieCount: 0, boundAt: Date(), mode: "oauth",
+                                   uid: uid.isEmpty ? nil : uid,
+                                   nickname: nickname.isEmpty ? nil : nickname,
+                                   tokenExpiresAt: tok.expiresAt)
+            accounts["workbuddy"] = acc
+            saveAccounts()
+            log("已绑定 WorkBuddy 账号\(nickname.isEmpty ? "" : "（\(nickname)）") · OAuth Token")
+            return .success(acc)
+        } catch {
+            return .failure("获取 Token 失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// WorkBuddy 积分查询：POST codebuddy.cn/v2/billing/meter/get-user-resource
+    func fetchWorkBuddyCredits() async -> String {
+        guard let tok = loadToken("workbuddy"), !tok.accessToken.isEmpty else { return "还没有绑定 WorkBuddy 账号（先点「OAuth 登录并绑定」）。" }
+        guard let url = URL(string: "https://www.codebuddy.cn/v2/billing/meter/get-user-resource") else { return "URL 无效" }
+        let fm = DateFormatter()
+        fm.locale = Locale(identifier: "en_US_POSIX")
+        fm.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let now = Date()
+        let body: [String: Any] = [
+            "PageNumber": 1,
+            "PageSize": 100,
+            "ProductCode": "p_tcaca",
+            "Status": [0, 3],
+            "PackageEndTimeRangeBegin": fm.string(from: now),
+            "PackageEndTimeRangeEnd": fm.string(from: now.addingTimeInterval(365 * 101 * 86400))
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25
+        req.setValue("Bearer " + tok.accessToken, forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(Self.wbOriginCN, forHTTPHeaderField: "Origin")
+        req.setValue(Self.wbOriginCN + "/profile/account-settings", forHTTPHeaderField: "Referer")
+        if let uid = tok.uid, !uid.isEmpty { req.setValue(uid, forHTTPHeaderField: "X-User-Id") }
+        if let d = tok.realmDomain, !d.isEmpty { req.setValue(d, forHTTPHeaderField: "X-Domain") }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            guard let code = obj["code"] as? Int, code == 0,
+                  let dataObj = obj["data"] as? [String: Any],
+                  let resp = dataObj["Response"] as? [String: Any],
+                  let inner = resp["Data"] as? [String: Any] else {
+                return "积分查询返回异常：\(String(decoding: data.prefix(200), as: UTF8.self))"
+            }
+            let total = intValue(inner["TotalDosage"])
+            let packs = inner["Accounts"] as? [[String: Any]] ?? []
+            var remain = 0.0, used = 0.0, size = 0.0
+            for pk in packs {
+                let r = doubleValue(pk["CapacityRemain"]), u = doubleValue(pk["CapacityUsed"]), s = doubleValue(pk["CapacitySize"])
+                remain += r; used += u; size += s
+            }
+            if used == 0 && size > remain { used = size - remain }
+            var lines = ["WorkBuddy 积分（TotalDosage \(total)）"]
+            lines.append("剩余 \(Int(remain)) · 已用 \(Int(used)) · 总量 \(Int(size)) · 套餐 \(packs.count) 个")
+            return lines.joined(separator: "\n")
+        } catch {
+            return "积分查询失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func intValue(_ v: Any?) -> Int {
+        if let i = v as? Int { return i }
+        if let d = v as? Double { return Int(d) }
+        if let s = v as? String { return Int(Double(s) ?? 0) }
+        if let n = v as? NSNumber { return n.intValue }
+        return 0
+    }
+
+    private func doubleValue(_ v: Any?) -> Double {
+        if let d = v as? Double { return d }
+        if let i = v as? Int { return Double(i) }
+        if let s = v as? String { return Double(s) ?? 0 }
+        if let n = v as? NSNumber { return n.doubleValue }
+        return 0
+    }
 
     func load() {
         if let d = try? Data(contentsOf: accountsFile),
@@ -138,6 +323,7 @@ final class ReverseProxyStore: ObservableObject {
     func unbindAccount(_ id: String) {
         accounts[id] = nil
         try? fm.removeItem(at: cookieFile(id))
+        try? fm.removeItem(at: tokenFile(id))
         saveAccounts()
         log("已解绑 \(id) 账号")
     }
@@ -172,12 +358,16 @@ final class ReverseProxyStore: ObservableObject {
         for t in snapshot {
             if let c = cookieHeader(for: t.id) { cookieSnapshot[t.id] = c }
         }
+        var authSnapshot: [String: String] = [:]
+        for t in snapshot {
+            if let b = bearerToken(for: t.id) { authSnapshot[t.id] = b }
+        }
         let s = ReverseProxyServer()
         s.onLog = { [weak self] line in
             Task { @MainActor in self?.log(line) }
         }
         do {
-            try s.start(port: UInt16(port), targets: snapshot, cookies: cookieSnapshot)
+            try s.start(port: UInt16(port), targets: snapshot, cookies: cookieSnapshot, authTokens: authSnapshot)
             server = s
             running = true
             lastError = nil
@@ -221,6 +411,7 @@ final class ReverseProxyServer {
     private var conns: [ObjectIdentifier: Conn] = [:]
     private var targets: [ReverseTarget] = []
     private var cookies: [String: String] = [:]
+    private var authTokens: [String: String] = [:]
     private(set) var port: UInt16 = 0
     var onLog: ((String) -> Void)?
 
@@ -235,10 +426,11 @@ final class ReverseProxyServer {
         init(_ conn: NWConnection) { self.conn = conn }
     }
 
-    func start(port: UInt16, targets: [ReverseTarget], cookies: [String: String] = [:]) throws {
+    func start(port: UInt16, targets: [ReverseTarget], cookies: [String: String] = [:], authTokens: [String: String] = [:]) throws {
         guard port >= 1024 else { throw ReverseProxyError.invalidPort }
         self.targets = targets
         self.cookies = cookies
+        self.authTokens = authTokens
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: port)!)
         let l = try NWListener(using: params)
@@ -373,6 +565,10 @@ final class ReverseProxyServer {
         req.setValue("Lumo-ReverseProxy", forHTTPHeaderField: "User-Agent")
         for (k, v) in target.parsedHeaders { req.setValue(v, forHTTPHeaderField: k) }
         if let ck = cookies[id], !ck.isEmpty { req.setValue(ck, forHTTPHeaderField: "Cookie") }
+        if let tk = authTokens[id], !tk.isEmpty,
+           target.parsedHeaders.keys.first(where: { $0.lowercased() == "authorization" }) == nil {
+            req.setValue("Bearer " + tk, forHTTPHeaderField: "Authorization")
+        }
 
         onLog?("\(method) /proxy/\(id)/\(rest) -> \(url.host ?? "?")")
         let task = URLSession.shared.dataTask(with: req) { [weak self, weak c] data, response, error in

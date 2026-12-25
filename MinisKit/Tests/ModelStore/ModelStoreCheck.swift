@@ -52,7 +52,8 @@ import CryptoKit
         try publishChecks()
         try importChecks()
         try await storeLifecycleChecks()
-        print("OK · LocalModelStore self-check passed (catalog / path safety / hash / publish / import / restart recovery)")
+        try await sourceChecks()
+        print("OK · LocalModelStore self-check passed (catalog / path safety / hash / publish / import / restart recovery / download source)")
     }
 
     // MARK: 1. 目录条目自洽（与 Tests/ModelStore/verified-catalog.json 对照）
@@ -511,6 +512,9 @@ import CryptoKit
             await afterRestart.verifyInstalled(importedID)
             expect(afterRestart.entry(for: importedID)?.verified == false, "篡改后校验必须失败")
             expect(fm.fileExists(atPath: target.path), "校验失败不自动删除用户文件")
+            // 锚点必须保留导入时的哈希：再校验一次仍然失败，不能把篡改后的哈希当成新基准
+            await afterRestart.verifyInstalled(importedID)
+            expect(afterRestart.entry(for: importedID)?.verified == false, "篡改后再次校验仍失败（锚点不被覆盖）")
         }
         // 删除（即使未校验也允许）
         try afterRestart.delete(importedID)
@@ -526,5 +530,76 @@ import CryptoKit
 
         try? fm.removeItem(at: dir)
         try? fm.removeItem(at: srcDir)
+    }
+
+    // MARK: 8. 下载源：官方 HF / 自定义镜像，但固定 SHA-256 不变
+
+    @MainActor
+    static func sourceChecks() async throws {
+        let dir = tempDir("source")
+        let store = LocalModelStore(directory: dir, loadDiskState: true)
+        let spec = LocalModelCatalog.all[0]
+
+        expect(store.downloadSource == .huggingFace, "默认使用 Hugging Face 官方源")
+        expect(store.downloadURL(for: spec) == spec.downloadURL, "官方源地址与固定直链一致")
+        expect(store.downloadURL(for: spec)?.absoluteString ==
+               "https://huggingface.co/\(spec.repoID)/resolve/\(spec.revision)/\(spec.fileName)", "官方直链固定 revision")
+
+        // 镜像地址校验：只接受 https 根地址，不允许账号/查询/片段/上跳
+        expect(LocalModelKit.normalizedMirrorBaseURL("http://hf-mirror.com") == nil, "拒绝明文 http 镜像")
+        expect(LocalModelKit.normalizedMirrorBaseURL("https://user:pw@hf-mirror.com") == nil, "拒绝带账号的镜像")
+        expect(LocalModelKit.normalizedMirrorBaseURL("https://hf-mirror.com/?a=1") == nil, "拒绝带查询参数的镜像")
+        expect(LocalModelKit.normalizedMirrorBaseURL("https://hf-mirror.com/#x") == nil, "拒绝带片段的镜像")
+        expect(LocalModelKit.normalizedMirrorBaseURL("https://hf-mirror.com/../evil") == nil, "拒绝路径上跳")
+        expect(LocalModelKit.normalizedMirrorBaseURL("https://hf-mirror.com/")?.absoluteString == "https://hf-mirror.com", "去掉末尾斜杠")
+        expect(LocalModelKit.normalizedMirrorBaseURL("https://mirror.example.com/hf/")?.absoluteString == "https://mirror.example.com/hf", "保留镜像路径前缀")
+
+        let invalidMessage = store.setDownloadSource(.customMirror, mirrorBaseURL: "ftp://bad")
+        expect(invalidMessage != nil && !invalidMessage!.isEmpty, "非法镜像应返回错误文案")
+        expect(store.downloadSource == .huggingFace, "非法镜像不改动当前源")
+
+        expect(store.setDownloadSource(.customMirror, mirrorBaseURL: " https://hf-mirror.com/ ") == nil, "合法镜像被接受")
+        expect(store.downloadSource == .customMirror, "可切换到自定义镜像")
+        expect(store.mirrorBaseURL == "https://hf-mirror.com", "镜像地址被规范化保存")
+        let mirrored = store.downloadURL(for: spec)
+        expect(mirrored?.absoluteString == "https://hf-mirror.com/\(spec.repoID)/resolve/\(spec.revision)/\(spec.fileName)",
+               "镜像只替换根地址，仍使用固定 revision / 文件名")
+        expect(mirrored?.host == "hf-mirror.com", "镜像 host 正确")
+        expect(store.downloadSourceHost == "hf-mirror.com", "界面展示当前镜像 host")
+
+        // 告知文案随下载源变化，但校验承诺不变
+        let mirrorDisclosure = store.disclosure(for: spec)
+        expect(mirrorDisclosure.message.contains("自定义镜像"), "告知需说明当前使用自定义镜像")
+        expect(mirrorDisclosure.message.contains("SHA-256"), "告知需说明仍按固定 SHA-256 校验")
+        expect(mirrorDisclosure.networkBytes == spec.byteCount, "镜像下载流量仍按模型大小计算")
+        expect(mirrorDisclosure.title.contains("自定义镜像"), "确认标题标明镜像来源")
+
+        // 下载源跨重启保持
+        let restarted = LocalModelStore(directory: dir, loadDiskState: true)
+        expect(restarted.downloadSource == .customMirror, "重启后仍是自定义镜像")
+        expect(restarted.mirrorBaseURL == "https://hf-mirror.com", "重启后保留镜像地址")
+        expect(restarted.downloadURL(for: spec)?.host == "hf-mirror.com", "重启后镜像地址生效")
+
+        // 切回官方源并持久化
+        expect(restarted.setDownloadSource(.huggingFace) == nil, "可切回官方源")
+        expect(restarted.downloadURL(for: spec) == spec.downloadURL, "切回后恢复官方直链")
+        let finalRestart = LocalModelStore(directory: dir, loadDiskState: true)
+        expect(finalRestart.downloadSource == .huggingFace, "切回官方源也持久化")
+        expect(finalRestart.downloadURL(for: spec) == spec.downloadURL, "重启后仍为官方直链")
+
+        // 不论哪个源，发布前的校验值都来自目录常量：错哈希必须拒绝且不留文件
+        let badPart = LocalModelKit.partURL(for: dir.appendingPathComponent(spec.fileName))
+        try writeGGUF(badPart, payloadBytes: 200_000, extraSeed: 13)
+        expectThrows({
+            try LocalModelKit.verifyAndPublish(partURL: badPart,
+                                               finalURL: dir.appendingPathComponent(spec.fileName),
+                                               expectedSize: LocalModelKit.fileSize(badPart),
+                                               expectedSHA256: spec.sha256,
+                                               modelsDirectory: dir)
+        }, "镜像内容与目录固定 SHA-256 不符必须拒绝")
+        expect(!FileManager.default.fileExists(atPath: badPart.path), "校验失败删除临时文件")
+        expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(spec.fileName).path), "不一致内容不落盘")
+
+        try? FileManager.default.removeItem(at: dir)
     }
 }

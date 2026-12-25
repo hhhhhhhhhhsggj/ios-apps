@@ -1240,16 +1240,24 @@ extension DSHWebBridge: WKNavigationDelegate {
             decisionHandler(.cancel)
             return
         }
-        // 只允许本地运行时页面（lumo-plugin-page://app/…）；插件想跳转到网络地址一律拦住并记下来。
+        // 本地运行时页面（lumo-plugin-page://app/…）与任意 http/https 地址都允许跳转（插件可访问本机与其它 IP）。
         if url.scheme == DSHWebRuntimeScheme.scheme, url.host == DSHWebRuntimeScheme.host {
             decisionHandler(.allow)
+            return
+        }
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "http" || scheme == "https" {
+            decisionHandler(.allow)
+            Task { @MainActor [weak self] in
+                self?.append("已允许页面跳转：\(String(url.absoluteString.prefix(160)))")
+            }
             return
         }
         let target = url.absoluteString
         decisionHandler(.cancel)
         Task { @MainActor [weak self] in
             self?.append("已阻止页面跳转：\(String(target.prefix(160)))")
-            self?.stageText = "已阻止插件页面跳转到外部地址：\(String(target.prefix(120)))"
+            self?.stageText = "已阻止插件页面跳转到不支持的地址：\(String(target.prefix(120)))"
         }
     }
 
@@ -1292,8 +1300,16 @@ extension DSHWebBridge: WKUIDelegate {
                              windowFeatures: WKWindowFeatures) -> WKWebView? {
         let url = navigationAction.request.url
         let scheme = (url?.scheme ?? "").lowercased()
-        let allowed = (scheme == "https" || scheme == "http") && navigationAction.navigationType == .linkActivated
+        let allowed = (scheme == "https" || scheme == "http")
         if allowed, let url {
+            if navigationAction.targetFrame == nil {
+                // window.open / target=_blank：直接在当前网页视图里打开，不再只丢给系统浏览器
+                webView.load(URLRequest(url: url))
+                Task { @MainActor [weak self] in
+                    self?.append("在插件页打开新地址：\(String(url.absoluteString.prefix(120)))")
+                }
+                return webView
+            }
             Task { @MainActor [weak self] in
                 self?.append("在系统浏览器打开外部链接：\(String(url.absoluteString.prefix(120)))")
                 UIApplication.shared.open(url)

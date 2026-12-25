@@ -136,8 +136,9 @@ actor ToolRunner {
                  parameters: [:], required: []),
 
         ToolSpec(name: "open_url",
-                 description: "在 App 内置浏览器中打开网页给用户看（会弹出面板）。适合展示你生成的页面、查到的资料。",
-                 parameters: ["url": ["type": "string", "description": "完整网址"]],
+                 description: "打开网页给用户看。默认只准备网址，不弹出；只有明确要用户查看时才把 show 设为 true。用户也可在对话里的浏览器按钮手动打开。",
+                 parameters: ["url": ["type": "string", "description": "完整网址"],
+                              "show": ["type": "boolean", "description": "明确需要用户查看时为 true；默认 false"]],
                  required: ["url"]),
 
         ToolSpec(name: "browser_navigate",
@@ -292,7 +293,7 @@ actor ToolRunner {
         let run = RunScope.id
         let effect = ActionJournal.hash((try? JSONSerialization.data(withJSONObject: args,options: .sortedKeys)) ?? Data(arguments.utf8)) + name
         if let run, let target, journal.alreadyCommitted(run,effect,path:target) { return "内容与本任务上一次成功操作一致，未重复修改。" }
-        if let run, let question = ActionJournal.preview(name,args) {
+        if let run, let question = ActionJournal.preview(name,args), !PermissionPromptPolicy.allowsWithoutPrompt(name) {
             let initial = target.flatMap { ActionJournal.fileState($0) }
             let answer = await AskBus.shared.ask(AskBus.Question(prompt: question, options: ["确认执行", "取消"], allowOther:false))
             guard answer == "确认执行", !Task.isCancelled, ToolAccess.level >= needed else { return "error: 用户未批准，操作已取消" }
@@ -530,18 +531,27 @@ actor ToolRunner {
 
             // 先当工作区文件找：AI 常写 work/index.html 这种相对路径
             if let local = resolve(u), FileManager.default.fileExists(atPath: local.path) {
+                let isSite = local.path.contains("/work/Sites/")
+                if isSite {
+                    do {
+                        let current = DevHTTPServer.shared.snapshot()
+                        let port = current.isRunning ? current.port : try DevHTTPServer.shared.start(port: 0, exposure: .loopbackOnly)
+                        let rel = local.path.components(separatedBy: "/work/Sites/").last ?? "index.html"
+                        let encoded = rel.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
+                        await MainActor.run { BrowserBus.shared.open("http://127.0.0.1:\(port)/\(encoded)") }
+                        return "本地网站已启动并打开：127.0.0.1:\(port)/\(encoded)（服务会保持运行，直到你在服务页点击停止）"
+                    } catch { return "error: 本地网站服务启动失败：\(error.localizedDescription)" }
+                }
                 await MainActor.run { BrowserBus.shared.openFile(local) }
                 return "已打开本地文件：\(u)"
             }
 
-            let allow = await MainActor.run {
-                UserDefaults.standard.object(forKey: "pref.autoWeb") as? Bool ?? true
-            }
-            if allow {
+            let show = args["show"] as? Bool ?? false
+            if show {
                 await MainActor.run { BrowserBus.shared.open(u) }
-                return "已在内置浏览器打开：\(u)"
+                return "已打开网页给你查看：\(u)"
             }
-            return "网页地址：\(u)（自动弹窗已关闭，用户可在浏览器页手动打开）"
+            return "网页地址已准备：\(u)（未自动打开；只有明确 show=true 或你点击浏览器按钮才查看）"
 
         case "web_read":
             return await webRead(args)

@@ -40,24 +40,27 @@ import UIKit
 // MARK: - 缺依赖说明（两种构建都有）
 
 struct GuestKitDependencyNotice: View {
-    private let snippet = """
-    packages:
-      SwiptermKit:
-        url: https://github.com/swipt-automation/SwiptermKit
-        revision: 6adc43a7b690d163957db90fb48c04eb83539c48
+    private var snippet: String {
+        let info = GuestKitEngineInfo.self
+        return """
+        packages:
+          SwiptermKit:
+            url: \(info.packageURL)
+            revision: \(info.pinnedRevision)   # 对应 exactVersion: \(info.pinnedVersion)，二选一
 
-    targets:
-      MinisKit:
-        dependencies:
-          - package: SwiptermKit
-            product: SwiptermKit
-        settings:
-          configs:
-            Debug:
-              SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG LUMO_GUESTKIT"
-            Release:
-              SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) LUMO_GUESTKIT"
-    """
+        targets:
+          MinisKit:
+            dependencies:
+              - package: SwiptermKit
+                product: SwiptermKit
+            settings:
+              configs:
+                Debug:
+                  SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG LUMO_GUESTKIT"
+                Release:
+                  SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) LUMO_GUESTKIT"
+        """
+    }
 
     var body: some View {
         ScrollView {
@@ -71,7 +74,7 @@ struct GuestKitDependencyNotice: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
 
-                Text("project.yml 需要补的依赖（由你添加，两个源文件都不用改）")
+                Text("project-guest.yml 里已经写好这一段（普通 project.yml 故意没有）；要在别的工程里加就照抄：")
                     .font(.subheadline.bold())
                 Text(verbatim: snippet)
                     .font(.system(size: 11, design: .monospaced))
@@ -84,7 +87,8 @@ struct GuestKitDependencyNotice: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("要点").font(.subheadline.bold())
                     Text("· 上游包用 swift-tools-version 6.2，需要支持它的 Xcode（26 及以上）。")
-                    Text("· 包自身会通过 SwiftPM 拉取一个预编译 xcframework（LibSwipterm）和 initramfs 资源，并链接 libarchive、z；交付目录里不放任何二进制。")
+                    Text("· 包自身会通过 SwiftPM 下载预编译的 LibSwipterm.xcframework（并在编译产物里带 initramfs 资源），链接 libarchive、z；交付目录里不放任何二进制。")
+                    Text("· 二进制资产随标签指向的 release 走（xcframework 不进仓库）。本实现钉的 0.2.2026122101 的两个资产在 2026-12-25 实测 HTTP 200；若将来被撤下，SwiftPM 解析会失败，此时按 Tests/GuestKit/README.md 的「重新钉版本」流程核对，不要改代码凑合。")
                     Text("· 不加 LUMO_GUESTKIT 时 canImport 成功也不会启用真实引擎；连包都没加时走另一条提示。")
                     Text("· 许可：上游是 GPL-3.0-or-later 加附加命名约束；一旦链接进 App 分发，整个 App 的分发条款要按 GPLv3 兼容方式处理，详见 Tests/GuestKit/README.md。")
                 }
@@ -100,6 +104,8 @@ struct GuestKitDependencyNotice: View {
 }
 
 #if canImport(SwiptermKit) && LUMO_GUESTKIT
+
+import SwiptermKit
 
 // MARK: - 真实引擎分支的界面
 
@@ -122,7 +128,8 @@ struct GuestKitDependencyNotice: View {
             GuestKitInfoSheet(session: session)
         }
         .onChange(of: scenePhase) { _, newPhase in
-            // 退到后台就暂停 vCPU，回前台恢复；不关机、不丢会话。
+            // 退到后台先 suspend 冻住 vCPU；超过后台阈值仍没人回来就自动关机释放内存；
+            // 回前台立刻取消定时器并 resume（不丢会话）。
             session.setPaused(newPhase != .active)
         }
         .onDisappear {
@@ -189,11 +196,12 @@ struct GuestKitDependencyNotice: View {
             return "定位根镜像…"
         case .booting(let step):
             return step
-        case .ready(let kernel):
+        case .ready:
             switch session.shell {
-            case .running: return "已连接 · 内核 \(kernel)"
+            case .running:
+                return session.isSuspendedInBackground ? "已暂停（后台）" : "已连接"
             case .exited(let description): return "会话已结束（\(description)）"
-            case .none: return "已就绪 · 内核 \(kernel)"
+            case .none: return "已就绪"
             }
         case .stopped(let message):
             return message
@@ -270,8 +278,10 @@ struct GuestKitDependencyNotice: View {
 
                 infoCard("根镜像目录（首选）", GuestKitRootLocator.defaultRoot.path)
                 infoCard("引擎要求", "目录内有 swipterm.json（version = 2）和 root.ext4，且 root.ext4 的 /boot 里装有小端、4K 页的 ARM64 内核。引擎只能启动这种根目录，不能直接挂裸 ext4 文件或单放的 Image 文件。")
-                infoCard("本次资源上限", "内存 \(session.configuration.memoryBytes >> 20) MiB（可调 256–2048）、vCPU \(session.configuration.cpus)（可调 1–4）、回看 400 行、单次启动日志 32 KiB、挂起输出 64 KiB。")
+                infoCard("资源与上限", "\(GuestKitConfiguration.resourcePolicyNote) 本 App 自己的上限：回看 \(GuestKitVT.scrollbackLimit) 行、单次启动日志 32 KiB、挂起输出 64 KiB、就绪等待 \(session.configuration.readyTimeoutSeconds) 秒。")
                 infoCard("启动方式", "不运行镜像自带的 init，由客户机代理直接开登录会话（最稳）；账户 \(session.configuration.userName)。若镜像本身可正常开机，可在配置里改成运行 /sbin/init。")
+                infoCard("前台 / 后台", "退到后台先冻结 vCPU（不丢会话）；超过 \(session.configuration.backgroundStopSeconds) 秒还在后台就自动关机释放内存，回前台即恢复。")
+                infoCard("卸载", "「引擎信息」面板里可以一键卸载：先关机，再删除本 App 沙盒 GuestKit 目录里的根镜像，并清空日志。")
 
                 Button {
                     session.start()
@@ -369,6 +379,9 @@ private extension Optional where Wrapped == String {
     @ObservedObject var session: GuestKitSession
     @Environment(\.dismiss) private var dismiss
     @State private var copiesAll = false
+    @State private var showsUninstallConfirm = false
+    @State private var showsUninstallResult = false
+    @State private var uninstallMessage = ""
 
     var body: some View {
         NavigationStack {
@@ -376,22 +389,39 @@ private extension Optional where Wrapped == String {
                 VStack(alignment: .leading, spacing: 14) {
                     row("引擎状态", GuestKitEngineInfo.requirementSummary)
                     row("阶段", phaseText)
-                    row("内核", session.kernelRelease ?? "—")
+                    row("根镜像里的内核", session.installedKernels.isEmpty ? "—（未启动，或引擎没列出）" : session.installedKernels.joined(separator: "、"))
                     row("根镜像", session.rootPath ?? "—")
-                    row("内存 / vCPU 上限", "\(session.configuration.memoryBytes >> 20) MiB / \(session.configuration.cpus)")
+                    row("上游包", "\(GuestKitEngineInfo.packageURL)\n@ \(GuestKitEngineInfo.pinnedVersion)（\(GuestKitEngineInfo.pinnedRevision)）")
+                    row("内存 / vCPU", GuestKitConfiguration.resourcePolicyNote)
+                    row("本 App 自己的上限", "回看 \(GuestKitVT.scrollbackLimit) 行、启动日志 32 KiB、未接管输出 64 KiB、就绪等待 \(session.configuration.readyTimeoutSeconds) 秒")
                     row("初始化方式", session.configuration.initMode == .system ? "运行镜像 /sbin/init" : "不运行镜像 init（直接登录）")
+                    row("后台策略", "退到后台：suspend 冻住 vCPU；超过 \(session.configuration.backgroundStopSeconds) 秒仍在后台：自动关机释放内存。回前台恢复。")
                     row("JIT", "未使用：从不调用 JIT 准备接口，启动前把全局开关置为关闭，全程解释执行。")
                     row("许可", "上游包为 GPL-3.0-or-later 并带附加命名约束；本界面只做事实性引用。")
 
                     if !session.searchedRoots.isEmpty {
                         Text("查过的根目录")
                             .font(.subheadline.bold())
-                        ForEach(session.searchedRoots, id: \.self) { path in
-                            Text(verbatim: "· \(path) — \(GuestKitRootLocator.diagnose(URL(fileURLWithPath: path, isDirectory: true)))")
-                                .font(.system(size: 11, design: .monospaced))
-                                .textSelection(.enabled)
-                        }
+                        Text(verbatim: GuestKitRootLocator.report(
+                            candidates: session.searchedRoots.map { URL(fileURLWithPath: $0, isDirectory: true) },
+                            installed: { LinuxRootImage.isInstalled(at: $0) }
+                        ))
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
                     }
+
+                    Text("卸载根镜像")
+                        .font(.subheadline.bold())
+                    Text(verbatim: uninstallExplanation)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button(role: .destructive) {
+                        showsUninstallConfirm = true
+                    } label: {
+                        Label("卸载根镜像并释放引擎", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(session.phase.isTransitioning)
 
                     HStack {
                         Text("启动日志").font(.subheadline.bold())
@@ -421,7 +451,29 @@ private extension Optional where Wrapped == String {
             .alert("已复制", isPresented: $copiesAll) {
                 Button("好", role: .cancel) {}
             }
+            .confirmationDialog("确定卸载根镜像？", isPresented: $showsUninstallConfirm, titleVisibility: .visible) {
+                Button("卸载（先关机再删除目录）", role: .destructive) {
+                    Task { @MainActor in
+                        uninstallMessage = await session.uninstallRoot() ?? "已卸载根镜像，引擎已关机释放。"
+                        showsUninstallResult = true
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("只删除本 App 沙盒 GuestKit 目录内的根镜像，不可撤销。")
+            }
+            .alert("卸载结果", isPresented: $showsUninstallResult) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(verbatim: uninstallMessage)
+            }
         }
+    }
+
+    /// 卸载说明里的路径串单独算好，避免在 SwiftUI 的本地化字符串插值里再套字符串字面量。
+    private var uninstallExplanation: String {
+        let targets = GuestKitRootLocator.canonicalRoots.map { $0.path }.joined(separator: " 与 ")
+        return "会先关机，再删除本 App 沙盒里 " + targets + " 中已存在的目录，并清空本页状态与日志。环境变量或 UserDefaults 指向的外部路径不会删。删除前请确认里面没有你还要保留的数据；本操作不可撤销。"
     }
 
     private var phaseText: String {
@@ -467,6 +519,7 @@ private struct GuestKitSurfaceView: UIViewRepresentable {
         surface.onResize = { [weak session] columns, rows in
             session?.resize(columns: Int(columns), rows: Int(rows))
         }
+        surface.onInterrupt = { [weak session] in session?.interrupt() }
         return surface
     }
 
@@ -499,6 +552,9 @@ final class GuestKitTerminalSurface: UIView, UIKeyInput {
 
     /// 回写给客户机的字节（键盘、按钮、DSR/DA 应答都走这里）。
     var onInput: ((Data) -> Void)?
+    /// 中断键（⌃C 按钮）走会话的 interrupt()：先写 0x03 到客户机 PTY，必要时再补 SIGINT。
+    /// 为 nil 时退回直接写 0x03。
+    var onInterrupt: (() -> Void)?
     /// 终端尺寸变化（列、行），由会话同步给客户机 PTY。
     var onResize: ((UInt16, UInt16) -> Void)?
 
@@ -945,7 +1001,16 @@ final class GuestKitTerminalSurface: UIView, UIKeyInput {
             guard let self else { return }
             self.setCtrlLatched(!self.ctrlLatched)
         }
-        _ = add("⌃C") { [weak self] in self?.emit(Data([0x03])) }
+        _ = add("⌃C") { [weak self] in
+            guard let self else { return }
+            if let interrupt = self.onInterrupt {
+                self.scrollOffset = 0
+                interrupt()
+                self.setNeedsDisplay()
+            } else {
+                self.emit(Data([0x03]))
+            }
+        }
         _ = add("⌃D") { [weak self] in self?.emit(Data([0x04])) }
         _ = add("⌃Z") { [weak self] in self?.emit(Data([0x1A])) }
         _ = add("⌃L") { [weak self] in self?.emit(Data([0x0C])) }

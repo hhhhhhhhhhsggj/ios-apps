@@ -9,10 +9,35 @@
 //  并带附加命名约束：「no derivative work may use the name or imply association with this
 //  application without prior consent」。因此这里的类名、旗标、目录名、界面文案都不沿用上游命名。
 //
+//  上游版本：包 `SwiptermKit`，仓库 https://github.com/swipt-automation/SwiptermKit，
+//  本文件按**线上可下载的** release 标签 0.2.2026122101
+//  （commit 36655225094ced8b267d4398f4dcd95cec1d77e0；预编译资产 release `binary.eaed9fe4e13d`）
+//  的**公开 Swift 接口**逐条核对后编写（核对记录见 Tests/GuestKit/README.md 与 audit.py）：
+//    LinuxRootImage.isInstalled(at:)、LinuxRootImage.installedKernels(at:)
+//    LinuxRuntime.isJITEnabled、LinuxRuntime.Configuration(root:initMode:kernel:hostname:
+//        forwarding:blocksDevicePairing:consoleOutput:haltHandler:clipboard:)
+//    LinuxRuntime.boot(_:prepare:)（这个版本的 prepare 没有默认值，必须显式传）
+//    LinuxRuntime.waitReady(timeout: TimeInterval)（这一版没有 Readiness / Duration 参数，
+//        也没有 bootedKernel；内核只能读根镜像的 installedKernels(at:)）
+//    LinuxRuntime.makeTerminal(size:)、login(user:on:environment:)、suspend()、resume()、shutdown()
+//    LinuxTerminal.Size、write(_:)、read()、resize(_:)、close()
+//    LinuxProcess.Termination、termination、send(_:)（这一版没有 toProcessGroup 参数）、
+//        LinuxSignal(rawValue:)（这一版只公开 .kill，SIGINT 用 rawValue 2）
+//    LinuxError(rawValue:)：这一版只公开 ENOENT/ESRCH/EBADF/EBUSY/ENODEV/ENOSPC/EPIPE/ENOTEMPTY,
+//        其余 errno 用公开的 init(rawValue:) 自己构造（数值由 audit.py 逐条核对）
+//    LinuxRuntime.KernelUnavailableError（reason 是 internal，只能读公开的 errorDescription）
+//  以上签名均在上述 commit 的 Sources/SwiptermKit/*.swift 里逐个确认存在；未使用任何私有符号、
+//  @_spi、C 接口直调。
+//
+//  为什么不是 0.2.2026112502（6adc43a）：它 Package.swift 里的
+//  releases/download/binary.da2dd590ec7f/LibSwipterm.xcframework.zip 线上不存在（HTTP 404），
+//  SwiftPM 解析必定失败；而 0.2.2026122101 的两个资产（LibSwipterm / LibSwiptermKernel）实测 HTTP 200。
+//  代价讲清楚：memorySize / cpuCount / panicHandler / hostCommandsDirectory / extraKernelArguments /
+//  Readiness / bootedKernel 在任何**有可下载资产**的版本里都不存在，因此本实现放弃这些旋钮
+//  （内存与 vCPU 由上游按设备决定），不再声称能钳制它们。
+//
 //  边界（与任务约定一致）：
-//    · 只用公开接口：LinuxRuntime / LinuxConfiguration(boot) / waitReady / makeTerminal /
-//      login / LinuxTerminal / LinuxProcess / LinuxRootImage.isInstalled。
-//    · 非 JIT：从不调用 prepareJIT，启动前还把全局开关按到 false；引擎默认就走解释器。
+//    · 只用公开接口（清单见上）；非 JIT：从不调用 prepareJIT，启动前把全局开关按到 false。
 //    · 不调试、不配对、不注入、不管其它 App 或系统进程，不触碰现有 iSH 相关代码。
 //    · 只启动「用户自己已导入本 App 沙盒的根目录」；不下载镜像、不写客户机文件系统。
 //
@@ -43,6 +68,14 @@ enum GuestKitAvailability: Equatable {
 }
 
 enum GuestKitEngineInfo {
+    /// 本实现核对过的上游坐标（写进依赖说明与信息面板，方便你加对的版本）。
+    static let packageURL = "https://github.com/swipt-automation/SwiptermKit"
+    static let pinnedVersion = "0.2.2026122101"
+    static let pinnedRevision = "36655225094ced8b267d4398f4dcd95cec1d77e0"
+    /// 该标签 Package.swift 里的预编译资产 release（2026-12-25 实测两个资产均 HTTP 200）。
+    static let binaryRelease = "binary.eaed9fe4e13d"
+    static let binaryAssets = "LibSwipterm.xcframework.zip（checksum 47d99c8a…）+ LibSwiptermKernel.xcframework.zip（checksum 4a7b71a4…）"
+
     static var availability: GuestKitAvailability {
         #if canImport(SwiptermKit) && LUMO_GUESTKIT
         return .engineLinked
@@ -60,14 +93,15 @@ enum GuestKitEngineInfo {
         case .flagMissing:
             return "已找到 SwiptermKit 包，但未定义 LUMO_GUESTKIT 编译旗标，真实引擎代码不参与编译。"
         case .packageMissing:
-            return "未找到 SwiptermKit 包，真实引擎代码不参与编译。"
+            return "未链接 SwiptermKit 包（普通 project.yml 构建设计如此），真实引擎代码不参与编译。"
         }
     }
 }
 
-// MARK: - 启动参数（含资源上限）
+// MARK: - 启动参数（含本 App 自己的上限）
 
-/// 启动参数。所有数值都有硬上限，不随设备内存自动放大。
+/// 启动参数。只保留 0.2.2026122101 的公开接口真能传下去的东西；
+/// 内存 / vCPU 该版本没有覆盖参数，见 `resourcePolicyNote`。
 struct GuestKitConfiguration: Sendable {
     enum InitMode: Sendable {
         /// 不运行镜像自带 init，由客户机代理直接开登录会话（对任意导入镜像最稳，默认）。
@@ -77,11 +111,20 @@ struct GuestKitConfiguration: Sendable {
     }
 
     static let rootRelativePath = "GuestKit/root"
-    /// 与上游引擎一致的内存下限（引擎默认值的最小值也是 256 MiB）。
-    static let memoryRange: ClosedRange<UInt64> = 256...2048
-    static let cpuRange: ClosedRange<Int> = 1...4
     static let columnRange: ClosedRange<Int> = 2...400
     static let rowRange: ClosedRange<Int> = 2...200
+    /// 登录被客户机暂时拒绝（EAGAIN）时的重试次数与间隔。
+    static let loginAttempts = 20
+    static let loginRetryDelay: Duration = .milliseconds(150)
+    /// 退到后台后最多再等多久就自动关机释放内存。
+    static let backgroundStopRange: ClosedRange<Int> = 5...600
+    /// `waitReady(timeout: TimeInterval)` 的秒数范围。
+    static let readyTimeoutRange: ClosedRange<Int> = 5...1800
+    /// 内存与 vCPU 为什么没有旋钮：0.2.2026122101 的 Configuration 只有
+    /// root / initMode / kernel / hostname / forwarding / blocksDevicePairing / consoleOutput /
+    /// haltHandler / clipboard。引擎自己按设备算：内存 `default_ram_size()`（物理内存的一半、16 MiB
+    /// 取整、下限 256 MiB，已知 Jetsam 额度时再减宿主预留），vCPU 取 `hw.activecpu`（上限 VMM_MAX_VCPUS）。
+    static let resourcePolicyNote = "内存与 vCPU 由引擎按设备决定（0.2.2026122101 的公开接口没有覆盖参数）；本 App 能调的只有就绪等待时限与后台自动关机阈值。"
 
     var initMode: InitMode = .managed
     /// 客户机 /etc/passwd 里的账户；不存在会得到明确的 ENOENT 提示。
@@ -89,19 +132,20 @@ struct GuestKitConfiguration: Sendable {
     var hostname: String = "guestkit"
     /// 指定镜像里已安装的内核 release；nil 表示让引擎挑最合适的一个。
     var kernelRelease: String?
-    var memoryMiB: UInt64 = 512
-    var cpuCount: Int = 2
     var readyTimeout: Duration = .seconds(180)
-    var loginTimeout: Duration = .seconds(30)
+    /// App 退到后台后先 `LinuxRuntime.suspend()`；超过这个时长仍在后台就自动关机释放内存。
+    var backgroundStopDelay: Duration = .seconds(30)
 
-    /// 传给引擎的内存字节数（钳到 256–2048 MiB）。
-    var memoryBytes: UInt64 {
-        min(max(memoryMiB, Self.memoryRange.lowerBound), Self.memoryRange.upperBound) << 20
+    /// 后台自动关机阈值（钳到 5–600 秒），给界面显示用。
+    var backgroundStopSeconds: Int {
+        let seconds = Int(backgroundStopDelay.components.seconds)
+        return min(max(seconds, Self.backgroundStopRange.lowerBound), Self.backgroundStopRange.upperBound)
     }
 
-    /// 传给引擎的 vCPU 数（钳到 1–4）。
-    var cpus: Int {
-        min(max(cpuCount, Self.cpuRange.lowerBound), Self.cpuRange.upperBound)
+    /// `waitReady(timeout:)` 的实参（秒，钳到 5–1800 秒）。
+    var readyTimeoutSeconds: TimeInterval {
+        let seconds = Int(readyTimeout.components.seconds)
+        return TimeInterval(min(max(seconds, Self.readyTimeoutRange.lowerBound), Self.readyTimeoutRange.upperBound))
     }
 }
 
@@ -142,36 +186,88 @@ enum GuestKitRootLocator {
         return list.filter { seen.insert($0.standardizedFileURL.path).inserted }
     }
 
-    /// 目录形态自检（纯文件检查，不启动引擎）。
+    /// 本 App 沙盒里由本模块自己管理的两个固定根目录（可以安全删除的只有它们）。
+    static var canonicalRoots: [URL] {
+        [defaultRoot, documents.appendingPathComponent(GuestKitConfiguration.rootRelativePath, isDirectory: true)]
+    }
+
+    /// 卸载时允许删除的目录：固定两个沙盒位置里**已经存在**的那些。
+    /// 环境变量 `LUMO_GUESTKIT_ROOT` 与 `UserDefaults` 里的自定义路径一律不删（可能是用户自己的目录）。
+    static func uninstallTargets() -> [URL] {
+        canonicalRoots.filter { url in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+    }
+
+    /// 路径是否落在本 App 沙盒的 GuestKit 目录里（只做字符串前缀判断，用于界面提示与卸载保护）。
+    static func isInsideManagedDirectory(_ url: URL) -> Bool {
+        let target = url.standardizedFileURL.path
+        let managed = applicationSupport.appendingPathComponent("GuestKit", isDirectory: true).standardizedFileURL.path
+        let managedDocuments = documents.appendingPathComponent("GuestKit", isDirectory: true).standardizedFileURL.path
+        return target == managed || target.hasPrefix(managed + "/")
+            || target == managedDocuments || target.hasPrefix(managedDocuments + "/")
+    }
+
+    /// 目录形态自检（纯文件检查，不启动引擎，不依赖引擎）。
     /// 目录内两个文件名是上游引擎公开的根目录格式约定；是否真正可启动始终以
-    /// LinuxRootImage.isInstalled(at:) 为准。
+    /// LinuxRootImage.isInstalled(at:) 为准（引擎侧还会再查一次）。
     static func diagnose(_ root: URL) -> String {
         let fileManager = FileManager.default
-        var notes: [String] = []
+        var problems: [String] = []
+        var facts: [String] = []
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             return "目录不存在"
         }
         let metadata = root.appendingPathComponent("swipterm.json")
-        if let data = try? Data(contentsOf: metadata),
-           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            let version = (object["version"] as? NSNumber)?.intValue ?? -1
-            if version != 2 {
-                notes.append("元数据 version=\(version)（需要 2）")
+        if let data = try? Data(contentsOf: metadata) {
+            if let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let version = (object["version"] as? NSNumber)?.intValue ?? -1
+                if version != 2 {
+                    problems.append("元数据 version=\(version)（需要 2）")
+                }
+            } else {
+                problems.append("swipterm.json 不是 JSON 对象")
             }
         } else {
-            notes.append("缺少可读的元数据 swipterm.json")
+            problems.append("缺少可读的元数据 swipterm.json")
         }
         let disk = root.appendingPathComponent("root.ext4")
-        if let attributes = try? fileManager.attributesOfItem(atPath: disk.path),
-           let size = attributes[.size] as? NSNumber {
-            if size.int64Value <= 0 {
-                notes.append("root.ext4 是空文件")
+        var diskIsDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: disk.path, isDirectory: &diskIsDirectory) {
+            if diskIsDirectory.boolValue {
+                problems.append("root.ext4 是目录，应为稀疏磁盘文件")
+            } else if let attributes = try? fileManager.attributesOfItem(atPath: disk.path),
+                      let size = attributes[.size] as? NSNumber {
+                if size.int64Value <= 0 {
+                    problems.append("root.ext4 是空文件")
+                } else {
+                    facts.append("root.ext4 占用 \(size.int64Value >> 20) MiB")
+                }
+            } else {
+                problems.append("root.ext4 无法读取属性")
             }
         } else {
-            notes.append("缺少 root.ext4")
+            problems.append("缺少 root.ext4")
         }
-        return notes.isEmpty ? "目录结构完整" : notes.joined(separator: "；")
+        if !isInsideManagedDirectory(root) {
+            facts.append("外部路径（不在本 App 沙盒的 GuestKit 目录内，仅只读使用、不会被卸载删除）")
+        }
+        if problems.isEmpty {
+            return (["目录结构完整"] + facts).joined(separator: "；")
+        }
+        return (problems + facts).joined(separator: "；")
+    }
+
+    /// 给信息面板 / 启动日志用的一张文本体检表：候选目录逐条列出形态结论。
+    static func report(candidates roots: [URL], installed: (URL) -> Bool) -> String {
+        var lines: [String] = []
+        for root in roots {
+            let state = installed(root) ? "引擎判定已安装" : "引擎未认定（isInstalled = false）"
+            lines.append("· \(root.path)\n    \(state)；\(diagnose(root))")
+        }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -182,8 +278,9 @@ enum GuestKitPhase: Equatable {
     case preparing
     /// 正在启动 / 正在关机，附带当前步骤。
     case booting(String)
-    /// 引擎已就绪，登录会话已打开，附带启动的内核 release。
-    case ready(kernel: String)
+    /// 引擎已就绪，登录会话已打开。
+    /// 0.2.2026122101 没有 bootedKernel，内核信息只能看 `GuestKitSession.installedKernels`。
+    case ready
     case stopped(String)
     case failed(String)
     case unavailable(String)
@@ -289,7 +386,8 @@ final class GuestKitVT {
     var onResponse: ((Data) -> Void)?
 
     /// 回看缓冲上限（行）。加上 rows 就是全部内存行的上限。
-    let maxScrollbackLines = 400
+    static let scrollbackLimit = 400
+    let maxScrollbackLines = GuestKitVT.scrollbackLimit
     private let maxColumns = GuestKitConfiguration.columnRange.upperBound
     private let maxRows = GuestKitConfiguration.rowRange.upperBound
 
@@ -395,7 +493,7 @@ final class GuestKitVT {
     // MARK: 输入字节
 
     func feed(_ data: Data) {
-        for byte in data { feed(byte: byte) }
+        for byte in data { feed(byte) }
     }
 
     func feed(byte: UInt8) {
@@ -1031,7 +1129,28 @@ final class GuestKitVT {
 #if canImport(SwiptermKit) && LUMO_GUESTKIT
 
 /// 真实会话：只调用 SwiptermKit 的公开 API。
-/// 生命周期：start() → 定位根目录 → boot → waitReady(.login) → 建终端 → login → 双向收发；
+/// 0.2.2026122101 只公开了少数 LinuxError 静态量（ENOENT/ESRCH/EBADF/EBUSY/ENODEV/ENOSPC/EPIPE/ENOTEMPTY）。
+/// 其余 errno 用它公开的 `init(rawValue:)` 按数值构造，数值在 Tests/GuestKit/audit.py 里逐条核对。
+private enum GuestKitErrno {
+    static let EPERM = LinuxError(rawValue: 1)
+    static let ENOENT = LinuxError(rawValue: 2)
+    static let ESRCH = LinuxError(rawValue: 3)
+    static let ENOEXEC = LinuxError(rawValue: 8)
+    static let EAGAIN = LinuxError(rawValue: 11)
+    static let ENOMEM = LinuxError(rawValue: 12)
+    static let EACCES = LinuxError(rawValue: 13)
+    static let EBUSY = LinuxError(rawValue: 16)
+    static let EINVAL = LinuxError(rawValue: 22)
+    static let ENOSYS = LinuxError(rawValue: 38)
+    static let ETIMEDOUT = LinuxError(rawValue: 110)
+}
+
+/// 同一版 LinuxSignal 只公开 `.kill`；SIGINT 用公开的 `init(rawValue:)` 构造。
+private enum GuestKitSignal {
+    static let interrupt = LinuxSignal(rawValue: 2)
+}
+
+/// 生命周期：start() → 定位根目录 → boot → waitReady(timeout:) → 建终端 → login → 双向收发；
 /// shutdown() 关闭终端并让引擎走完自己的关机流程（放后台线程，不卡主线程）。
 @MainActor final class GuestKitSession: ObservableObject {
     static let shared = GuestKitSession()
@@ -1040,10 +1159,13 @@ final class GuestKitVT {
     @Published private(set) var shell: GuestKitShellState = .none
     /// 启动日志（纯文本，只保留末尾 32 KiB）。
     @Published private(set) var bootLog: String = ""
-    @Published private(set) var kernelRelease: String?
+    /// 根镜像里已安装的内核（`LinuxRootImage.installedKernels(at:)`）；不是「正在运行的内核」。
+    @Published private(set) var installedKernels: [String] = []
     @Published private(set) var rootPath: String?
     /// 本次查找过的根目录候选，失败时界面会列出来。
     @Published private(set) var searchedRoots: [String] = []
+    /// 是否处于后台暂停状态（vCPU 已 suspend）。
+    @Published private(set) var isSuspendedInBackground = false
 
     var configuration = GuestKitConfiguration()
 
@@ -1056,6 +1178,7 @@ final class GuestKitVT {
     private var bootTask: Task<Void, Never>?
     private var pumpTask: Task<Void, Never>?
     private var exitTask: Task<Void, Never>?
+    private var backgroundStopTask: Task<Void, Never>?
     private var pendingOutput = Data()
     private var terminalSize = (columns: UInt16(80), rows: UInt16(24))
     private var isPaused = false
@@ -1065,6 +1188,9 @@ final class GuestKitVT {
     private static let pendingOutputLimit = 64 * 1024
 
     private init() {}
+
+    /// 引擎是否占着一台已启动的虚拟机（界面用来决定要不要显示「卸载」）。
+    var isEngineRunning: Bool { runtime != nil }
 
     // MARK: 对外操作
 
@@ -1084,13 +1210,35 @@ final class GuestKitVT {
     func shutdown() async {
         bootTask?.cancel()
         bootTask = nil
+        cancelBackgroundStop()
         await stopEngine(reason: "已关机。", finalPhase: .stopped("已关机。"))
     }
 
     /// 往客户机终端写输入字节（键盘、粘贴、按钮都走这里）。
     func send(_ data: Data) {
-        guard let terminal, !data.isEmpty else { return }
+        guard let terminal, shell == .running, !data.isEmpty else { return }
         Task { await terminal.write(data) }
+    }
+
+    /// Ctrl-C / Ctrl-Z 之类的中断键。
+    ///
+    /// 正常路径和真终端一样：往客户机 PTY 写 `0x03`，由客户机行规程把它变成前台进程组的 SIGINT，
+    /// 这样 `readline`、`vim`、`less` 等自己接管按键的程序也能收到。只有在终端已经关掉、但登录进程
+    /// 还在的情况下，才退一步用 `LinuxProcess.send(_:)` 直接给客户机里那个登录进程发 SIGINT。
+    /// 注意：0.2.2026122101 的 `send` 没有 `toProcessGroup` 参数，`LinuxSignal` 也只公开 `.kill`，
+    /// 所以这里用公开的 `LinuxSignal(rawValue: 2)`（SIGINT = 2）只发给登录进程本身。
+    func interrupt() {
+        if let terminal, shell == .running {
+            Task { await terminal.write(Data([0x03])) }
+            return
+        }
+        if let process {
+            do {
+                try process.send(GuestKitSignal.interrupt)
+            } catch {
+                appendLog("发送 SIGINT 失败：\(Self.describe(error))\n")
+            }
+        }
     }
 
     /// 界面尺寸变化时调用；会同步给客户机 PTY。
@@ -1102,11 +1250,86 @@ final class GuestKitVT {
         terminal?.resize(LinuxTerminal.Size(columns: clampedColumns, rows: clampedRows))
     }
 
-    /// App 退到后台时暂停 vCPU，回前台再恢复（不关机，不丢会话）。
+    /// 前台 / 后台切换。
+    ///
+    /// 退到后台：先 `suspend()` 冻住 vCPU（不关机、不丢会话），并起一个定时器；如果超过
+    /// `configuration.backgroundStopDelay` 还在后台，就真正关机把内存还给系统。
+    /// 回到前台：取消定时器，还活着就 `resume()`。
     func setPaused(_ paused: Bool) {
-        guard let runtime, isPaused != paused else { return }
+        guard isPaused != paused else { return }
         isPaused = paused
-        if paused { runtime.suspend() } else { runtime.resume() }
+        cancelBackgroundStop()
+        guard let runtime else { return }
+        if paused {
+            runtime.suspend()
+            isSuspendedInBackground = true
+            scheduleBackgroundStop()
+        } else {
+            isSuspendedInBackground = false
+            runtime.resume()
+        }
+    }
+
+    /// 起一个后台自动关机定时器；`cancelBackgroundStop()` 或回前台会取消它。
+    private func scheduleBackgroundStop() {
+        backgroundStopTask?.cancel()
+        let seconds = configuration.backgroundStopSeconds
+        backgroundStopTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(seconds))
+            } catch {
+                return   // 回前台 / 关机 / 重新启动时被取消
+            }
+            guard !Task.isCancelled, let self, self.isPaused, self.runtime != nil, !self.isStopping else { return }
+            self.appendLog("\n在后台停留超过 \(seconds) 秒，自动关机释放内存。\n")
+            await self.stopEngine(
+                reason: "后台自动关机。",
+                finalPhase: .stopped("退到后台超过 \(seconds) 秒，已关机释放内存。")
+            )
+        }
+    }
+
+    private func cancelBackgroundStop() {
+        backgroundStopTask?.cancel()
+        backgroundStopTask = nil
+    }
+
+    /// 卸载根镜像并释放引擎：先关机（引擎要求根目录没被运行的机器占用才允许改），
+    /// 再删掉本 App 沙盒里的 GuestKit 根目录，最后清空本会话的状态与日志。
+    ///
+    /// 只删除 `GuestKitRootLocator.canonicalRoots` 里存在的两个沙盒目录；环境变量或
+    /// UserDefaults 指向的外部路径一律不删。返回 nil 表示成功，否则是给界面显示的失败原因。
+    func uninstallRoot() async -> String? {
+        if phase.isTransitioning { return "引擎正在启动或关机，请等它停下来再卸载。" }
+        if runtime != nil || bootTask != nil {
+            await stopEngine(reason: "卸载根镜像前先关机。", finalPhase: .stopped("已关机。"))
+        }
+        let targets = GuestKitRootLocator.uninstallTargets()
+        guard !targets.isEmpty else {
+            return "本 App 沙盒里没有找到 GuestKit 根目录（\(GuestKitRootLocator.defaultRoot.path)）。"
+        }
+        var removed: [String] = []
+        for url in targets {
+            do {
+                try FileManager.default.removeItem(at: url)
+                removed.append(url.path)
+            } catch {
+                let message = "删除 \(url.path) 失败：\(error.localizedDescription)"
+                appendLog(message + "\n")
+                return removed.isEmpty ? message : "已删除部分目录后失败：\(message)"
+            }
+        }
+        if let saved = UserDefaults.standard.string(forKey: "guestkit.rootPath"), !saved.isEmpty {
+            let stillExists = FileManager.default.fileExists(atPath: saved)
+            if !stillExists { UserDefaults.standard.removeObject(forKey: "guestkit.rootPath") }
+        }
+        bootLog = ""
+        installedKernels = []
+        rootPath = nil
+        searchedRoots = []
+        pendingOutput = Data()
+        phase = .idle
+        return nil
     }
 
     /// 登录 shell 退出后，在同一台机器上再开一个登录会话。
@@ -1142,17 +1365,34 @@ final class GuestKitVT {
 
     private func boot() async {
         guard runtime == nil else { return }
+        isStopping = false
         phase = .preparing
         shell = .none
         bootLog = ""
-        kernelRelease = nil
+        installedKernels = []
         rootPath = nil
+        isSuspendedInBackground = false
         pendingOutput = Data()
 
         let roots = GuestKitRootLocator.candidates()
         searchedRoots = roots.map(\.path)
-        guard let root = roots.first(where: { LinuxRootImage.isInstalled(at: $0) }) else {
-            let report = roots.map { "· \($0.path) — \(GuestKitRootLocator.diagnose($0))" }.joined(separator: "\n")
+        let installed = { (url: URL) in LinuxRootImage.isInstalled(at: url) }
+        appendLog("""
+        == GuestKit 启动诊断 ==
+        引擎：\(GuestKitEngineInfo.requirementSummary)
+        上游包：\(GuestKitEngineInfo.packageURL) @ \(GuestKitEngineInfo.pinnedVersion)（\(GuestKitEngineInfo.pinnedRevision)）
+        JIT：不使用（启动前把全局开关置为 false，全程解释执行）
+        资源：\(GuestKitConfiguration.resourcePolicyNote)
+        本 App 自己的上限：回看 \(GuestKitVT.scrollbackLimit) 行、启动日志 32 KiB、挂起输出 64 KiB、就绪等待 \(configuration.readyTimeoutSeconds) 秒
+        后台策略：退到后台先 suspend，超过 \(configuration.backgroundStopSeconds) 秒自动关机
+        初始化方式：\(configuration.initMode == .system ? "运行镜像 /sbin/init（system）" : "不运行镜像 init，由客户机代理直接开登录会话（managed）")
+        登录账户：\(configuration.userName)；主机名：\(configuration.hostname)
+        根目录候选：
+        \(GuestKitRootLocator.report(candidates: roots, installed: installed))
+        """)
+        appendLog("\n")
+        guard let root = roots.first(where: installed) else {
+            let report = GuestKitRootLocator.report(candidates: roots, installed: installed)
             phase = .failed("""
             没有找到已导入的根镜像目录。需要一个由上游引擎的公开接口（LinuxRootImageBuilder / LinuxRootImage.install / export）装好的根目录：\
             目录里有 swipterm.json（version = 2）和 root.ext4，并且 root.ext4 的 /boot 里装有小端、4K 页的 ARM64 内核。\
@@ -1164,7 +1404,7 @@ final class GuestKitVT {
             return
         }
         rootPath = root.path
-        appendLog("根镜像：\(root.path)\n")
+        appendLog("根镜像：\(root.path)（\(GuestKitRootLocator.diagnose(root))）\n")
 
         // 非 JIT：本 App 从不调用 prepareJIT；这里再把全局开关按到 false，确保只走解释器。
         LinuxRuntime.isJITEnabled = false
@@ -1177,52 +1417,57 @@ final class GuestKitVT {
             kernel = .installed
         }
         let initMode: LinuxRuntime.Configuration.InitMode = config.initMode == .system ? .system : .managed
+        // 0.2.2026122101 的 Configuration 形参（顺序/默认值按该标签的 LinuxRuntime.swift）：
+        //   root / initMode / kernel / hostname / forwarding / blocksDevicePairing /
+        //   consoleOutput / haltHandler / clipboard
+        // 这一版唯一能收紧的开关就是 forwarding 与 blocksDevicePairing，两个都显式写成「关」。
+        // 内存 / vCPU / 宿主命令目录 / 内核额外参数 / panic 回调这一版都没有，不假装传了。
         let runtimeConfiguration = LinuxRuntime.Configuration(
             root: root,
             initMode: initMode,
             kernel: kernel,
             hostname: config.hostname,
-            hostCommandsDirectory: nil,          // 不向客户机暴露任何宿主命令目录
-            memorySize: config.memoryBytes,      // 显式内存上限
-            cpuCount: config.cpus,               // 显式 vCPU 上限
-            extraKernelArguments: nil,
+            forwarding: [:],                     // 不转发任何端口
+            blocksDevicePairing: true,           // 禁止设备配对
             consoleOutput: { data in
                 let text = String(decoding: data, as: UTF8.self)
                 Task { @MainActor [weak self] in self?.appendLog(text) }
-            },
-            panicHandler: { message in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    Task { await self.stopEngine(reason: "内核 panic：\(message)", finalPhase: .failed("内核 panic：\(message)")) }
-                }
             },
             haltHandler: { reason in
                 Task { @MainActor [weak self] in self?.guestHalted(reason) }
             }
         )
-        appendLog("启动：\(config.initMode == .system ? "运行镜像自带 /sbin/init" : "不运行镜像 init，由客户机代理直接开登录会话")，内存上限 \(config.memoryBytes >> 20) MiB，vCPU 上限 \(config.cpus)\n")
+        appendLog("启动：\(config.initMode == .system ? "运行镜像自带 /sbin/init" : "不运行镜像 init，由客户机代理直接开登录会话")；端口转发：无；设备配对：禁止\n")
 
         do {
-            let booted = try await LinuxRuntime.boot(runtimeConfiguration)
+            // prepare 在这一版没有默认值，必须显式传；我们不做任何启动前注入。
+            let booted = try await LinuxRuntime.boot(runtimeConfiguration, prepare: { _ in })
             guard !Task.isCancelled else {
                 await Task.detached(priority: .utility) { booted.shutdown() }.value
                 phase = .stopped("已取消启动。")
                 return
             }
             runtime = booted
-            kernelRelease = booted.bootedKernel.release
-            appendLog("内核：\(booted.bootedKernel.release)\n")
-            if let fallback = booted.bootedKernel.fallbackReason, !fallback.isEmpty {
-                appendLog("内核回退原因：\(fallback.replacingOccurrences(of: "\n", with: "；"))\n")
-            }
+            // 0.2.2026122101 没有 bootedKernel，公开接口也不返回「最终启动了哪个内核」。
+            // 只列出根镜像里装了什么，别把列表冒充成正在跑的内核。
+            let kernels = (try? LinuxRootImage.installedKernels(at: root)) ?? []
+            installedKernels = kernels
+            appendLog("根镜像里已安装的内核：\(kernels.isEmpty ? "（列表为空或无法读取）" : kernels.joined(separator: "、"))\n")
             phase = .booting("等待客户机就绪")
-            if isPaused { booted.suspend() }
-            try await booted.waitReady(.login, timeout: config.readyTimeout)
+            if isPaused {
+                // 启动期间 App 已经退到后台：照样冻住 vCPU，并补上后台自动关机定时器。
+                booted.suspend()
+                isSuspendedInBackground = true
+                scheduleBackgroundStop()
+            }
+            try await booted.waitReady(timeout: config.readyTimeoutSeconds)
             guard !Task.isCancelled else {
                 await stopEngine(reason: "已取消启动。", finalPhase: .stopped("已取消启动。"))
                 return
             }
+            phase = .booting("打开登录会话")
             try await openShell()
+            appendLog("登录会话已打开（\(config.userName)@\(config.hostname)，\(terminalSize.columns)×\(terminalSize.rows)）。\n")
         } catch is CancellationError {
             await stopEngine(reason: "已取消启动。", finalPhase: .stopped("已取消启动。"))
         } catch {
@@ -1236,23 +1481,26 @@ final class GuestKitVT {
         guard let runtime else { throw LinuxError.ESRCH }
         let size = LinuxTerminal.Size(columns: terminalSize.columns, rows: terminalSize.rows)
         let terminal = try runtime.makeTerminal(size: size)
+        // 上游文档：登录会话只从 environment 里保留 TERM / COLORTERM / LANG / LANGUAGE / LC_* / TZ / BROWSER，
+        // 其余（HOME、PATH 等）由客户机自己的 /etc/profile 决定。
         let environment = [
             "TERM": "xterm-256color",
             "COLORTERM": "truecolor",
             "LANG": "C.UTF-8",
-            "LANGUAGE": "",
             "TZ": TimeZone.current.identifier,
         ]
         var started: LinuxProcess?
         var lastError: (any Error)?
-        for attempt in 0..<20 {
+        let attempts = GuestKitConfiguration.loginAttempts
+        for attempt in 0..<attempts {
             do {
                 started = try await runtime.login(user: configuration.userName, on: terminal, environment: environment)
                 lastError = nil
                 break
-            } catch let error as LinuxError where error == .EAGAIN {
+            } catch let error as LinuxError where error == GuestKitErrno.EAGAIN {
+                // 客户机还没允许登录（/etc/passwd 还没就绪一类），按固定间隔重试。
                 lastError = error
-                if attempt < 19 { try? await Task.sleep(for: .milliseconds(150)) }
+                if attempt < attempts - 1 { try? await Task.sleep(for: GuestKitConfiguration.loginRetryDelay) }
             } catch {
                 lastError = error
                 break
@@ -1265,7 +1513,7 @@ final class GuestKitVT {
         self.terminal = terminal
         self.process = started
         shell = .running
-        phase = .ready(kernel: runtime.bootedKernel.release)
+        phase = .ready
 
         let initial = pendingOutput
         if !initial.isEmpty, let sink = onOutput {
@@ -1348,6 +1596,7 @@ final class GuestKitVT {
         guard !isStopping else { return }
         isStopping = true
         defer { isStopping = false }
+        cancelBackgroundStop()
         pumpTask?.cancel()
         pumpTask = nil
         exitTask?.cancel()
@@ -1357,10 +1606,12 @@ final class GuestKitVT {
         process = nil
         shell = .none
         isPaused = false
+        isSuspendedInBackground = false
         let running = runtime
         runtime = nil
         if let running {
             phase = .booting("正在关机…")
+            // 上游 shutdown() 会阻塞等到虚拟机真的停下来，所以放到后台线程。
             await Task.detached(priority: .utility) { running.shutdown() }.value
         }
         phase = finalPhase
@@ -1392,40 +1643,42 @@ final class GuestKitVT {
 
     static func describe(_ error: any Error) -> String {
         if let error = error as? LinuxRuntime.KernelUnavailableError {
-            if error.reasons.isEmpty {
+            // 0.2.2026122101 的 KernelUnavailableError 只公开 errorDescription（reason 是 internal），
+            // 未装内核时上游文案是 "No kernel is installed in the root."。
+            let text = error.errorDescription ?? ""
+            if text.lowercased().contains("no kernel is installed") {
                 return "根镜像里没有安装内核。请把 4K 页的 ARM64 内核装进 root.ext4 的 /boot（或 /usr/lib/modules 对应位置）。"
             }
-            return "没有可启动的内核：\n" + error.reasons.joined(separator: "\n")
+            return "没有可启动的内核：" + (text.isEmpty ? "上游没有给出原因。" : text)
         }
         if let error = error as? LinuxError {
-            if error == .ENOENT {
+            switch error.rawValue {
+            case GuestKitErrno.ENOENT.rawValue:
                 return "根镜像不完整（缺 swipterm.json 或 root.ext4），或指定的内核 / 账户不存在。"
-            }
-            if error == .EBUSY {
+            case GuestKitErrno.EBUSY.rawValue:
                 return "这个根镜像正被另一个运行中的会话占用；同一个根目录只能同时启动一次。"
-            }
-            if error == .EACCES || error == .EPERM {
+            case GuestKitErrno.EACCES.rawValue, GuestKitErrno.EPERM.rawValue:
                 return "没有读取根镜像的权限。"
-            }
-            if error == .ENOMEM {
-                return "内存不足，虚拟机拿不到所需内存；请调低内存上限后重试。"
-            }
-            if error == .ENOEXEC {
+            case GuestKitErrno.ENOMEM.rawValue:
+                return "内存不足，虚拟机拿不到所需内存；这个版本不能调低内存上限，只能先释放设备内存再试。"
+            case GuestKitErrno.ENOEXEC.rawValue:
                 return "镜像里的内核无法启动：需要小端、4K 页的 ARM64 内核镜像。"
-            }
-            if error == .EINVAL {
+            case GuestKitErrno.EINVAL.rawValue:
                 return "启动参数无效（例如指定的内核版本不存在）。"
-            }
-            if error == .ESRCH {
+            case GuestKitErrno.ESRCH.rawValue:
                 return "客户机 init 已退出，机器已停止。"
-            }
-            if error == .ETIMEDOUT {
+            case GuestKitErrno.ETIMEDOUT.rawValue:
                 return "等待客户机就绪超时；镜像可能卡在启动阶段。"
-            }
-            if error == .EAGAIN {
+            case GuestKitErrno.EAGAIN.rawValue:
                 return "客户机还没允许登录；稍后再试。"
+            case GuestKitErrno.ENOSYS.rawValue:
+                return "镜像里的客户机代理不支持「就绪通知」能力，无法确认登录环境何时可用。"
+            case 125:
+                // ECANCELED：关机时等待就绪会被取消；LinuxError 里没有这个名字（连 internal 都没有）。
+                return "虚拟机正在关机，等待就绪的操作被取消了。"
+            default:
+                return "引擎错误：\(error.errorDescription ?? "Linux 错误")（errno \(error.rawValue)）"
             }
-            return "引擎错误：\(error.errorDescription ?? "Linux 错误")（errno \(error.rawValue)）"
         }
         if error is CancellationError { return "操作已取消。" }
         return error.localizedDescription
@@ -1441,21 +1694,32 @@ final class GuestKitVT {
     @Published private(set) var phase: GuestKitPhase = .unavailable(GuestKitEngineInfo.requirementSummary)
     @Published private(set) var shell: GuestKitShellState = .none
     @Published private(set) var bootLog: String = ""
-    @Published private(set) var kernelRelease: String?
+    /// 根镜像里已安装的内核（`LinuxRootImage.installedKernels(at:)`）；不是「正在运行的内核」。
+    @Published private(set) var installedKernels: [String] = []
     @Published private(set) var rootPath: String?
     @Published private(set) var searchedRoots: [String] = []
+    @Published private(set) var isSuspendedInBackground = false
 
     var configuration = GuestKitConfiguration()
     var onOutput: ((Data) -> Void)?
 
     private init() {}
 
+    /// 没有引擎时永远不占虚拟机。
+    var isEngineRunning: Bool { false }
+
     func start() {}
     func shutdown() async {}
     func send(_ data: Data) {}
+    func interrupt() {}
     func resize(columns: Int, rows: Int) {}
     func setPaused(_ paused: Bool) {}
     func reopenShell() {}
+
+    /// 没有引擎就没有可卸载的镜像；不碰磁盘，直接说明原因。
+    func uninstallRoot() async -> String? {
+        "这个构建没有编译真实引擎，卸载入口不会删除任何文件。需要卸载请先在文件 App 里确认目录，再走系统存储管理。"
+    }
 
     func attachOutput(_ sink: @escaping (Data) -> Void) {
         onOutput = sink
