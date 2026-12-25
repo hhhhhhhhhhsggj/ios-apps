@@ -63,7 +63,7 @@ enum JITLab {
         }
     }
 
-    private static func describe(_ value: CFTypeRef) -> String {
+    private static func describe(_ value: Any) -> String {
         if let b = value as? Bool { return b ? "true" : "false" }
         if let s = value as? String { return s }
         if let n = value as? NSNumber { return n.stringValue }
