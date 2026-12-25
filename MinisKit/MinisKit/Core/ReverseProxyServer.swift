@@ -16,6 +16,8 @@ struct ReverseTarget: Codable, Identifiable, Equatable {
     var baseURL: String = ""
     /// 额外请求头，JSON 对象字符串，例如 {"Authorization":"Bearer xxx"}
     var headersJSON: String = ""
+    /// 账号登录页（在 App 内 WKWebView 打开，登录后绑定该站点 Cookie）
+    var loginURL: String? = nil
 
     var parsedHeaders: [String: String] {
         guard let d = headersJSON.data(using: .utf8),
@@ -27,6 +29,13 @@ struct ReverseTarget: Codable, Identifiable, Equatable {
         }
         return out
     }
+}
+
+struct BoundAccount: Codable, Equatable, Identifiable {
+    var id: String
+    var domain: String
+    var cookieCount: Int
+    var boundAt: Date
 }
 
 @MainActor
@@ -41,6 +50,7 @@ final class ReverseProxyStore: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var lastError: String?
     @Published private(set) var logs: [String] = []
+    @Published private(set) var accounts: [String: BoundAccount] = [:]
 
     private let fm = FileManager.default
     private let root: URL = {
@@ -56,8 +66,14 @@ final class ReverseProxyStore: ObservableObject {
     }
 
     private var configFile: URL { root.appendingPathComponent("config.json") }
+    private var accountsFile: URL { root.appendingPathComponent("accounts.json") }
+    private func cookieFile(_ id: String) -> URL { root.appendingPathComponent("cookies-\(id).txt") }
 
     func load() {
+        if let d = try? Data(contentsOf: accountsFile),
+           let list = try? JSONDecoder().decode([BoundAccount].self, from: d) {
+            accounts = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+        }
         guard let d = try? Data(contentsOf: configFile),
               let saved = try? JSONDecoder().decode([ReverseTarget].self, from: d) else { return }
         // 合并内置目标：保留 trae/workbuddy 顺序，未知目标追加在后
@@ -84,6 +100,55 @@ final class ReverseProxyStore: ObservableObject {
         }
     }
 
+    private func saveAccounts() {
+        let list = accounts.values.sorted { $0.id < $1.id }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        if let d = try? enc.encode(list) {
+            try? d.write(to: accountsFile, options: .atomic)
+            try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: accountsFile.path)
+        }
+    }
+
+    /// 登录完成后把该站点的 Cookie 保存为绑定账号（Cookie 原文存受保护文件，日志不写内容）
+    @discardableResult
+    func bindAccount(targetID: String, cookies: [HTTPCookie], host: String) -> BoundAccount? {
+        let hostLower = host.lowercased()
+        let matched = cookies.filter { c in
+            let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return d.isEmpty || hostLower == d || hostLower.hasSuffix("." + d)
+        }
+        let chosen = matched.isEmpty ? cookies : matched
+        guard !chosen.isEmpty else { return nil }
+        let header = chosen.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        let file = cookieFile(targetID)
+        try? header.data(using: .utf8)?.write(to: file, options: .atomic)
+        try? fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: file.path)
+        let acc = BoundAccount(id: targetID,
+                               domain: chosen.first?.domain ?? hostLower,
+                               cookieCount: chosen.count,
+                               boundAt: Date())
+        accounts[targetID] = acc
+        saveAccounts()
+        log("已绑定 \(targetID) 账号（\(acc.domain) · \(acc.cookieCount) 个 Cookie）")
+        return acc
+    }
+
+    func unbindAccount(_ id: String) {
+        accounts[id] = nil
+        try? fm.removeItem(at: cookieFile(id))
+        saveAccounts()
+        log("已解绑 \(id) 账号")
+    }
+
+    private func cookieHeader(for id: String) -> String? {
+        guard accounts[id] != nil,
+              let text = try? String(contentsOf: cookieFile(id), encoding: .utf8),
+              !text.isEmpty else { return nil }
+        return text
+    }
+
     func log(_ text: String) {
         let stamp = Date().formatted(date: .omitted, time: .standard)
         logs.insert("[\(stamp)] \(text)", at: 0)
@@ -103,12 +168,16 @@ final class ReverseProxyStore: ObservableObject {
             return
         }
         let snapshot = targets
+        var cookieSnapshot: [String: String] = [:]
+        for t in snapshot {
+            if let c = cookieHeader(for: t.id) { cookieSnapshot[t.id] = c }
+        }
         let s = ReverseProxyServer()
         s.onLog = { [weak self] line in
             Task { @MainActor in self?.log(line) }
         }
         do {
-            try s.start(port: UInt16(port), targets: snapshot)
+            try s.start(port: UInt16(port), targets: snapshot, cookies: cookieSnapshot)
             server = s
             running = true
             lastError = nil
@@ -151,6 +220,7 @@ final class ReverseProxyServer {
     private var listener: NWListener?
     private var conns: [ObjectIdentifier: Conn] = [:]
     private var targets: [ReverseTarget] = []
+    private var cookies: [String: String] = [:]
     private(set) var port: UInt16 = 0
     var onLog: ((String) -> Void)?
 
@@ -165,9 +235,10 @@ final class ReverseProxyServer {
         init(_ conn: NWConnection) { self.conn = conn }
     }
 
-    func start(port: UInt16, targets: [ReverseTarget]) throws {
+    func start(port: UInt16, targets: [ReverseTarget], cookies: [String: String] = [:]) throws {
         guard port >= 1024 else { throw ReverseProxyError.invalidPort }
         self.targets = targets
+        self.cookies = cookies
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: port)!)
         let l = try NWListener(using: params)
@@ -301,6 +372,7 @@ final class ReverseProxyServer {
         if let ac = headers["accept"] { req.setValue(ac, forHTTPHeaderField: "Accept") }
         req.setValue("Lumo-ReverseProxy", forHTTPHeaderField: "User-Agent")
         for (k, v) in target.parsedHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        if let ck = cookies[id], !ck.isEmpty { req.setValue(ck, forHTTPHeaderField: "Cookie") }
 
         onLog?("\(method) /proxy/\(id)/\(rest) -> \(url.host ?? "?")")
         let task = URLSession.shared.dataTask(with: req) { [weak self, weak c] data, response, error in

@@ -14,10 +14,11 @@ const src = (rel) => readFileSync(join(root, rel), 'utf8')
 const server = src('MinisKit/Core/ReverseProxyServer.swift')
 const view = src('MinisKit/Views/ReverseProxyView.swift')
 const devView = src('MinisKit/Views/DevServerView.swift')
+const loginView = src('MinisKit/Views/AccountLoginView.swift')
 const codemagic = src('../codemagic.yaml')
 
 test('反代文件就位，独立于 DevHTTPServer 且只监听回环地址', () => {
-  for (const rel of ['MinisKit/Core/ReverseProxyServer.swift', 'MinisKit/Views/ReverseProxyView.swift']) {
+  for (const rel of ['MinisKit/Core/ReverseProxyServer.swift', 'MinisKit/Views/ReverseProxyView.swift', 'MinisKit/Views/AccountLoginView.swift']) {
     assert.ok(existsSync(join(root, rel)), `缺少 ${rel}`)
   }
   assert.doesNotMatch(server, /DevHTTPServer\.shared|\bDevHTTPServer\s*\(/)
@@ -66,4 +67,24 @@ test('界面入口：本机开发服务 → 本机反代，含启用、上游地
 
 test('云端 Swift 类型检查覆盖反代服务', () => {
   assert.match(codemagic, /Core\/ReverseProxyServer\.swift/)
+})
+
+test('账号绑定：打开登录页 → 完成绑定 → Cookie 写入受保护文件并随转发带上', () => {
+  assert.match(loginView, /import WebKit/)
+  assert.match(loginView, /WKWebView\(frame: \.zero, configuration: config\)/)
+  assert.match(loginView, /WKWebsiteDataStore\.default\(\)\.httpCookieStore\.getAllCookies/)
+  assert.match(loginView, /store\.bindAccount\(targetID: target\.id, cookies: cookies, host: host\)/)
+  assert.match(loginView, /登录并绑定 · \\\(target\.name\)/)
+  assert.match(server, /func bindAccount\(targetID: String, cookies: \[HTTPCookie\], host: String\) -> BoundAccount\?/)
+  assert.match(server, /cookies-\\\(id\)\.txt/)
+  assert.match(server, /FileProtectionType\.complete/)
+  assert.match(server, /req\.setValue\(ck, forHTTPHeaderField: "Cookie"\)/)
+  assert.match(server, /func unbindAccount\(_ id: String\)/)
+  // 日志不打印 Cookie 内容
+  assert.doesNotMatch(server, /log\([^\n]*header/)
+  // 设置页提供登录入口与解绑
+  assert.match(view, /登录并绑定账号/)
+  assert.match(view, /store\.unbindAccount\(t\.id\)/)
+  assert.match(view, /AccountLoginView\(target: t\)/)
+  assert.match(view, /TextField\("登录页 URL/)
 })

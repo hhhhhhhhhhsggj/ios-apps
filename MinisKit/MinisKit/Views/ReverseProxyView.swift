@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 struct ReverseProxyView: View {
     @ObservedObject private var store = ReverseProxyStore.shared
+    @State private var loginTarget: ReverseTarget?
 
     var body: some View {
         Form {
@@ -76,6 +77,41 @@ struct ReverseProxyView: View {
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
+
+                    Divider()
+
+                    Text("账号绑定").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    TextField("登录页 URL，例如 https://www.trae.ai/", text: Binding(
+                        get: { t.loginURL ?? "" },
+                        set: { t.loginURL = $0.isEmpty ? nil : $0; store.save() }))
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    if let acc = store.accounts[t.id] {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("已绑定 \(acc.domain)").font(.footnote)
+                                Text("\(acc.cookieCount) 个 Cookie · \(acc.boundAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("解绑", role: .destructive) {
+                                store.unbindAccount(t.id)
+                                store.restart()
+                            }
+                            .font(.footnote)
+                        }
+                    } else {
+                        Button {
+                            loginTarget = t
+                        } label: {
+                            Label("登录并绑定账号", systemImage: "person.crop.circle.badge.plus")
+                        }
+                    }
+                    Text("在 App 内打开登录页，登录完成后点「完成绑定」，该站点的 Cookie 会保存（文件保护）并在反代转发时自动带上。未绑定也可以只用上面的额外请求头里的 Token。")
+                        .font(.caption2).foregroundStyle(.secondary)
                 } header: {
                     Text(t.name)
                 }
@@ -96,5 +132,8 @@ struct ReverseProxyView: View {
         }
         .navigationTitle("本机反代")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $loginTarget) { t in
+            AccountLoginView(target: t)
+        }
     }
 }
