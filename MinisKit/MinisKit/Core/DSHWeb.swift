@@ -404,19 +404,19 @@ enum DSHWebRouteScanner {
 
     private static func accept(_ list: [Any], pluginID: String, source: String, into out: inout [DSHWebRoute]) {
         for item in list {
-            var method = "GET"
+            var methodValue = "GET"
             var path = ""
             var write = false
             if let s = item as? String {
                 let parts = s.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1).map(String.init)
-                if parts.count == 2 { method = DSHWebRouteScanner.method(parts[0]); path = parts[1] } else { path = parts[0] }
+                if parts.count == 2 { methodValue = DSHWebRouteScanner.method(parts[0]); path = parts[1] } else { path = parts[0] }
             } else if let d = item as? [String: Any] {
-                method = method(d["method"])
+                methodValue = DSHWebRouteScanner.method(d["method"])
                 path = (d["path"] as? String) ?? ""
                 write = (d["write"] as? Bool) ?? false
             } else { continue }
             guard let clean = normalized(path), owned(clean, pluginID: pluginID) else { continue }
-            let m = DSHWebRouteLimits.allMethods.contains(method) ? method : ""
+            let m = DSHWebRouteLimits.allMethods.contains(methodValue) ? methodValue : ""
             guard !m.isEmpty else { continue }
             if DSHWebRouteLimits.writeMethods.contains(m) { write = true }
             if out.contains(where: { $0.method == m && $0.path == clean }) { continue }

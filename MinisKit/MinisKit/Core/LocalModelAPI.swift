@@ -78,7 +78,7 @@ import UIKit
         guard let s = String(data: data, encoding: .utf8), let r = s.range(of: "\r\n\r\n") else { return nil }
         let headers = s[..<r.lowerBound]
         let n = headers.split(separator: "\n").first(where: { $0.lowercased().hasPrefix("content-length:") }).flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
-        return r.upperBound.utf8.count + max(0, n)
+        return data.distance(from: data.startIndex, to: r.upperBound.samePosition(in: data) ?? data.endIndex) + max(0, n)
     }
 
     private func handle(_ data: Data, connection: NWConnection) async {
