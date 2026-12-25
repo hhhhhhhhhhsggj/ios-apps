@@ -104,8 +104,22 @@ enum PairingCapabilities {
                 key: "pairing.processList",
                 title: "列出其它进程",
                 status: .limited,
-                detail: "iOS 沙盒下 sysctl(KERN_PROC_ALL) 通常只返回本 App 及其子进程。工具会真实调用并原样返回拿到的列表，拿不到就明确说明，不会编造。",
-                alternative: "需要完整进程列表时，用电脑上的 `ideviceinfo` / Xcode Devices 或 StikDebug 的调试连接。"),
+                detail: "实测：iOS 沙盒下 sysctl(KERN_PROC_ALL) 返回 errno 1（Operation not permitted），只能查看 Lumo 自身（KERN_PROC_PID）。工具会原样返回结果，不会编造。",
+                alternative: "需要完整进程列表时，用电脑上的 `ideviceinfo` / Xcode Devices、StikDebug，或在 iOS 17.0 用 TrollStore 给 Lumo 带 platform-application 权限。"),
+
+            PairingCapability(
+                key: "jit.execMemory",
+                title: "JIT（可执行内存 / mmap PROT_EXEC）",
+                status: .limited,
+                detail: "由签名权限决定：只有带 dynamic-codesigning 或被调试器附加时才允许。页面里的「JIT 与增强权限」会真实做一次 mmap 测试并读取本进程 entitlement 与调试器标志。",
+                alternative: "iOS 17.0 可用 TrollStore 重新签名 Lumo 带上 dynamic-codesigning；其它版本用 SideJITServer / ios-deploy / StikDebug 调试启动。"),
+
+            PairingCapability(
+                key: "jit.external",
+                title: "借助外部调试器开 JIT（SideJITServer / StikDebug）",
+                status: .limited,
+                detail: "Lumo 负责检测 get-task-allow 等权限、给出对应命令并准备配对文件；真正完成 debugserver 附加的是电脑上的 SideJITServer / ios-deploy 或设备上的 StikDebug（它们自带 OpenSSL 做 RSD/TLS 握手）。",
+                alternative: "Mac/PC 上跑 SideJITServer，或设备上装 StikDebug 用同一份 jitterbugpair 配对文件。"),
 
             PairingCapability(
                 key: "pairing.lockdownProbe",

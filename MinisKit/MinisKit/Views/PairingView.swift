@@ -11,12 +11,14 @@ struct PairingView: View {
     @State private var probing = false
     @State private var confirmRemove: PairingRecord?
     @State private var confirmClear = false
+    @State private var jit: JITProbeResult?
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 header
                 pairingCard
+                jitCard
                 localCard
                 processCard
                 capabilityCard
@@ -32,6 +34,7 @@ struct PairingView: View {
         .onAppear {
             store.refreshDeviceInfo()
             store.refreshProcesses()
+            if jit == nil { jit = JITLab.probe() }
         }
         .confirmationDialog("移除这份配对记录？", isPresented: Binding(
             get: { confirmRemove != nil },
@@ -225,6 +228,74 @@ struct PairingView: View {
             .lumoCard(radius: 20, elevated: true)
         }
     }
+
+    // MARK: JIT 与增强权限
+
+    private var jitCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            LumoSectionTitle(title: "JIT 与增强权限（真实检测）")
+            VStack(alignment: .leading, spacing: 9) {
+                if let j = jit {
+                    HStack(spacing: 7) {
+                        Image(systemName: j.execMemoryAllowed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(j.execMemoryAllowed ? .green : .orange)
+                        Text(j.execMemoryAllowed ? "JIT 可执行内存：允许" : "JIT 可执行内存：被拒绝（errno \(j.execMmapErrno)）")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    keyValue("系统", "iOS \(j.osVersion)")
+                    keyValue("调试器", j.isDebugged ? "已附加（P_TRACED）" : "未附加")
+                    keyValue("权限", "get-task-allow \(yn(j.hasGetTaskAllow)) · dynamic-codesigning \(yn(j.hasDynamicCodesigning))")
+                    keyValue("增强", "platform-application \(yn(j.hasPlatformApplication)) · no-sandbox \(yn(j.hasNoSandbox))")
+                    keyValue("环境", "TrollStore \(j.detectedTrollStore ? "检测到" : "未检测") · 越狱 \(j.detectedJailbreak ? "检测到" : "未检测")")
+
+                    if !j.entitlements.isEmpty {
+                        DisclosureGroup("已读取的 entitlement（\(j.entitlements.count)）") {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(Array(j.entitlements.enumerated()), id: \.offset) { _, e in
+                                    Text("\(e.key) = \(e.value)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.caption)
+                    }
+
+                    LumoRowDivider(leading: 0)
+
+                    Text("可走的 JIT 路线").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(Array(j.routes.enumerated()), id: \.offset) { _, r in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: r.available ? "checkmark.circle.fill" : "circle.dashed")
+                                .font(.caption)
+                                .foregroundStyle(r.available ? Color.green : Color.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(r.name).font(.caption.weight(.medium))
+                                Text(r.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                } else {
+                    Text("正在检测…").font(.caption).foregroundStyle(.secondary)
+                }
+                Button {
+                    jit = JITLab.probe()
+                } label: {
+                    Label("重新检测", systemImage: "arrow.clockwise").font(.footnote)
+                }
+            }
+            .padding(15)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .lumoCard(radius: 20, elevated: true)
+        }
+    }
+
+    private func yn(_ b: Bool) -> String { b ? "有" : "无" }
 
     // MARK: 本机信息
 

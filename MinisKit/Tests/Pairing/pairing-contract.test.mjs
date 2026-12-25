@@ -32,6 +32,7 @@ test('文件就位，核心不依赖 UIKit / SwiftUI', () => {
     'MinisKit/Pairing/PairingHash.swift',
     'MinisKit/Pairing/PairingRuntime.swift',
     'MinisKit/Pairing/PairingStore.swift',
+    'MinisKit/Pairing/JITLab.swift',
     'MinisKit/Core/PairingTools.swift',
     'MinisKit/Views/PairingView.swift',
     'Tests/Pairing/PairingCheck.swift',
@@ -81,7 +82,7 @@ test('能力矩阵如实标注：可用 / 受限 / 做不到，且有限制项�
   const keys = [
     'pairing.import', 'pairing.deviceInfo', 'pairing.ownProcess', 'pairing.processList',
     'pairing.lockdownProbe', 'pairing.lockdownQuery', 'pairing.debugserver',
-    'pairing.sandboxEscape', 'pairing.appInstall',
+    'pairing.sandboxEscape', 'pairing.appInstall', 'jit.execMemory', 'jit.external',
   ]
   for (const k of keys) assert.ok(models.includes(`key: "${k}"`), `缺少能力项 ${k}`)
   assert.match(models, /status: \.impossible,[\s\S]{0,160}container/)
@@ -115,7 +116,7 @@ test('配对文件明文留在 Documents/Pairing 并设文件保护，元数据�
 
 test('AI 工具已注册：ToolRunner 清单 + 分发 + 权限映射', () => {
   assert.match(tools, /ToolSpec\(\s*name: "pairing_debug"/)
-  for (const action of ['status', 'capabilities', 'device_info', 'processes', 'probe', 'forget']) {
+  for (const action of ['status', 'capabilities', 'device_info', 'processes', 'probe', 'jit', 'forget']) {
     assert.ok(tools.includes(`case "${action}"`), `工具缺少 action ${action}`)
   }
   assert.match(tools, /guard name == "pairing_debug" else \{ return nil \}/)
@@ -136,8 +137,27 @@ test('界面与入口：设置 → 配对文件 · 调试权限，可从文件 A
   assert.match(view, /pairing_debug 工具/)
   assert.match(app, /case "plist":/)
   assert.match(app, /PairingStore\.shared\.importPairing\(data:/)
-  // 视图不自动联网探测
-  assert.doesNotMatch(view, /\.onAppear\s*\{[^}]*probe/s)
+  // 视图不自动发起联网探测（只做本地 JIT 检测）
+  assert.doesNotMatch(view, /\.onAppear\s*\{[^}]*store\.probe/s)
+  assert.doesNotMatch(view, /\.onAppear\s*\{[^}]*probeLockdown/s)
+})
+
+test('JIT 检测是真实调用：mmap PROT_EXEC / entitlement / P_TRACED / 不绕过', () => {
+  const jit = src('MinisKit/Pairing/JITLab.swift')
+  assert.match(jit, /import Security/m)
+  assert.match(jit, /SecTaskCreateFromSelf\(nil\)/)
+  assert.match(jit, /SecTaskCopyValueForEntitlement/)
+  assert.match(jit, /PROT_READ \| PROT_WRITE \| PROT_EXEC/)
+  assert.match(jit, /info\.kp_proc\.p_flag & P_TRACED/)
+  assert.match(jit, /dynamic-codesigning/)
+  assert.match(jit, /get-task-allow/)
+  assert.match(jit, /SideJITServer/)
+  assert.match(jit, /StikDebug/)
+  assert.match(jit, /TrollStore/)
+  // 不尝试任何提权 / 注入 / 越狱动作
+  assert.doesNotMatch(jit, /dlopen|dlsym|inject|ptrace\(|task_for_pid\(|csops|posix_spawn/)
+  assert.match(view, /JITLab\.probe\(\)/)
+  assert.match(codemagic, /Pairing\/JITLab\.swift/)
 })
 
 test('云端 Swift 自检编译并运行 PairingCheck', () => {

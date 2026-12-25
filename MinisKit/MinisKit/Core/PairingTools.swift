@@ -8,9 +8,9 @@ enum PairingTools {
     static let specs: [ToolSpec] = [
         ToolSpec(
             name: "pairing_debug",
-            description: "配对文件与调试权限：查看配对状态、能力清单、本机设备信息、进程列表，真实探测本机 lockdownd(62078) 端口，或移除配对记录。受 iOS 沙盒限制的项会如实标注原因。",
+            description: "配对文件与调试权限：查看配对状态、能力清单、本机设备信息、进程列表，真实探测本机 lockdownd(62078) 端口与 JIT 能力（mmap PROT_EXEC / entitlement / 调试器），或移除配对记录。受 iOS 沙盒限制的项会如实标注原因。",
             parameters: [
-                "action": ["type": "string", "description": "status（配对状态+本机摘要）| capabilities（可用/受限能力清单）| device_info（型号/系统/内存/pid）| processes（枚举进程，沙盒下通常只有本 App）| probe（TCP 探测本机 62078）| forget（移除配对记录）"],
+                "action": ["type": "string", "description": "status（配对状态+本机摘要）| capabilities（可用/受限能力清单）| device_info（型号/系统/内存/pid）| processes（枚举进程，沙盒下通常只有本 App）| probe（TCP 探测本机 62078）| jit（JIT 与增强权限实测 + 可用路线）| forget（移除配对记录）"],
                 "host": ["type": "string", "description": "probe 时额外探测的主机，如 192.168.1.5；默认只测本机地址与 127.0.0.1"],
                 "port": ["type": "integer", "description": "probe 端口，默认 62078"],
                 "id": ["type": "string", "description": "forget 时指定 identifier；留空表示清空全部配对记录"]
@@ -62,6 +62,9 @@ enum PairingTools {
             let report = await MainActor.run { store.probeReport() }
             return report
 
+        case "jit":
+            return JITLab.probe().report
+
         case "forget":
             let target = ((args["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return await MainActor.run { () -> String in
@@ -77,7 +80,7 @@ enum PairingTools {
             }
 
         default:
-            return "error: 未知 action「\(action)」，可用：status / capabilities / device_info / processes / probe / forget"
+            return "error: 未知 action「\(action)」，可用：status / capabilities / device_info / processes / probe / jit / forget"
         }
     }
 }
