@@ -130,7 +130,7 @@ struct ReverseProxyView: View {
                                     case .success(let pair):
                                         oauthSession = OAuthSession(state: pair.state, url: pair.authURL)
                                     case .failure(let msg):
-                                        store.log(msg)
+                                        store.log(msg.message)
                                     }
                                 }
                             } label: {

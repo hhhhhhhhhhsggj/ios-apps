@@ -137,7 +137,7 @@ struct AccountLoginView: View {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     dismiss()
                 case .failure(let msg):
-                    status = msg
+                    status = msg.message
                 }
             }
             return

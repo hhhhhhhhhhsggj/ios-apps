@@ -43,6 +43,10 @@ struct BoundAccount: Codable, Equatable, Identifiable {
     var tokenExpiresAt: Date? = nil
 }
 
+struct ProxyError: Error {
+    let message: String
+}
+
 struct ProxyToken: Codable, Equatable {
     var accessToken: String
     var refreshToken: String? = nil
@@ -108,9 +112,9 @@ final class ReverseProxyStore: ObservableObject {
     private static let wbOriginCN = "https://www.codebuddy.cn"
 
     /// 第一步：POST /v2/plugin/auth/state?platform=CLI 拿 state 与授权登录页 URL
-    func beginWorkBuddyLogin() async -> Result<(state: String, authURL: URL), String> {
+    func beginWorkBuddyLogin() async -> Result<(state: String, authURL: URL), ProxyError> {
         guard let url = URL(string: Self.wbBaseCN + "/v2/plugin/auth/state?platform=CLI") else {
-            return .failure("URL 无效")
+            return .failure(ProxyError(message: "URL 无效"))
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -126,17 +130,17 @@ final class ReverseProxyStore: ObservableObject {
             let root = (obj["data"] as? [String: Any]) ?? obj
             guard let state = root["state"] as? String, !state.isEmpty,
                   let auth = root["authUrl"] as? String, let u = URL(string: auth) else {
-                return .failure("登录状态返回异常：\(String(decoding: data.prefix(180), as: UTF8.self))")
+                return .failure(ProxyError(message: "登录状态返回异常：\(String(decoding: data.prefix(180), as: UTF8.self))"))
             }
             log("WorkBuddy OAuth：已获取登录页")
             return .success((state, u))
         } catch {
-            return .failure("无法连接 WorkBuddy：\(error.localizedDescription)")
+            return .failure(ProxyError(message: "无法连接 WorkBuddy：\(error.localizedDescription)"))
         }
     }
 
     /// 第二步：用户在登录页完成后，GET /v2/plugin/auth/token?state= 取 accessToken，再取账号信息
-    func completeWorkBuddyLogin(state: String) async -> Result<BoundAccount, String> {
+    func completeWorkBuddyLogin(state: String) async -> Result<BoundAccount, ProxyError> {
         func get(_ path: String, extra: [String: String] = [:]) async throws -> Data {
             guard let url = URL(string: Self.wbBaseCN + path) else { throw URLError(.badURL) }
             var req = URLRequest(url: url)
@@ -153,7 +157,7 @@ final class ReverseProxyStore: ObservableObject {
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             let root = (obj["data"] as? [String: Any]) ?? obj
             guard let token = root["accessToken"] as? String, !token.isEmpty else {
-                return .failure("还没有拿到 Token：请确认已在登录页完成登录。\(String(decoding: data.prefix(120), as: UTF8.self))")
+                return .failure(ProxyError(message: "还没有拿到 Token：请确认已在登录页完成登录。\(String(decoding: data.prefix(120), as: UTF8.self))"))
             }
             var uid = (root["uid"] as? String) ?? ""
             var nickname = (root["nickname"] as? String) ?? ""
@@ -182,7 +186,7 @@ final class ReverseProxyStore: ObservableObject {
             log("已绑定 WorkBuddy 账号\(nickname.isEmpty ? "" : "（\(nickname)）") · OAuth Token")
             return .success(acc)
         } catch {
-            return .failure("获取 Token 失败：\(error.localizedDescription)")
+            return .failure(ProxyError(message: "获取 Token 失败：\(error.localizedDescription)"))
         }
     }
 
