@@ -22,7 +22,7 @@ actor ToolRunner {
                  parameters: ["name": ["type": "string", "description": "scripts/ 中的文件名，例如 hello.py"],
                               "args": ["type": "string", "description": "可传带空格的参数，用双引号包裹"],
                               "stdin": ["type": "string", "description": "标准输入，按行传入"]]),
-        ToolSpec(name:"linux_exec", description:"在应用内 iSH ARM64 运行 Alpine /bin/sh -c。共享目录 /work 对应原生 work/Alpine，不是整个工作区。需要完全权限及用户逐次确认；Linux 修改不会自动快照；无交互，命令超时会被中断。",
+        ToolSpec(name:"linux_exec", description:"在应用内 iSH ARM64 运行 Alpine /bin/sh -c。共享目录 /work 对应原生 work/Alpine，不是整个工作区。仅限完全权限主任务，已授权时直接执行；Linux 修改不会自动快照；无交互，命令超时会被中断。",
                  parameters:["command":["type":"string","description":"非交互 ash 命令"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
         ToolSpec(name: "console_exec",
                  description: "在真实工作区 work/ 执行内置命令（不是系统 Bash）：\(ConsoleDocs.builtinCommands.joined(separator: " "))。支持简单管道与 >、>>；不支持 &&、分号、命令替换。每次一条，help 查用法，selftest 自检。",
@@ -136,8 +136,9 @@ actor ToolRunner {
                  parameters: [:], required: []),
 
         ToolSpec(name: "open_url",
-                 description: "在 App 内置浏览器中打开网页给用户看（会弹出面板）。适合展示你生成的页面、查到的资料。",
-                 parameters: ["url": ["type": "string", "description": "完整网址"]],
+                 description: "打开网页给用户看。默认只准备网址，不弹出；只有明确要用户查看时才把 show 设为 true。用户也可在对话里的浏览器按钮手动打开。",
+                 parameters: ["url": ["type": "string", "description": "完整网址"],
+                              "show": ["type": "boolean", "description": "明确需要用户查看时为 true；默认 false"]],
                  required: ["url"]),
 
         ToolSpec(name: "browser_navigate",
@@ -291,7 +292,7 @@ actor ToolRunner {
         let run = RunScope.id
         let effect = ActionJournal.hash((try? JSONSerialization.data(withJSONObject: args,options: .sortedKeys)) ?? Data(arguments.utf8)) + name
         if let run, let target, journal.alreadyCommitted(run,effect,path:target) { return "内容与本任务上一次成功操作一致，未重复修改。" }
-        if let run, let question = ActionJournal.preview(name,args) {
+        if let run, let question = ActionJournal.preview(name,args), !PermissionPromptPolicy.allowsWithoutPrompt(name) {
             let initial = target.flatMap { ActionJournal.fileState($0) }
             let answer = await AskBus.shared.ask(AskBus.Question(prompt: question, options: ["确认执行", "取消"], allowOther:false))
             guard answer == "确认执行", !Task.isCancelled, ToolAccess.level >= needed else { return "error: 用户未批准，操作已取消" }
@@ -357,10 +358,6 @@ actor ToolRunner {
         switch name {
         case "linux_exec":
             guard RunScope.child == nil, let command = args["command"] as? String, !command.isEmpty, command.utf8.count <= 4096, !command.utf8.contains(0) else { return "error: 只支持主任务执行 1–4096 字节的命令" }
-            if RunScope.id != nil {
-                let response = await AskBus.shared.ask(AskBus.Question(prompt: "允许执行 Alpine 命令？可联网、修改 Linux 环境和 work/Alpine 中的文件，不会自动快照。\n\n" + command, options: ["允许这一次", "取消"], allowOther:false))
-                guard response == "允许这一次" else { return "error: 用户未授权 Linux 命令" }
-            }
             guard !Task.isCancelled, ToolAccess.level == 2 else { return "error: 已取消或权限已改变" }
             return await AlpineSession.shared.run(command,timeout: min(300,max(1,args["timeout"] as? Int ?? 60)))
         case "console_exec":
@@ -530,18 +527,27 @@ actor ToolRunner {
 
             // 先当工作区文件找：AI 常写 work/index.html 这种相对路径
             if let local = resolve(u), FileManager.default.fileExists(atPath: local.path) {
+                let isSite = local.path.contains("/work/Sites/")
+                if isSite {
+                    do {
+                        let current = DevHTTPServer.shared.snapshot()
+                        let port = current.isRunning ? current.port : try DevHTTPServer.shared.start(port: 0, exposure: .loopbackOnly)
+                        let rel = local.path.components(separatedBy: "/work/Sites/").last ?? "index.html"
+                        let encoded = rel.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
+                        await MainActor.run { BrowserBus.shared.open("http://127.0.0.1:\(port)/\(encoded)") }
+                        return "本地网站已启动并打开：127.0.0.1:\(port)/\(encoded)（服务会保持运行，直到你在服务页点击停止）"
+                    } catch { return "error: 本地网站服务启动失败：\(error.localizedDescription)" }
+                }
                 await MainActor.run { BrowserBus.shared.openFile(local) }
                 return "已打开本地文件：\(u)"
             }
 
-            let allow = await MainActor.run {
-                UserDefaults.standard.object(forKey: "pref.autoWeb") as? Bool ?? true
-            }
-            if allow {
+            let show = args["show"] as? Bool ?? false
+            if show {
                 await MainActor.run { BrowserBus.shared.open(u) }
-                return "已在内置浏览器打开：\(u)"
+                return "已打开网页给你查看：\(u)"
             }
-            return "网页地址：\(u)（自动弹窗已关闭，用户可在浏览器页手动打开）"
+            return "网页地址已准备：\(u)（未自动打开；只有明确 show=true 或你点击浏览器按钮才查看）"
 
         case "web_read":
             return await webRead(args)

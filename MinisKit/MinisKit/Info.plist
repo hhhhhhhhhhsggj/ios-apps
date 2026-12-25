@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.5.0</string>
+    <string>1.6.0</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>CFBundleSupportedPlatforms</key>
     <array>
         <string>iPhoneOS</string>
@@ -67,7 +67,7 @@
     <key>NSRemindersFullAccessUsageDescription</key>
     <string>读写提醒事项</string>
     <key>NSLocationWhenInUseUsageDescription</key>
-    <string>获取当前位置</string>
+    <string>在你调用定位工具或主动开启后台保护时使用定位。保护模式仅请求低精度更新，不记录轨迹。</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>选择图片用于文字识别</string>
     <key>NSMicrophoneUsageDescription</key>
@@ -75,7 +75,7 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>语音转文字</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>连接局域网内的 AltServer 进行签名</string>
+    <string>用于你启动的局域网只读服务、连接局域网开发端口或 AltServer。</string>
 
     <key>NSBonjourServices</key>
     <array>
@@ -96,6 +96,7 @@
         <string>fetch</string>
         <string>processing</string>
         <string>audio</string>
+        <string>location</string>
     </array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>

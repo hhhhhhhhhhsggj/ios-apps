@@ -1,0 +1,184 @@
+name: MinisKit
+options:
+  bundleIdPrefix: com.yourname
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    # 逐文件编译，避免整模块编译时内存峰值过高导致编译器被杀
+    SWIFT_COMPILATION_MODE: singlefile
+    SWIFT_STRICT_CONCURRENCY: minimal
+    SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+    # Xcode 26 会把代码塞进 debug dylib，导致包一运行就崩
+    ENABLE_DEBUG_DYLIB: NO
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+
+# ── GuestKit（可选 ARM64 Linux 引擎）：SwiptermKit 依赖（已启用）─────────────
+#
+# 2026-12-25 重新核对并**真的打开**了包依赖：
+#
+#   * 代码原本按 0.2.2026112502（commit 6adc43a7…）写，但那个 commit 的 Package.swift 指向
+#     releases/download/binary.da2dd590ec7f/LibSwipterm.xcframework.zip，release 线上不存在（HTTP 404），
+#     SwiftPM 解析必定失败，所以当时只能注释掉。
+#   * 这次把线上所有 release 都过了一遍（api.github.com 76 条），挑出**既有可下载预编译资产、
+#     API 又最贴合本仓库调用点**的版本：标签 0.2.2026122101
+#     （commit 36655225094ced8b267d4398f4dcd95cec1d77e0，资产 release binary.eaed9fe4e13d）。
+#     它的 Package.swift 里两个 binaryTarget 实测都是 HTTP 200：
+#       LibSwipterm.xcframework.zip        25652038 字节  checksum 47d99c8a7080e044b9fa5dbd99c23d9add43db06160e36d62e4d166fe1471c72
+#       LibSwiptermKernel.xcframework.zip  33614569 字节  checksum 4a7b71a4e1277d2af143298cf22889bd4263a037f6d25890ddbd966696d6bb48
+#   * 0.2.2026122101 的公开接口与本仓库代码的差异已在 Core/GuestKitSession.swift 里改完：
+#       Configuration(root:initMode:kernel:hostname:forwarding:blocksDevicePairing:consoleOutput:haltHandler:clipboard:)
+#       boot(_:prepare:)（prepare 没有默认值，必须显式传）
+#       waitReady(timeout: TimeInterval)（没有 Readiness / Duration，也没有 bootedKernel）
+#       LinuxTerminal.read()（没有 maxLength）、LinuxProcess.send(_:)（没有 toProcessGroup）、
+#       LinuxSignal(rawValue:)（只公开 .kill，SIGINT 用 2）、LinuxError(rawValue:)（只公开 8 个静态量）
+#     这一版**没有** memorySize / cpuCount / panicHandler / hostCommandsDirectory / extraKernelArguments：
+#     内存与 vCPU 由引擎按设备决定，界面和文档不再声称能钳制它们（见 Tests/GuestKit/README.md §平台限制）。
+#   * 许可：GPL-3.0-or-later + 附加命名约束。一旦真的链接进 App 分发，整个 App 的分发条款要按 GPLv3 兼容处理。
+#
+# 复核（不装 Xcode、不下载大文件）：
+#   python3 Tests/GuestKit/audit.py --ref <0.2.2026122101 源码树> --online
+#
+# 这个文件只影响 GuestKit 实验工程；普通 project.yml 完全不依赖 SwiptermKit，也不受影响。
+#
+packages:
+  SwiptermKit:
+    url: https://github.com/swipt-automation/SwiptermKit
+    # 与代码逐条核对过的标签；要钉死提交就改用 revision: 36655225094ced8b267d4398f4dcd95cec1d77e0
+    exactVersion: 0.2.2026122101
+
+targets:
+  MinisKit:
+    type: application
+    platform: iOS
+    sources:
+      - path: MinisKit
+        excludes:
+          - "Info.plist"
+          - "Resources"
+      - path: MinisKit/Resources/pyodide
+        type: folder
+      - path: MinisKit/Resources/washm
+        type: folder
+      - path: MinisKit/Resources/fonts
+        type: folder
+      - path: MinisKit/Resources/Alpine
+        type: folder
+      - path: MinisKit/Resources/node
+        type: folder
+      - path: MinisKit/Resources/plugin-runtime
+        type: folder
+      - path: MinisKit/Resources/creative
+        type: folder
+      - path: MinisKit/Resources/icons
+        type: folder
+      - path: Shared/LumoActivity.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yourname.miniskit
+        INFOPLIST_FILE: MinisKit/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "1.6.0"
+        CURRENT_PROJECT_VERSION: "7"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_BITCODE: NO
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/MinisKit/Resources/NodeMobile/NodeMobile.xcframework/ios-arm64/NodeMobile.framework/Headers"
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        SWIFT_OBJC_BRIDGING_HEADER: "MinisKit/Alpine/LumoLinux.h"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/.ishbuild/libs"
+        OTHER_CFLAGS: "$(inherited) -fblocks -I$(SRCROOT)/.ishbuild/include -I$(SRCROOT)/.ishbuild/include/ish -I$(SRCROOT)/.ishbuild/ish -I$(SRCROOT)/.ishbuild/build-iphoneos"
+        OTHER_LDFLAGS: "$(inherited) -ObjC -lc++ -lz -lsqlite3 -lresolv -framework CoreFoundation -framework SystemConfiguration -Wl,-force_load,$(SRCROOT)/.ishbuild/libs/libish.a -Wl,-force_load,$(SRCROOT)/.ishbuild/libs/libish_emu.a -Wl,-force_load,$(SRCROOT)/.ishbuild/libs/libfakefs.a"
+      configs:
+        # 旗标按配置写，是为了用 $(inherited) 保住 Xcode 默认的 DEBUG；只写在 base 会把 DEBUG 顶掉。
+        # 现在 LUMO_GUESTKIT 和 SwiptermKit 包都在：canImport 为真，GuestKit 走真实引擎分支
+        # （GuestKitEngineInfo.availability == .engineLinked），编译前会下载上面 release 的两个 xcframework。
+        # 想要「不链接上游」的构建请用普通 project.yml：那里没有 packages / 没有这个旗标，
+        # GuestKit 页面只显示缺依赖说明，一行上游代码都不编译。
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG LUMO_GUESTKIT"
+        Release:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) LUMO_GUESTKIT"
+    dependencies:
+      # 真实依赖（0.2.2026122101 的预编译 xcframework）；细节与平台限制见 Tests/GuestKit/README.md：
+      - package: SwiptermKit
+        product: SwiptermKit
+      - target: MinisKitWidget
+        embed: true
+      - target: MinisKitWatch
+        embed: true
+      - sdk: ActivityKit.framework
+      - sdk: WidgetKit.framework
+      - sdk: WebKit.framework
+      - framework: MinisKit/Resources/NodeMobile/NodeMobile.xcframework
+        embed: true
+      - framework: MinisKit/Resources/LLama/llama.xcframework
+        embed: true
+      - sdk: Accelerate.framework
+      - sdk: Metal.framework
+      - sdk: JavaScriptCore.framework
+      - sdk: EventKit.framework
+      - sdk: UserNotifications.framework
+      - sdk: Vision.framework
+      - sdk: CoreLocation.framework
+      - sdk: AVFoundation.framework
+      - sdk: Speech.framework
+      - sdk: CoreImage.framework
+      - sdk: Network.framework
+      - sdk: BackgroundTasks.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: WatchConnectivity.framework
+
+  MinisKitWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: MinisKitWatch
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yourname.miniskit.watchkitapp
+        INFOPLIST_FILE: MinisKitWatch/Info.plist
+        SDKROOT: watchos
+        SUPPORTED_PLATFORMS: "watchos watchsimulator"
+        TARGETED_DEVICE_FAMILY: "4"
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        MARKETING_VERSION: "1.6.0"
+        CURRENT_PROJECT_VERSION: "7"
+    dependencies:
+      - sdk: WatchConnectivity.framework
+      - sdk: Security.framework
+
+  MinisKitWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: MinisKitWidget
+        excludes:
+          - "Info.plist"
+      - path: Shared/LumoActivity.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yourname.miniskit.widget
+        INFOPLIST_FILE: MinisKitWidget/Info.plist
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        MARKETING_VERSION: "1.6.0"
+        CURRENT_PROJECT_VERSION: "7"
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ActivityKit.framework

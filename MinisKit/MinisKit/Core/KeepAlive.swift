@@ -10,11 +10,28 @@ final class KeepAlive {
 
     private var player: AVAudioPlayer?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private var observers: [NSObjectProtocol] = []
+    /// 用户/任务是否仍希望保活：被系统中断后只在仍然希望时恢复。
+    private(set) var wantsRunning = false
     private(set) var running = false
+
+    private init() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            // 只把 UInt 原始值带进 MainActor，避免跨隔离传递 Notification。
+            let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let rawOption = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor in self?.interruption(typeRaw: rawType, optionRaw: rawOption) }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.restartIfWanted() }
+        })
+    }
 
     // MARK: 启停
 
     func start() {
+        wantsRunning = true
         guard !running else { return }
 
         let session = AVAudioSession.sharedInstance()
@@ -33,7 +50,7 @@ final class KeepAlive {
             p.numberOfLoops = -1          // 无限循环
             p.volume = 0                  // 完全静音
             p.prepareToPlay()
-            p.play()
+            guard p.play() else { try? session.setActive(false); return }
             player = p
             running = true
             Console.shared.append(.output, "[保活] 已启用（静音音频）")
@@ -43,12 +60,36 @@ final class KeepAlive {
     }
 
     func stop() {
+        wantsRunning = false
         player?.stop()
         player = nil
         running = false
         try? AVAudioSession.sharedInstance().setActive(false,
                                                        options: .notifyOthersOnDeactivation)
         Console.shared.append(.output, "[保活] 已停止")
+    }
+
+    // MARK: 系统中断
+
+    private func interruption(typeRaw: UInt?, optionRaw: UInt?) {
+        guard let raw = typeRaw, let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            // 被电话/其它 App 打断：播放停止，但不改变用户意图。
+            running = false
+            Console.shared.append(.output, "[保活] 音频被系统中断")
+        case .ended:
+            guard wantsRunning else { return }
+            let options = optionRaw.map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
+            if options.contains(.shouldResume) { restartIfWanted() }
+        @unknown default:
+            break
+        }
+    }
+
+    private func restartIfWanted() {
+        guard wantsRunning, !running else { return }
+        start()
     }
 
     /// 进入后台时申请额外时间（约 30 秒），给正在跑的请求收尾
@@ -69,7 +110,7 @@ final class KeepAlive {
 
     /// 生成 1 秒 16-bit 单声道静音 WAV
     private static func silentWav(seconds: Double = 1.0,
-                                  sampleRate: UInt32 = 44100) -> Data? {
+                                  sampleRate: UInt32 = 8000) -> Data? {
         let frames = UInt32(Double(sampleRate) * seconds)
         let dataSize = frames * 2
         var d = Data(capacity: Int(44 + dataSize))

@@ -63,7 +63,11 @@ import SwiftUI
         guard permission == 2 else { return }
         notice = ""
         if linux.interactive {
-            if linux.send(input) { input = "" } else { notice = "未能写入，请稍后重试；单次最多 4095 字节。" }
+            let line = input
+            Task { @MainActor in
+                // 写入排在后台队列上（不卡主线程），结果再回来更新界面。
+                if await linux.send(line) { input = "" } else { notice = "未能写入，请稍后重试或会话已结束；单次最多 4095 字节。" }
+            }
             return
         }
         guard !linux.busy, !input.isEmpty, input.utf8.count <= 4095 else { notice = "请输入 1–4095 字节的命令"; return }

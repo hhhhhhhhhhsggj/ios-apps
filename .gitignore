@@ -17,3 +17,14 @@ MinisKit/.ishbuild/
 MinisKit/MinisKit/Resources/Alpine/*.zip
 MinisKit/MinisKit/Resources/Alpine/manifest.json
 __pycache__/
+
+MinisKit/MinisKit/Resources/LLama/
+*.gguf
+*.gguf.part
+*.ext4
+*.mobileprovision
+*.p12
+*.ipa
+*.p8
+.env
+pairingFile.plist

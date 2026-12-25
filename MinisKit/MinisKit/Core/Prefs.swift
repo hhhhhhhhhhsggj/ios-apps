@@ -67,8 +67,7 @@ final class Prefs: ObservableObject {
         didSet {
             d.set(keepAlive, forKey: "pref.keepAlive")
             Task { @MainActor in
-                if keepAlive { KeepAlive.shared.start() }
-                else { KeepAlive.shared.stop() }
+                BackgroundProtection.shared.audio(keepAlive)
             }
         }
     }
@@ -297,14 +296,14 @@ struct PreferencesView: View {
                 ToolRoundPicker()
                 Toggle("模型打开网页时自动弹窗", isOn: $prefs.autoOpenWeb)
                 Toggle("发送后自动收起键盘", isOn: $prefs.dismissAfterSend)
-                Toggle("后台保活（播放静音音频）", isOn: $prefs.keepAlive)
+                NavigationLink("后台保护") { RuntimeProtectionView() }
             } header: {
                 Text("对话行为")
             } footer: {
                 Text("""
                 0 表示只聊天。5 / 8 轮后自动总结，多个并列调用算一轮。无限制会持续消耗额度，可手动停止。
 
-                后台保活通过播放静音音频让 App 在后台不被挂起，代价是每小时约 2–5% 电量。AI 跑长任务时再开。
+                后台保护按需工作，不能保证系统不会暂停应用。
                 """)
             }
 

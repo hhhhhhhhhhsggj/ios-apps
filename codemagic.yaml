@@ -89,6 +89,12 @@ workflows:
           du -sh MinisKit/Resources/NodeMobile/NodeMobile.xcframework
           ls MinisKit/Resources/NodeMobile/NodeMobile.xcframework
 
+      - name: Prepare pinned local model runtime
+        script: |
+          set -eu
+          cd MinisKit
+          bash LLMBuild/prepare-llama.sh
+          bash LLMBuild/prepare-llama.sh --check
       - name: Generate Xcode project
         script: |
           cd MinisKit
