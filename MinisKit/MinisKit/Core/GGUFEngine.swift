@@ -638,7 +638,7 @@ public final class GGUFEngine: ObservableObject {
         let byteCount = Int(promptCString.count - 1)
         let contextPointer = Unmanaged.passUnretained(streamBox).toOpaque()
 
-        var status: Int32 = LUMO_GGUF_ERR_INTERNAL
+        var status: Int32 = Int32(LUMO_GGUF_ERR_INTERNAL)
         promptCString.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
             status = lumo_gguf_generate(
