@@ -635,7 +635,7 @@ public final class GGUFEngine: ObservableObject {
 
         // 3) 生成。提示词按 UTF-8 字节交给桥，模板由桥内部套用。
         let promptCString = Array(prompt.utf8CString)
-        let byteCount = Int32(clamping: max(0, promptCString.count - 1))
+        let byteCount = max(0, promptCString.count - 1)
         let contextPointer = Unmanaged.passUnretained(streamBox).toOpaque()
 
         var status: Int32 = LUMO_GGUF_ERR_INTERNAL
@@ -644,7 +644,7 @@ public final class GGUFEngine: ObservableObject {
             status = lumo_gguf_generate(
                 session,
                 base,
-byteCount,
+                byteCount,
                 { context, bytes, length in
                     guard let context, length > 0 else { return }
                     let box = Unmanaged<GGUFStreamBox>.fromOpaque(UnsafeRawPointer(context)).takeUnretainedValue()
