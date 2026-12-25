@@ -136,6 +136,17 @@ def copy_tree(a, b):
 copy_tree(src,dst)
 PY
 cp "${FOUND}/Info.plist" "${DEST}/Info.plist"
+# 只复制了 ios-arm64 slice，Xcode 会在 Info.plist 指向的 dSYMs 目录缺失时直接报错：去掉该键
+python3 - "${DEST}/Info.plist" <<'STRIPDSYM'
+import plistlib, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    info = plistlib.load(f)
+for lib in info.get("AvailableLibraries", []):
+    lib.pop("DebugSymbolsPath", None)
+with open(path, "wb") as f:
+    plistlib.dump(info, f)
+STRIPDSYM
 chmod -R u+w "${DEST}"
 
 verify_tree || fail "解压后的 xcframework 不完整"
