@@ -51,6 +51,7 @@ struct DevServerView: View {
                 logSection
             }
             securitySection
+            reverseProxySection
         }
         .navigationTitle("本机开发服务")
         .navigationBarTitleDisplayMode(.inline)
@@ -382,6 +383,20 @@ struct DevServerView: View {
     }
 
     // MARK: 安全边界
+
+    private var reverseProxySection: some View {
+        Section {
+            NavigationLink {
+                ReverseProxyView()
+            } label: {
+                Label("本机反代（Trae / WorkBuddy）", systemImage: "arrow.left.arrow.right.circle")
+            }
+        } header: {
+            Text("反代")
+        } footer: {
+            Text("把 Trae / WorkBuddy 的上游 API 通过本机回环端口转发出去，供其它 App 或 Minis 调用。单独端口，默认 8091。")
+        }
+    }
 
     private var securitySection: some View {
         Section {

@@ -60,6 +60,7 @@ workflows:
           xcrun --sdk macosx swiftc -parse-as-library MinisKit/Pairing/PairingModels.swift MinisKit/Pairing/PairingHash.swift Tests/Pairing/PairingCheck.swift -o /tmp/lumo-pairing
           /tmp/lumo-pairing
           xcrun --sdk macosx swiftc -typecheck MinisKit/Pairing/JITLab.swift
+          xcrun --sdk macosx swiftc -typecheck MinisKit/Core/ReverseProxyServer.swift
 
       - name: Fetch custom font
         script: |
