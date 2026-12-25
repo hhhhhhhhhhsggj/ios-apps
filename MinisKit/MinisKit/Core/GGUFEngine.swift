@@ -638,10 +638,10 @@ public final class GGUFEngine: ObservableObject {
         let byteCount = max(0, promptCString.count - 1)
         let contextPointer = Unmanaged.passUnretained(streamBox).toOpaque()
 
-        var status: Int32 = LUMO_GGUF_ERR_INTERNAL
+        var status: Int = LUMO_GGUF_ERR_INTERNAL
         promptCString.withUnsafeBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
-            status = lumo_gguf_generate(
+            status = Int(lumo_gguf_generate(
                 session,
                 base,
                 byteCount,
@@ -653,7 +653,7 @@ public final class GGUFEngine: ObservableObject {
                 contextPointer,
                 &errorBuffer,
                 errorCapacity
-            )
+            ))
         }
 
         // 4) 汇报结果（先写结果再关流，消费端读完流一定拿得到结果）。

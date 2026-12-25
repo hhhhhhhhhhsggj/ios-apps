@@ -512,10 +512,10 @@ enum DevSiteListing {
                 var st = stat()
                 guard Darwin.lstat(full, &st) == 0 else { continue }
                 if kind == S_IFDIR {
-                    entries.append(DevFileEntry(path: rel, type: "directory", size: 0, modified: Int(st.st_mtime)))
+                    entries.append(DevFileEntry(path: rel, type: "directory", size: 0, modified: Int(st.st_mtimespec.tv_sec)))
                     walk(rel, depth: depth + 1)
                 } else if kind == S_IFREG {
-                    entries.append(DevFileEntry(path: rel, type: "file", size: Int64(st.st_size), modified: Int(st.st_mtime)))
+                    entries.append(DevFileEntry(path: rel, type: "file", size: Int64(st.st_size), modified: Int(st.st_mtimespec.tv_sec)))
                 }
             }
         }
