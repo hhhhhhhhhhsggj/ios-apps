@@ -135,7 +135,19 @@ def copy_tree(a, b):
         else: shutil.copy2(x,y)
 copy_tree(src,dst)
 PY
-cp "${FOUND}/Info.plist" "${DEST}/Info.plist"
+# The release omits dSYMs for both slices and this iSH/container cannot create
+# XCFramework's macOS framework symlinks. Keep only the real iPhone arm64 slice;
+# Xcode 26 otherwise rejects dangling DebugSymbolsPath for the macOS simulator slice.
+python3 - "${FOUND}/Info.plist" "${DEST}/Info.plist" <<'PYPLIST'
+import plistlib, sys
+src, dst = sys.argv[1:]
+with open(src, "rb") as f: info = plistlib.load(f)
+libs = [x for x in info.get("AvailableLibraries", []) if x.get("LibraryIdentifier") == "ios-arm64"]
+if len(libs) != 1: raise SystemExit("expected exactly the official ios-arm64 slice")
+libs[0].pop("DebugSymbolsPath", None)
+info["AvailableLibraries"] = libs
+with open(dst, "wb") as f: plistlib.dump(info, f, sort_keys=False)
+PYPLIST
 chmod -R u+w "${DEST}"
 
 verify_tree || fail "解压后的 xcframework 不完整"
