@@ -144,9 +144,9 @@ test('界面与入口：设置 → 配对文件 · 调试权限，可从文件 A
 
 test('JIT 检测是真实调用：mmap PROT_EXEC / entitlement / P_TRACED / 不绕过', () => {
   const jit = src('MinisKit/Pairing/JITLab.swift')
-  assert.match(jit, /import Security/m)
-  assert.match(jit, /SecTaskCreateFromSelf\(nil\)/)
-  assert.match(jit, /SecTaskCopyValueForEntitlement/)
+  assert.match(jit, /embedded\.mobileprovision/)
+  assert.match(jit, /profileEntitlements\(\)/)
+  
   assert.match(jit, /PROT_READ \| PROT_WRITE \| PROT_EXEC/)
   assert.match(jit, /info\.kp_proc\.p_flag & P_TRACED/)
   assert.match(jit, /dynamic-codesigning/)

@@ -1,6 +1,5 @@
 import Foundation
 import Darwin
-import Security
 
 // JIT 与增强权限的真实探测。
 // 这里不做任何绕过：只读取本进程真实拥有的 entitlement、可执行内存是否允许、
@@ -34,7 +33,7 @@ struct JITProbeResult {
         lines.append("处于调试器下：\(isDebugged ? "是（P_TRACED）" : "否")")
         lines.append("get-task-allow：\(hasGetTaskAllow ? "有" : "无") · dynamic-codesigning：\(hasDynamicCodesigning ? "有" : "无") · platform-application：\(hasPlatformApplication ? "有" : "无") · no-sandbox：\(hasNoSandbox ? "有" : "无")")
         if !entitlements.isEmpty {
-            lines.append("已读取 entitlement：")
+            lines.append("描述文件 Entitlements：")
             for e in entitlements { lines.append("  - \(e.key) = \(e.value)") }
         }
         lines.append("TrollStore：\(detectedTrollStore ? "检测到" : "未检测到") · 越狱环境：\(detectedJailbreak ? "检测到" : "未检测到")")
@@ -47,28 +46,21 @@ struct JITProbeResult {
 
 enum JITLab {
 
-    /// 读取本进程 entitlement（只读，不做修改）
-    static func interestingEntitlements() -> [(key: String, value: String)] {
-        let keys = [
-            "get-task-allow",
-            "dynamic-codesigning",
-            "platform-application",
-            "com.apple.private.security.no-sandbox",
-            "task_for_pid-allow",
-            "run-unsigned-code",
-            "application-identifier",
-            "team-identifier",
-            "com.apple.developer.kernel.extended-virtual-addressing",
-            "com.apple.developer.kernel.increased-memory-limit"
-        ]
-        guard let task = SecTaskCreateFromSelf(nil) else { return [] }
-        var out: [(String, String)] = []
-        for key in keys {
-            if let value = SecTaskCopyValueForEntitlement(task, key as CFString, nil) {
-                out.append((key, describe(value)))
-            }
+    /// 从 App 包内的 embedded.mobileprovision 读取描述文件里的 Entitlements（只读）。
+    /// 沙盒 App 没有公开 API 直接读自身代码签名权限，描述文件里的授权是最可靠的本地来源。
+    static func profileEntitlements() -> [(key: String, value: String)] {
+        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url) else { return [] }
+        guard let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8)),
+              start.lowerBound < end.lowerBound else { return [] }
+        let plistData = data.subdata(in: start.lowerBound..<end.upperBound)
+        guard let obj = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+              let ents = obj["Entitlements"] as? [String: Any] else { return [] }
+        return ents.keys.sorted().compactMap { key in
+            guard let v = ents[key] else { return nil }
+            return (key, describe(v))
         }
-        return out
     }
 
     private static func describe(_ value: CFTypeRef) -> String {
@@ -105,7 +97,7 @@ enum JITLab {
     }
 
     static func probe() -> JITProbeResult {
-        let ents = interestingEntitlements()
+        let ents = profileEntitlements()
         let getTaskAllow = ents.contains { $0.key == "get-task-allow" && $0.value == "true" }
         let dyn = ents.contains { $0.key == "dynamic-codesigning" && $0.value == "true" }
         let platform = ents.contains { $0.key == "platform-application" && $0.value == "true" }

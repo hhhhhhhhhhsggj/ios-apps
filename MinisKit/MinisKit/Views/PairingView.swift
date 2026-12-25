@@ -249,7 +249,7 @@ struct PairingView: View {
                     keyValue("环境", "TrollStore \(j.detectedTrollStore ? "检测到" : "未检测") · 越狱 \(j.detectedJailbreak ? "检测到" : "未检测")")
 
                     if !j.entitlements.isEmpty {
-                        DisclosureGroup("已读取的 entitlement（\(j.entitlements.count)）") {
+                        DisclosureGroup("描述文件 Entitlements（\(j.entitlements.count)）") {
                             VStack(alignment: .leading, spacing: 3) {
                                 ForEach(Array(j.entitlements.enumerated()), id: \.offset) { _, e in
                                     Text("\(e.key) = \(e.value)")
