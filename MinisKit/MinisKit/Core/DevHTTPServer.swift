@@ -929,7 +929,7 @@ final class DevHTTPServer {
                     self?.listenerDidWaitOnQueue(error)
                 case .failed(let error):
                     lifecycle?.markReleased()
-                    self?.handleUnexpectedListenerFailureOnQueue(error)
+                    self?.handleUnexpectedListenerFailureOnQueue(String(describing: error))
                 case .cancelled:
                     lifecycle?.markReleased()
                 default:

@@ -644,7 +644,7 @@ public final class GGUFEngine: ObservableObject {
             status = lumo_gguf_generate(
                 session,
                 base,
-                byteCount,
+                Int32(clamping: byteCount),
                 { context, bytes, length in
                     guard let context, length > 0 else { return }
                     let box = Unmanaged<GGUFStreamBox>.fromOpaque(UnsafeRawPointer(context)).takeUnretainedValue()

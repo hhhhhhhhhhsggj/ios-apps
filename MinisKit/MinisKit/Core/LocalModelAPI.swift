@@ -76,9 +76,9 @@ import UIKit
 
     nonisolated private static func bodyLength(_ data: Data) -> Int? {
         guard let s = String(data: data, encoding: .utf8), let r = s.range(of: "\r\n\r\n") else { return nil }
-        let headers = s[..<r.lowerBound]
-        let n = headers.split(separator: "\n").first(where: { $0.lowercased().hasPrefix("content-length:") }).flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
-        return data.distance(from: data.startIndex, to: r.upperBound.samePosition(in: data) ?? data.endIndex) + max(0, n)
+        let header = String(s[..<r.upperBound])
+        let n = header.split(separator: "\n").first(where: { $0.lowercased().hasPrefix("content-length:") }).flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
+        return header.lengthOfBytes(using: .utf8) + max(0, n)
     }
 
     private func handle(_ data: Data, connection: NWConnection) async {
