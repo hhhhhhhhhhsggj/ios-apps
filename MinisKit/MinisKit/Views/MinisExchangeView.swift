@@ -19,10 +19,15 @@ import UniformTypeIdentifiers
                 })).disabled(running)
                 if let folder {
                     LabeledContent("文件夹",value:folder.lastPathComponent)
-                    Button("更换文件夹") { picker=true }.disabled(running)
+                    Button("更换文件夹…",systemImage:"folder.badge.gearshape") { picker=true }.disabled(running)
+                    Text("若目录为空，先在系统“文件”中把文件复制到这里；选择文件夹不会自动把云端/其它 App 的私有内容导入。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button("打开文件夹…",systemImage:"folder") { picker=true }
+                        .buttonStyle(.borderedProminent).disabled(running)
+                    Text("点此打开 iOS 文件选择器，选择共享位置后，再手动授权并同步。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("在「文件」创建一个专用文件夹，挂载到 Minis，再在这里选择同一个文件夹。不需要配对文件，离开本页不保留授权。")
-                    .font(.footnote).foregroundStyle(.secondary)
             }
             Section("手动同步") {
                 Toggle("授权本次同步",isOn:$authorized)

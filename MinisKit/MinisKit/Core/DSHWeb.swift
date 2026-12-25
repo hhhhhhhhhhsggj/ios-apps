@@ -132,6 +132,15 @@ struct DSHWebLoadOutcome {
     }()
 }
 
+/// 写方法（POST / PUT）调用前的用户确认（每次调用一条，默认拒绝）。
+struct DSHWebWritePrompt: Identifiable, Equatable {
+    var id = UUID()
+    var pluginID: String
+    var method: String
+    var path: String
+    var source: String
+}
+
 /// 一次打开请求（也当作 SwiftUI fullScreenCover 的 item）。
 struct DSHWebRequest: Identifiable, Equatable {
     var id = UUID()
@@ -327,6 +336,435 @@ enum DSHWebRegistry {
     }
 }
 
+// MARK: - 受限兼容层：插件自己的 /plugins/<id>/ 与 /api/<id>/ 路由
+
+/// Lumo 没有 DSH 的 webServer（宿主 HTTP 服务）。真实市场插件（如 dsh-go-workbuddy）的页面会请求
+/// 自己的 /plugins/dsh-go-workbuddy/oauth 之类路由；这里给一层「受限兼容层」，绝不做任意代理：
+///   - 路由表只从插件静态输入来：package.json 的 dsh.webServer.routes / 静态入口里的 webServer.get(…)、
+///     以及用户在本机配置 Documents/dsh/config/<id>.json 里明确写的 web.routes；
+///   - 只允许当前已载入插件访问它自己的 /plugins/<自身 id>/ 与 /api/<自身 id>/，别的插件 id 一律 403；
+///   - 默认只读 GET / HEAD；POST / PUT 必须在配置里明确声明（allowWrite + 声明写路由），
+///     并在每次转发前由用户在界面上确认一次；
+///   - 转发只连本机回环（127.0.0.1 / localhost / ::1），10 秒超时，响应 ≤ 2MB，并发 ≤ 2，
+///     请求不带页面 Cookie / Authorization / API key，响应丢掉 Set-Cookie；
+///   - 没声明的路由 → 真实 JSON 404（code = ROUTE_NOT_DECLARED），页面拿到 status + body。
+struct DSHWebRoute: Hashable {
+    var method: String
+    var path: String
+    var write: Bool
+    var source: String
+}
+
+enum DSHWebRouteLimits {
+    static let maxResponseBytes = 2 * 1024 * 1024
+    static let maxConcurrent = 2
+    static let timeout: TimeInterval = 10
+    static let maxEntryScanBytes = 512 * 1024
+    static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1", "[::1]"]
+    static let readMethods: Set<String> = ["GET", "HEAD"]
+    static let writeMethods: Set<String> = ["POST", "PUT"]
+    static let allMethods: Set<String> = ["GET", "HEAD", "POST", "PUT"]
+}
+
+struct DSHWebRouteTable {
+    var pluginID: String = ""
+    var routes: [DSHWebRoute] = []
+    /// 本机回环 webServer 地址（如 http://127.0.0.1:PORT）；没有配置就只声明不转发。
+    var base: String = ""
+    /// 用户在本机配置里明确允许写方法（POST / PUT）。
+    var allowWrite: Bool = false
+    var notes: [String] = []
+
+    var summary: String {
+        if routes.isEmpty { return "静态清单里没有声明任何 /plugins/\(pluginID)/ 或 /api/\(pluginID)/ 路由" }
+        return routes.map { "\($0.method) \($0.path)" }.joined(separator: "、")
+    }
+}
+
+enum DSHWebRouteScanner {
+    static func normalized(_ raw: String) -> String? {
+        var p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty, p.hasPrefix("/") else { return nil }
+        if p.contains("..") || p.contains("\\") || p.contains("//") { return nil }
+        if p.split(separator: "/").count < 3 { return nil }
+        while p.count > 1 && p.hasSuffix("/") { p.removeLast() }
+        return p
+    }
+
+    /// 路由必须属于这个插件自己：/plugins/<id>/… 或 /api/<id>/…
+    static func owned(_ path: String, pluginID: String) -> Bool {
+        guard !pluginID.isEmpty else { return false }
+        return path.hasPrefix("/plugins/\(pluginID)/") || path.hasPrefix("/api/\(pluginID)/")
+    }
+
+    static func method(_ raw: Any?) -> String {
+        let m = ((raw as? String) ?? "GET").trimmingCharacters(in: .whitespaces).uppercased()
+        return DSHWebRouteLimits.allMethods.contains(m) ? m : ""
+    }
+
+    private static func accept(_ list: [Any], pluginID: String, source: String, into out: inout [DSHWebRoute]) {
+        for item in list {
+            var method = "GET"
+            var path = ""
+            var write = false
+            if let s = item as? String {
+                let parts = s.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1).map(String.init)
+                if parts.count == 2 { method = method(parts[0]); path = parts[1] } else { path = parts[0] }
+            } else if let d = item as? [String: Any] {
+                method = method(d["method"])
+                path = (d["path"] as? String) ?? ""
+                write = (d["write"] as? Bool) ?? false
+            } else { continue }
+            guard let clean = normalized(path), owned(clean, pluginID: pluginID) else { continue }
+            let m = DSHWebRouteLimits.allMethods.contains(method) ? method : ""
+            guard !m.isEmpty else { continue }
+            if DSHWebRouteLimits.writeMethods.contains(m) { write = true }
+            if out.contains(where: { $0.method == m && $0.path == clean }) { continue }
+            out.append(DSHWebRoute(method: m, path: clean, write: write, source: source))
+        }
+    }
+
+    /// package.json 里的静态声明：dsh.webServer.routes / dsh.web.routes / dsh.routes（字符串或对象数组）。
+    static func manifestRoutes(pkg: [String: Any], pluginID: String) -> [DSHWebRoute] {
+        var out: [DSHWebRoute] = []
+        let dsh = pkg["dsh"] as? [String: Any]
+        let webServer = dsh?["webServer"] as? [String: Any]
+        if let list = webServer?["routes"] as? [Any] { accept(list, pluginID: pluginID, source: "package.json dsh.webServer.routes", into: &out) }
+        let web = dsh?["web"] as? [String: Any]
+        if let list = web?["routes"] as? [Any] { accept(list, pluginID: pluginID, source: "package.json dsh.web.routes", into: &out) }
+        if let list = dsh?["routes"] as? [Any] { accept(list, pluginID: pluginID, source: "package.json dsh.routes", into: &out) }
+        return out
+    }
+
+    static func manifestBase(pkg: [String: Any]) -> String {
+        let dsh = pkg["dsh"] as? [String: Any]
+        let webServer = dsh?["webServer"] as? [String: Any]
+        return (webServer?["base"] as? String) ?? (dsh?["webBase"] as? String) ?? ""
+    }
+
+    /// 静态入口里真实出现的 webServer.get('/plugins/<id>/…') / post / put 声明。
+    /// 只读包内入口文件（≤512KB 文本），不执行任何代码。
+    static func entryRoutes(fileURL: URL, pluginID: String) -> [DSHWebRoute] {
+        guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true, let size = values.fileSize,
+              size > 0, size <= DSHWebRouteLimits.maxEntryScanBytes,
+              let data = try? Data(contentsOf: fileURL),
+              let text = String(data: data, encoding: .utf8) else { return [] }
+        let pattern = #"webServer\s*\.\s*(get|post|put|head)\s*\(\s*['"]([^'"]+)['"]"#
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let ns = text as NSString
+        var out: [DSHWebRoute] = []
+        for m in re.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length)) {
+            guard m.numberOfRanges >= 3 else { continue }
+            let verb = ns.substring(with: m.range(at: 1)).uppercased()
+            let raw = ns.substring(with: m.range(at: 2))
+            guard let clean = normalized(raw), owned(clean, pluginID: pluginID) else { continue }
+            if out.contains(where: { $0.method == verb && $0.path == clean }) { continue }
+            out.append(DSHWebRoute(method: verb, path: clean, write: DSHWebRouteLimits.writeMethods.contains(verb),
+                                   source: "入口 webServer.\(verb.lowercased()) 声明"))
+        }
+        return out
+    }
+
+    /// 本机配置（Documents/dsh/config/<id>.json）里用户明确写的 web 段。
+    static func configured(pluginID: String) -> (routes: [Any], base: String, allowWrite: Bool) {
+        let safe = pluginID.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        let url = DSHConfigStore.root.appendingPathComponent(safe + ".json")
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let web = obj["web"] as? [String: Any] else { return ([], "", false) }
+        return ((web["routes"] as? [Any]) ?? [], (web["base"] as? String) ?? "", (web["allowWrite"] as? Bool) ?? false)
+    }
+
+    /// 汇总一个已启用插件的受限路由表。
+    static func table(for plugin: DSHWebPlugin) -> DSHWebRouteTable {
+        var routes: [DSHWebRoute] = []
+        var notes: [String] = []
+        var base = ""
+        let pkgRoot = URL(fileURLWithPath: plugin.dirPath)
+        if let data = try? Data(contentsOf: pkgRoot.appendingPathComponent("package.json")),
+           let pkg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            routes += manifestRoutes(pkg: pkg, pluginID: plugin.id)
+            base = manifestBase(pkg: pkg)
+        }
+        if plugin.entryExists {
+            routes += entryRoutes(fileURL: URL(fileURLWithPath: plugin.entryPath), pluginID: plugin.id)
+        }
+        let cfg = configured(pluginID: plugin.id)
+        if !cfg.routes.isEmpty { accept(cfg.routes, pluginID: plugin.id, source: "本机配置 web.routes", into: &routes) }
+        if !cfg.base.isEmpty { base = cfg.base }
+        if !base.isEmpty, !DSHWebRouteLimits.loopbackHosts.contains(DSHWebRouteGate.host(base).lowercased()) {
+            notes.append("配置的 webServer 地址 \(base) 不是本机回环，兼容层不会转发")
+            base = ""
+        }
+        if cfg.allowWrite {
+            let hasWrite = routes.contains { $0.write }
+            if hasWrite {
+                notes.append("本机配置允许写方法：POST / PUT 每次调用前都要用户在界面上确认一次")
+            } else {
+                notes.append("本机配置开了 allowWrite，但静态清单里没有任何写路由声明，写方法仍然不会被放行")
+            }
+        }
+        if routes.isEmpty {
+            notes.append("没有在静态清单里找到这个插件的 /plugins/\(plugin.id)/ 或 /api/\(plugin.id)/ 路由；页面请求这些地址会拿到真实的 JSON 404（ROUTE_NOT_DECLARED），不会被代理")
+        }
+        return DSHWebRouteTable(pluginID: plugin.id, routes: routes, base: base,
+                                allowWrite: cfg.allowWrite && routes.contains { $0.write }, notes: notes)
+    }
+}
+
+/// 判定结果（Swift 侧和 runtime.js 的 resolveRoute 同一套规则）。
+struct DSHWebRouteDecision {
+    var allowed: Bool
+    var status: Int
+    var code: String
+    var message: String
+    var method: String
+    var path: String
+    var target: String
+    var extra: [String: Any] = [:]
+
+    static func deny(_ status: Int, _ code: String, _ message: String, method: String = "", path: String = "", extra: [String: Any] = [:]) -> DSHWebRouteDecision {
+        DSHWebRouteDecision(allowed: false, status: status, code: code, message: message, method: method, path: path, target: "", extra: extra)
+    }
+}
+
+enum DSHWebRouteGate {
+    static func host(_ base: String) -> String {
+        guard let u = URL(string: base), let h = u.host else { return "" }
+        return h
+    }
+
+    static func isLoopback(_ base: String) -> Bool {
+        guard let u = URL(string: base), let scheme = u.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", let h = u.host?.lowercased() else { return false }
+        return DSHWebRouteLimits.loopbackHosts.contains(h)
+    }
+
+    /// 拆路径：返回 (kind, owner, path, bad, query)。
+    static func parse(_ raw: String) -> (kind: String, owner: String, path: String, bad: Bool, query: String) {
+        let noHash = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+        var path = noHash
+        var query = ""
+        if let q = noHash.firstIndex(of: "?") {
+            path = String(noHash[noHash.startIndex..<q])
+            query = String(noHash[q...])
+        }
+        if let schemeRange = path.range(of: "://") {
+            let after = String(path[schemeRange.upperBound...])
+            path = after.firstIndex(of: "/").map { String(after[$0...]) } ?? "/"
+        }
+        if !path.hasPrefix("/") { path = "/" + path }
+        let decoded = path.removingPercentEncoding ?? ""
+        let lowered = path.lowercased()
+        if decoded.contains("..") || decoded.contains("\\") || decoded.contains("\0") || decoded.contains("//")
+            || lowered.contains("%2e") || lowered.contains("%2f") {
+            return ("", "", path, true, query)
+        }
+        let segs = decoded.split(separator: "/").map(String.init)
+        guard let head = segs.first, head == "plugins" || head == "api" else { return ("", "", path, false, query) }
+        guard segs.count >= 2 else { return (head, "", path, true, query) }
+        return (head, segs[1], "/" + segs.joined(separator: "/"), false, query)
+    }
+
+    static let pluginPathPrefixes = ["/plugins/", "/api/"]
+
+    static func looksLikePluginRoute(_ path: String) -> Bool {
+        pluginPathPrefixes.contains { path.hasPrefix($0) }
+    }
+
+    /// 核心判定：只有「当前插件自己的路径 + 静态声明的路由 + 允许的方法」才放行。
+    static func decide(method rawMethod: String, path rawPath: String, table: DSHWebRouteTable, writeConfirmed: Bool) -> DSHWebRouteDecision {
+        let method = rawMethod.uppercased()
+        let parsed = parse(rawPath)
+        let target = parsed.path.isEmpty ? rawPath : parsed.path + parsed.query
+        if parsed.bad {
+            return .deny(400, "BAD_PATH", "路由路径不合法（含 .. / // / 编码穿越）：\(String(rawPath.prefix(160)))", method: method, path: parsed.path)
+        }
+        if parsed.kind.isEmpty {
+            return .deny(404, "NOT_PLUGIN_ROUTE", "这不是插件路由：\(parsed.path)。Lumo 网页端只处理已启用插件自己的 /plugins/<id>/ 与 /api/<id>/ 路由。", method: method, path: parsed.path)
+        }
+        if table.pluginID.isEmpty {
+            return .deny(404, "NO_PLUGIN_LOADED", "当前网页端还没有载入任何插件，没有路由表：\(target)", method: method, path: parsed.path)
+        }
+        if parsed.owner != table.pluginID {
+            return .deny(403, "FORBIDDEN_PLUGIN", "已载入的插件 \(table.pluginID) 不能访问插件 \(parsed.owner) 的路由（\(target)）。每个插件只能访问它自己的 /plugins/\(table.pluginID)/ 与 /api/\(table.pluginID)/。", method: method, path: parsed.path)
+        }
+        if !DSHWebRouteLimits.allMethods.contains(method) {
+            return .deny(405, "METHOD_NOT_ALLOWED", "兼容层只支持 GET / HEAD（默认只读）；\(method) 不在允许的方法里：\(target)", method: method, path: parsed.path, extra: ["allow": "GET, HEAD"])
+        }
+        var hit = table.routes.first { $0.method == method && matches($0.path, parsed.path) }
+        if hit == nil && method == "HEAD" {
+            hit = table.routes.first { $0.method == "GET" && matches($0.path, parsed.path) }
+        }
+        guard let route = hit else {
+            var hint = "插件 \(table.pluginID) 没有在静态清单（package.json 的 dsh.webServer.routes / 入口里用 webServer.\(method.lowercased()) 声明的路由 / 本机配置）里声明 \(method) \(parsed.path)。Lumo 没有 DSH 的 webServer 宿主服务，也不会代理任意 URL，所以这条路由真实不存在。"
+            if DSHWebRouteLimits.writeMethods.contains(method) {
+                hint += " 写方法（POST / PUT）还必须在配置里明确声明并在调用前由用户确认。"
+            }
+            return .deny(404, "ROUTE_NOT_DECLARED", hint, method: method, path: parsed.path,
+                         extra: ["declared": table.routes.count, "declaredRoutes": table.routes.map { "\($0.method) \($0.path)" }])
+        }
+        if route.write || DSHWebRouteLimits.writeMethods.contains(method) {
+            if !table.allowWrite {
+                return .deny(403, "WRITE_NOT_ENABLED", "\(method) \(parsed.path) 是写方法：兼容层默认只读，必须在插件本机配置里明确声明允许写（web.allowWrite + web.routes），并且每次调用前由用户确认。", method: method, path: parsed.path)
+            }
+            if !writeConfirmed {
+                return .deny(403, "WRITE_NEEDS_CONFIRMATION", "\(method) \(parsed.path) 需要用户确认后才能发送；这一次没有确认，所以没有转发。", method: method, path: parsed.path)
+            }
+        }
+        guard !table.base.isEmpty else {
+            return .deny(503, "WEB_SERVER_UNCONFIGURED", "路由 \(method) \(parsed.path) 已在静态清单里声明，但没有配置本机回环 webServer 地址（如 http://127.0.0.1:PORT）。Lumo 不会去外部地址找它。", method: method, path: parsed.path)
+        }
+        guard isLoopback(table.base) else {
+            return .deny(403, "NON_LOOPBACK_BASE", "配置的 webServer 地址不是本机回环（127.0.0.1 / localhost / ::1），兼容层拒绝转发：\(table.base)", method: method, path: parsed.path)
+        }
+        guard let url = URL(string: table.base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + parsed.path + parsed.query) else {
+            return .deny(400, "BAD_URL", "拼出的本机转发地址不合法：\(table.base)\(parsed.path)", method: method, path: parsed.path)
+        }
+        return DSHWebRouteDecision(allowed: true, status: 200, code: "OK", message: "", method: method, path: parsed.path, target: url.absoluteString)
+    }
+
+    static func matches(_ pattern: String, _ path: String) -> Bool {
+        if pattern == path { return true }
+        if pattern.hasSuffix("/*") {
+            let head = String(pattern.dropLast())
+            return path.hasPrefix(head)
+        }
+        return false
+    }
+
+    static func jsonBody(_ d: DSHWebRouteDecision) -> Data {
+        var payload: [String: Any] = ["ok": false, "code": d.code, "error": d.message]
+        for (k, v) in d.extra { payload[k] = v }
+        return (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data("{\"ok\":false}".utf8)
+    }
+}
+
+/// 转发到本机回环 webServer 的受限代理：10 秒超时、响应 ≤ 2MB、并发 ≤ 2、绝不转发 Cookie / API key。
+actor DSHWebRouteProxy {
+    static let shared = DSHWebRouteProxy()
+    private var inFlight = 0
+
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.timeoutIntervalForRequest = DSHWebRouteLimits.timeout
+        cfg.timeoutIntervalForResource = DSHWebRouteLimits.timeout
+        return URLSession(configuration: cfg)
+    }()
+
+    private func acquire() async {
+        while inFlight >= DSHWebRouteLimits.maxConcurrent {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        inFlight += 1
+    }
+
+    private func release() { inFlight = max(0, inFlight - 1) }
+
+    func forward(method: String, url: String, body: Data?) async -> DSHWebRouteFetch {
+        guard let target = URL(string: url) else {
+            return .failure(400, "BAD_URL", "转发地址不合法：\(String(url.prefix(160)))")
+        }
+        await acquire()
+        defer { release() }
+        var req = URLRequest(url: target)
+        req.httpMethod = method
+        req.timeoutInterval = DSHWebRouteLimits.timeout
+        // 只带最小安全头：绝不带页面 Cookie / Authorization / API key
+        req.setValue("application/json, text/plain; */*", forHTTPHeaderField: "Accept")
+        if let body = body, !body.isEmpty {
+            req.httpBody = body
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        }
+        req.httpShouldHandleCookies = false
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                return .failure(502, "WEB_SERVER_BAD_RESPONSE", "本机 webServer 回的不是 HTTP 响应")
+            }
+            if data.count > DSHWebRouteLimits.maxResponseBytes {
+                return .failure(502, "RESPONSE_TOO_LARGE", "本机 webServer 响应 \(data.count) 字节，超过 \(DSHWebRouteLimits.maxResponseBytes) 字节上限，已拒绝")
+            }
+            let mime = http.value(forHTTPHeaderField: "Content-Type") ?? "application/json; charset=utf-8"
+            return DSHWebRouteFetch.success(status: http.statusCode, mime: mime, body: data)
+        } catch let error as URLError where error.code == .timedOut {
+            return .failure(504, "WEB_SERVER_TIMEOUT", "本机 webServer \(Int(DSHWebRouteLimits.timeout)) 秒内没有响应：\(method) \(url)")
+        } catch {
+            return .failure(502, "WEB_SERVER_UNREACHABLE", "没能连上本机 webServer：\(error.localizedDescription)。Lumo 没有 DSH 的 webServer 宿主服务，不会去外部地址找它。")
+        }
+    }
+}
+
+struct DSHWebRouteFetch {
+    var ok: Bool
+    var status: Int
+    var mime: String
+    var body: Data
+    var code: String
+    var message: String
+
+    static func success(status: Int, mime: String, body: Data) -> DSHWebRouteFetch {
+        DSHWebRouteFetch(ok: true, status: status, mime: mime, body: body, code: "", message: "")
+    }
+
+    static func failure(_ status: Int, _ code: String, _ message: String) -> DSHWebRouteFetch {
+        let payload: [String: Any] = ["ok": false, "code": code, "error": message]
+        let body = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
+        return DSHWebRouteFetch(ok: false, status: status, mime: "application/json; charset=utf-8", body: body, code: code, message: message)
+    }
+
+    var isJSON: Bool { mime.lowercased().contains("json") }
+}
+
+/// 网页端请求插件路由时的统一入口：用当前已载入插件的路由表判定 → 必要时请求用户确认 → 转发或回真实 JSON。
+@MainActor
+final class DSHWebRouteCompat {
+    static let shared = DSHWebRouteCompat()
+
+    private(set) var table = DSHWebRouteTable()
+    /// 由 DSHWebBridge 装上：写方法转发前弹一次用户确认。没装就等于拒绝。
+    var confirmWrite: ((DSHWebRoute, String) async -> Bool)?
+    /// 最近一次判定（界面/工具读真实状态用）。
+    private(set) var lastDecision: DSHWebRouteDecision?
+    private(set) var requestCount = 0
+    /// 判定变化时通知桥（让界面刷新、日志里有真实记录）。
+    var onDecision: ((DSHWebRouteDecision) -> Void)?
+
+    func setTable(_ t: DSHWebRouteTable) {
+        table = t
+        lastDecision = nil
+    }
+
+    func handle(method rawMethod: String, path rawPath: String, body: Data?) async -> DSHWebRouteFetch {
+        requestCount += 1
+        let method = rawMethod.uppercased()
+        var decision = DSHWebRouteGate.decide(method: method, path: rawPath, table: table, writeConfirmed: false)
+        if !decision.allowed && decision.code == "WRITE_NEEDS_CONFIRMATION" {
+            // 配置里明确声明了写路由：先问用户，这一次只对这一个 method + path 生效。
+            let route = DSHWebRoute(method: method, path: decision.path, write: true, source: "本机配置")
+            let allow = await confirmWrite?(route, table.pluginID) ?? false
+            if allow {
+                decision = DSHWebRouteGate.decide(method: method, path: rawPath, table: table, writeConfirmed: true)
+            } else {
+                decision = .deny(403, "WRITE_DENIED_BY_USER", "用户拒绝了这次 \(method) \(decision.path) 请求，没有转发。", method: method, path: decision.path)
+            }
+        }
+        lastDecision = decision
+        onDecision?(decision)
+        guard decision.allowed else {
+            return DSHWebRouteFetch(ok: false, status: decision.status, mime: "application/json; charset=utf-8",
+                                    body: DSHWebRouteGate.jsonBody(decision), code: decision.code, message: decision.message)
+        }
+        return await DSHWebRouteProxy.shared.forward(method: method, url: decision.target, body: body)
+    }
+}
+
 // MARK: - 运行时资源 scheme
 
 /// 只服务 App 包里的 Resources/plugin-runtime 白名单文件（lumo-plugin-page://app/…）。
@@ -359,14 +797,24 @@ final class DSHWebRuntimeScheme: NSObject, WKURLSchemeHandler {
         }
 
         guard let mime = Self.files[name] else {
-            // 插件（或它的依赖插件）想 fetch 自己的 /plugins/… 或 /api/… 路由。
-            // Lumo 没有 DSH 的 webServer 宿主服务，这些路由一律真实地不存在：
-            // 明确回 404 + 说清原因的 JSON。回 404 是有意的——真实市场插件把「依赖插件路由 404」
-            // 当作「那个插件没装」来降级显示，回 501 反而会被当成故障。
+            // 插件（或依赖插件）请求自己的 /plugins/<id>/ 或 /api/<id>/ 路由：交给受限兼容层。
+            // 只按「当前已载入插件自己的静态路由表」判定：未声明 → 真实 JSON 404，越权 → JSON 403，
+            // 写方法 → 配置声明 + 用户确认后才转发到本机回环；绝不是任意代理。
+            let rawPath = url.path.isEmpty ? "/" + name : url.path
+            if DSHWebRouteGate.looksLikePluginRoute(rawPath) || DSHWebRouteGate.looksLikePluginRoute("/" + name) {
+                let method = (task.request.httpMethod ?? "GET").uppercased()
+                let body = task.request.httpBody
+                Task { @MainActor in
+                    let fetch = await DSHWebRouteCompat.shared.handle(method: method, path: rawPath.isEmpty ? "/" + name : rawPath, body: body)
+                    self.respond(task, url: url, status: fetch.status, mime: fetch.mime, body: fetch.body)
+                }
+                return
+            }
+            // 其它未知路径：真实 404 + 说清原因的 JSON。
             let payload: [String: Any] = [
                 "ok": false,
                 "code": "NO_WEB_SERVER",
-                "error": "Lumo 没有 DSH 的 webServer 服务，没有这条宿主路由：\(url.path)。需要宿主 HTTP 路由的插件功能（包括依赖插件提供的 /plugins/… /api/… 接口）在这里不可用。"
+                "error": "Lumo 没有 DSH 的 webServer 服务，也没有这条资源：\(url.path)。插件自己的路由只有 /plugins/<id>/ 与 /api/<id>/ 会走受限兼容层，其它地址不代理。"
             ]
             let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
             respond(task, url: url, status: 404, mime: "application/json; charset=utf-8", body: body)
@@ -433,7 +881,8 @@ private final class DSHWebScriptHandler: NSObject, WKScriptMessageHandler {
 /// 边界（不伪造能力）：
 ///   - 只打开 Documents/dsh/plugins 里已安装、没被关闭、带 web 入口的插件（不依赖宿主是否启动）；
 ///   - 客户端服务提供 slots / sidebarRight / sidebarRightTabs / locale / layout 五个，别的按 Cordis 语义报错；
-///   - 只提供浏览器半侧：没有 DSH 的 webServer，插件自己的 /plugins/… /api/… 路由一律 404（插件会显示成「未安装 / 读不到」）；
+///   - 只提供浏览器半侧：没有 DSH 的 webServer；插件自己的 /plugins/<id>/ 与 /api/<id>/ 路由走受限兼容层
+///     （只认静态清单里声明过的路由、只连本机回环、默认只读；没声明的路由回真实 JSON 404 ROUTE_NOT_DECLARED）；
 ///   - 模型只能传插件 ID / 视图 ID，永远不能传 JS 代码；也没有任何「执行脚本」的工具；
 ///   - 页面只加载本地 Resources/plugin-runtime，不拉任何远程脚本；
 ///   - 插件的 localStorage 走持久化 websiteDataStore：偏好、历史等在本机重启后仍在。
@@ -503,6 +952,49 @@ final class DSHWebBridge: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        // 写方法（POST / PUT）在真正转发前，由这里弹一次用户确认；没有确认就是拒绝。
+        DSHWebRouteCompat.shared.confirmWrite = { [weak self] route, pluginID in
+            guard let self else { return false }
+            return await self.requestWriteConfirmation(route: route, pluginID: pluginID)
+        }
+        DSHWebRouteCompat.shared.onDecision = { [weak self] d in
+            guard let self else { return }
+            if d.allowed {
+                self.append("[路由] \(d.method) \(d.path) → 已放行（只转发到本机回环）")
+            } else {
+                self.append("[路由] \(d.method) \(d.path) → 拒绝 \(d.status) \(d.code)：\(String(d.message.prefix(120)))")
+            }
+        }
+    }
+
+    // MARK: 写方法确认（每次调用一次，默认拒绝）
+
+    @Published var writePrompt: DSHWebWritePrompt?
+    private var writeContinuation: CheckedContinuation<Bool, Never>?
+
+    func requestWriteConfirmation(route: DSHWebRoute, pluginID: String) async -> Bool {
+        append("[\(pluginID)] 请求写方法 \(route.method) \(route.path)，等待用户确认")
+        writePrompt = DSHWebWritePrompt(pluginID: pluginID, method: route.method, path: route.path, source: route.source)
+        let timer = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.answerWrite(false)
+        }
+        let allowed = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            if writeContinuation != nil { answerWrite(false) }
+            writeContinuation = c
+        }
+        timer.cancel()
+        append("[\(pluginID)] \(route.method) \(route.path) 用户\(allowed ? "允许" : "拒绝")")
+        return allowed
+    }
+
+    /// 用户点「允许 / 拒绝」。没有等待中的确认时忽略。
+    func answerWrite(_ allow: Bool) {
+        writePrompt = nil
+        guard let c = writeContinuation else { return }
+        writeContinuation = nil
+        c.resume(returning: allow)
     }
 
     // MARK: WebView
@@ -746,13 +1238,22 @@ final class DSHWebBridge: NSObject, ObservableObject {
           return JSON.stringify({ token: token, kind: 'throw', json: '', error: msg, stack: stack });
         }
         """
+        // 受限路由兼容层：路由表只来自这个插件的静态清单 / 本机配置，每次载入都重设（绝不留上一个插件的路由）。
+        let routeTable = DSHWebRouteScanner.table(for: plugin)
+        DSHWebRouteCompat.shared.setTable(routeTable)
+        if !routeTable.notes.isEmpty { routeTable.notes.forEach { append("[\(plugin.id)] 路由：\($0)") } }
         let args: [String: Any] = [
             "id": plugin.id,
             "title": plugin.displayName,
             "entry": plugin.clientEntry,
             "source": src.code,
             "view": req.viewID ?? "",
-            "token": token
+            "token": token,
+            "routes": routeTable.routes.map { "\($0.method) \($0.path)" },
+            // 写方法：JS 侧 confirmed 由宿主接管（Swift 代理在真正转发前逐次弹用户确认）
+            "allowWrite": routeTable.allowWrite,
+            "confirmed": routeTable.allowWrite,
+            "base": routeTable.base
         ]
         let result = await callJS(web, body: body, args: args, timeout: 20)
         guard request?.id == req.id, activeTicket == token else { return }
@@ -1128,7 +1629,7 @@ final class DSHWebBridge: NSObject, ObservableObject {
     }
 
     /// Lumo 网页端真实提供/不提供的客户端能力（给模型看的固定说明，不随插件变）。
-    static let capabilityNote = "Lumo 的网页端提供客户端服务：slots / sidebarRight / sidebarRightTabs / locale / layout；没有 DSH 的 webServer（插件自己的 /plugins/… /api/… 宿主路由不可用），也没有对话/会话宿主。"
+    static let capabilityNote = "Lumo 的网页端提供客户端服务：slots / sidebarRight / sidebarRightTabs / locale / layout；没有 DSH 的 webServer（只有受限兼容层：每个已启用插件只能访问它自己在静态清单里声明的 /plugins/<id>/ 与 /api/<id>/ 路由，默认只读 GET/HEAD、只连本机回环、10 秒超时、响应 ≤2MB、并发 ≤2、不转发 Cookie/API key；POST/PUT 需配置明确声明且每次用户确认；没声明的路由回真实 JSON 404 ROUTE_NOT_DECLARED），也没有对话/会话宿主。"
 
     private func listText() -> String {
         let plugins = DSHWebRegistry.installed()
@@ -1202,7 +1703,11 @@ final class DSHWebBridge: NSObject, ObservableObject {
                          "网页入口：\(p.clientEntry)（\(p.entryExists ? "存在" : "文件缺失")），平台 \(p.clientPlatform)",
                          "网页端：独立于宿主半侧，可直接用 dsh_web_open 打开",
                          "宿主/工具半侧：\(p.hostLabel)" + (p.hostReason.isEmpty ? "" : " — \(p.hostReason)"),
+                         "受限路由表：" + DSHWebRouteScanner.table(for: p).summary,
                          "边界：" + Self.capabilityNote]
+            if DSHWebRouteCompat.shared.table.pluginID == p.id, let d = DSHWebRouteCompat.shared.lastDecision {
+                lines.append("最近一次插件路由请求：\(d.method) \(d.path) → " + (d.allowed ? "已放行（转发到本机回环）" : "拒绝 \(d.status) \(d.code)"))
+            }
             if let o = outcomes[p.id] {
                 lines.append(contentsOf: o.detailLines)
             } else {

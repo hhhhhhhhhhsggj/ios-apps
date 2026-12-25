@@ -87,6 +87,333 @@
    * 创建宿主。env：{ React, ReactDOM, primitives, stage, doc, post, log, global }
    * 纯逻辑（inject 判定、注册收集、视图映射）不依赖 DOM，便于在 Node 测试里跑。
    */
+  // MARK: - 受限兼容层：插件自己的 /plugins/<id>/ 与 /api/<id>/ 路由
+
+  /* Lumo 没有 DSH 的 webServer（宿主 HTTP 服务）。真实插件（如 dsh-go-workbuddy）的页面会
+   * 请求自己的 /plugins/dsh-go-workbuddy/oauth 之类路由；在真实 DSH 里由 webServer 提供。
+   * 这里提供一层「受限兼容层」，绝不做任意代理：
+   *   - 路由表只来自插件静态输入（Swift 侧扫描 package.json / 静态入口 / 本机配置后传进来）；
+   *   - 只允许当前已载入插件访问它自己的 /plugins/<自身 id>/ 与 /api/<自身 id>/；别的插件 id 一律 403；
+   *   - 只读 GET / HEAD 默认放行（命中静态声明的路由时）；POST / PUT 必须配置里明确声明并且用户已确认，
+   *     否则返回明确的 JSON 拒绝（405 / 403），不静默吞掉；
+   *   - 未声明的路由 → 真实 JSON 404（code=ROUTE_NOT_DECLARED），带说明，页面能拿到 status 与 body，
+   *     而不是空回调 / 未定义；
+   *   - 真转发由 Swift 侧做（只连本机回环、10 秒超时、响应 ≤ 2MB、并发 ≤ 2、不转发 Cookie / API key）。
+   */
+  var ROUTE_READ_METHODS = ['GET', 'HEAD']
+  var ROUTE_WRITE_METHODS = ['POST', 'PUT']
+  var ROUTE_ALL_METHODS = ['GET', 'HEAD', 'POST', 'PUT']
+  var ROUTE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+  var ROUTE_MAX_CONCURRENCY = 2
+  var ROUTE_TIMEOUT_MS = 10000
+  var ROUTE_LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1', '[::1]']
+
+  function routeMethod(m) { return String(m || 'GET').trim().toUpperCase() }
+
+  /** 拆出插件路由；返回 {kind:'plugins'|'api'|'none', owner, path, query, bad} */
+  function parsePluginPath(input) {
+    var raw = String(input === undefined || input === null ? '' : input).trim()
+    // 去掉 scheme://host（页面里相对地址 / 绝对地址都可能出现），以及 ?query / #hash
+    var noHash = raw.split('#')[0]
+    var qAt = noHash.indexOf('?')
+    var query = qAt >= 0 ? noHash.slice(qAt) : ''
+    var path = qAt >= 0 ? noHash.slice(0, qAt) : noHash
+    var schemeAt = path.indexOf('://')
+    if (schemeAt >= 0) {
+      var afterScheme = path.slice(schemeAt + 3)
+      var slash = afterScheme.indexOf('/')
+      path = slash >= 0 ? afterScheme.slice(slash) : '/'
+    }
+    if (!path) path = '/'
+    if (path.charAt(0) !== '/') path = '/' + path
+
+    var out = { kind: 'none', owner: '', path: path, query: query, bad: false }
+    // 路径穿越 / 编码穿越 / 双斜杠 / 反斜杠 / NUL：一律判坏，不做任何归一化后放行
+    var decoded = path
+    try { decoded = decodeURIComponent(path) } catch (e) { out.bad = true; return out }
+    if (decoded.indexOf('..') >= 0 || decoded.indexOf('\\') >= 0 || decoded.indexOf('\0') >= 0 ||
+        decoded.indexOf('//') >= 0 || /%2e/i.test(path) || /%2f/i.test(path)) {
+      out.bad = true
+      return out
+    }
+    var segs = decoded.split('/').filter(function (s) { return s !== '' })
+    if (!segs.length) return out
+    var head = segs[0]
+    if (head !== 'plugins' && head !== 'api') return out
+    if (segs.length < 2) { out.kind = head; out.bad = true; return out }
+    out.kind = head
+    out.owner = segs[1]
+    out.path = '/' + segs.join('/')
+    return out
+  }
+
+  /** 静态路由表归一化：条目可以是 'GET /plugins/x/oauth' 字符串，或 {method, path, write}。 */
+  function normalizeRoutes(routes) {
+    var out = []
+    if (!Array.isArray(routes)) return out
+    routes.forEach(function (item) {
+      var method = 'GET'
+      var path = ''
+      var write = false
+      if (typeof item === 'string') {
+        var text = item.trim()
+        var sp = text.indexOf(' ')
+        if (sp > 0) { method = routeMethod(text.slice(0, sp)); path = text.slice(sp + 1).trim() }
+        else { path = text }
+      } else if (item && typeof item === 'object') {
+        method = routeMethod(item.method || 'GET')
+        path = String(item.path || '').trim()
+        write = item.write === true
+      }
+      if (ROUTE_ALL_METHODS.indexOf(method) < 0) return
+      if (!path || path.charAt(0) !== '/') return
+      if (path.indexOf('..') >= 0 || path.indexOf('\\') >= 0) return
+      if (ROUTE_WRITE_METHODS.indexOf(method) >= 0) write = true
+      var dup = out.some(function (r) { return r.method === method && r.path === path })
+      if (dup) return
+      out.push({ method: method, path: path, write: write })
+    })
+    return out
+  }
+
+  function routeMatches(pattern, path) {
+    if (pattern === path) return true
+    if (pattern.slice(-2) === '/*') return path.indexOf(pattern.slice(0, -1)) === 0
+    return false
+  }
+
+  function routeJSON(status, code, message, extra) {
+    var payload = { ok: false, code: code, error: message }
+    if (extra) Object.keys(extra).forEach(function (k) { payload[k] = extra[k] })
+    return { allowed: false, status: status, code: code, headers: { 'Content-Type': 'application/json; charset=utf-8' }, json: payload, body: JSON.stringify(payload) }
+  }
+
+  /** 把「未放行」的判定变成真实的 JSON 响应（status + body 都有，页面不会拿到空回调）。 */
+  function syntheticResponse(result) {
+    if (result && result.allowed) {
+      var okPayload = { ok: false, code: 'NO_TRANSPORT', error: '这条路由已放行，但当前环境没有可用的本机传输（只能由 Swift 宿主转发到本机回环）。' }
+      return { status: 502, headers: { 'Content-Type': 'application/json; charset=utf-8' }, json: okPayload, body: JSON.stringify(okPayload) }
+    }
+    return {
+      status: result.status,
+      headers: result.headers || { 'Content-Type': 'application/json; charset=utf-8' },
+      json: result.json,
+      body: result.body
+    }
+  }
+
+  /**
+   * 核心判定。request = {url, method}；table = {pluginID, routes, allowWrite, confirmed, base}。
+   * 返回 {allowed:true, dispatch:{...}} 或 {allowed:false, status, headers, json, body, code}。
+   */
+  function resolveRoute(request, table) {
+    request = request || {}
+    table = table || {}
+    var method = routeMethod(request.method)
+    var pluginID = String(table.pluginID || '')
+    var parsed = parsePluginPath(request.url || request.path || '')
+    var target = parsed.path + (parsed.query || '')
+
+    if (parsed.bad) {
+      return routeJSON(400, 'BAD_PATH', '路由路径不合法（含 .. / // / 编码穿越）：' + String(request.url || '').slice(0, 160), { plugin: pluginID })
+    }
+    if (parsed.kind === 'none') {
+      return routeJSON(404, 'NOT_PLUGIN_ROUTE', '这不是插件路由：' + parsed.path + '。Lumo 网页端只处理已启用插件自己的 /plugins/<id>/ 与 /api/<id>/ 路由。', { plugin: pluginID, path: parsed.path })
+    }
+    if (!pluginID) {
+      return routeJSON(404, 'NO_PLUGIN_LOADED', '当前网页端还没有载入任何插件，没有路由表：' + target, { path: parsed.path })
+    }
+    if (parsed.owner !== pluginID) {
+      return routeJSON(403, 'FORBIDDEN_PLUGIN', '已载入的插件 ' + pluginID + ' 不能访问插件 ' + parsed.owner + ' 的路由（' + target + '）。每个插件只能访问它自己的 /plugins/' + pluginID + '/ 与 /api/' + pluginID + '/。', { plugin: pluginID, owner: parsed.owner, path: parsed.path })
+    }
+    if (ROUTE_ALL_METHODS.indexOf(method) < 0) {
+      return routeJSON(405, 'METHOD_NOT_ALLOWED', '兼容层只支持 GET / HEAD（默认只读）；' + method + ' 不在允许的方法里：' + target, { method: method, path: parsed.path, allow: 'GET, HEAD' })
+    }
+    var routes = normalizeRoutes(table.routes)
+    var hit = null
+    for (var i = 0; i < routes.length; i++) {
+      if (routes[i].method === method && routeMatches(routes[i].path, parsed.path)) { hit = routes[i]; break }
+    }
+    // HEAD 可以由声明了 GET 的同路径路由回答（仍然只读）
+    if (!hit && method === 'HEAD') {
+      for (var j = 0; j < routes.length; j++) {
+        if (routes[j].method === 'GET' && routeMatches(routes[j].path, parsed.path)) { hit = routes[j]; break }
+      }
+    }
+    if (!hit) {
+      var writeish = ROUTE_WRITE_METHODS.indexOf(method) >= 0
+      var hint = '插件 ' + pluginID + ' 没有在静态清单（package.json 的 dsh.webServer.routes / 入口里用 webServer.' +
+        (method === 'POST' ? 'post' : method === 'PUT' ? 'put' : method === 'HEAD' ? 'head' : 'get') +
+        ' 声明的路由 / 本机配置）里声明 ' + method + ' ' + parsed.path + '。Lumo 没有 DSH 的 webServer 宿主服务，也不会代理任意 URL，所以这条路由真实不存在。'
+      if (writeish) hint += ' 写方法（POST / PUT）还必须在配置里明确声明并在调用前由用户确认。'
+      return routeJSON(404, 'ROUTE_NOT_DECLARED', hint, {
+        plugin: pluginID, path: parsed.path, method: method, declared: routes.length,
+        declaredRoutes: routes.map(function (r) { return r.method + ' ' + r.path })
+      })
+    }
+    if (hit.write || ROUTE_WRITE_METHODS.indexOf(method) >= 0) {
+      if (table.allowWrite !== true) {
+        return routeJSON(403, 'WRITE_NOT_ENABLED', method + ' ' + parsed.path + ' 是写方法：兼容层默认只读，必须在插件配置里明确声明允许写，并且每次调用前由用户确认。', { plugin: pluginID, path: parsed.path, method: method })
+      }
+      if (table.confirmed !== true) {
+        return routeJSON(403, 'WRITE_NEEDS_CONFIRMATION', method + ' ' + parsed.path + ' 需要用户确认后才能发送；这一次没有确认，所以没有转发。', { plugin: pluginID, path: parsed.path, method: method })
+      }
+    }
+    var base = String(table.base || '').trim()
+    if (base) {
+      // 不用 URL 构造器（页面/测试环境都可能没有），直接按 scheme://host 校验回环
+      var badBase = true
+      var m = /^(https?):\/\/(\[[^\]]+\]|[^\/:?#]+)(?::(\d+))?\/?$/i.exec(base)
+      if (m) {
+        var scheme = m[1].toLowerCase()
+        var host = m[2].toLowerCase()
+        if ((scheme === 'http' || scheme === 'https') && ROUTE_LOOPBACK_HOSTS.indexOf(host) >= 0) badBase = false
+      }
+      if (badBase) {
+        return routeJSON(403, 'NON_LOOPBACK_BASE', '配置的 webServer 地址不是本机回环（127.0.0.1 / localhost / ::1），兼容层拒绝转发：' + base, { plugin: pluginID, path: parsed.path })
+      }
+    } else {
+      return routeJSON(503, 'WEB_SERVER_UNCONFIGURED', '路由 ' + method + ' ' + parsed.path + ' 已在静态清单里声明，但没有配置本机回环 webServer 地址（如 127.0.0.1:PORT，协议 http + 回环主机）。Lumo 不会去外部地址找它。', { plugin: pluginID, path: parsed.path, method: method })
+    }
+    return {
+      allowed: true,
+      status: 200,
+      method: method,
+      path: parsed.path,
+      query: parsed.query || '',
+      dispatch: {
+        method: method,
+        url: base.replace(/\/+$/, '') + parsed.path + (parsed.query || ''),
+        // 绝不转发 Cookie / Authorization / API key：只有这两个安全头
+        headers: { 'Accept': 'application/json, text/plain; */*' },
+        credentials: 'omit',
+        timeoutMs: ROUTE_TIMEOUT_MS,
+        maxBytes: ROUTE_MAX_RESPONSE_BYTES
+      }
+    }
+  }
+
+  /** 生成一个真实的 Response（有 Response 就用真的；测试环境没有就返回等价对象）。 */
+  function makeResponse(globalObj, result) {
+    var headers = result.headers || { 'Content-Type': 'application/json; charset=utf-8' }
+    var body = typeof result.body === 'string' ? result.body : String(result.body === undefined ? '' : result.body)
+    var status = Number(result.status) || 200
+    if (globalObj && typeof globalObj.Response === 'function') {
+      try {
+        return new globalObj.Response(body, { status: status, headers: headers })
+      } catch (e) { /* 继续走下面的等价对象 */ }
+    }
+    var lower = {}
+    Object.keys(headers).forEach(function (k) { lower[k.toLowerCase()] = headers[k] })
+    return {
+      ok: status >= 200 && status < 300,
+      status: status,
+      statusText: '',
+      headers: { get: function (k) { return lower[String(k).toLowerCase()] || null } },
+      text: function () { return Promise.resolve(body) },
+      json: function () {
+        return new Promise(function (resolve, reject) {
+          try { resolve(JSON.parse(body)) } catch (e) { reject(e) }
+        })
+      },
+      clone: function () { return makeResponse(globalObj, result) }
+    }
+  }
+
+  /**
+   * 在页面里接管指向插件路由的 fetch：命中兼容层就回真实 JSON（成功或明确的失败），
+   * 其它地址（本地运行时资源）走原 fetch。返回的句柄可以随时换路由表 / 卸载。
+   */
+  function createRouteBridge(env) {
+    env = env || {}
+    var globalObj = env.global || global
+    var post = typeof env.post === 'function' ? env.post : function () {}
+    var originalFetch = typeof globalObj.fetch === 'function' ? globalObj.fetch.bind(globalObj) : null
+    var table = {
+      pluginID: env.pluginID || '',
+      routes: normalizeRoutes(env.routes),
+      allowWrite: env.allowWrite === true,
+      confirmed: env.confirmed === true,
+      base: env.base || ''
+    }
+    var installed = false
+
+    function tableSnapshot() {
+      return {
+        pluginID: table.pluginID, routes: table.routes.slice(),
+        allowWrite: table.allowWrite, confirmed: table.confirmed, base: table.base
+      }
+    }
+
+    function setTable(next) {
+      next = next || {}
+      table = {
+        pluginID: next.pluginID === undefined ? table.pluginID : String(next.pluginID || ''),
+        routes: next.routes === undefined ? table.routes : normalizeRoutes(next.routes),
+        allowWrite: next.allowWrite === undefined ? table.allowWrite : next.allowWrite === true,
+        confirmed: next.confirmed === undefined ? table.confirmed : next.confirmed === true,
+        base: next.base === undefined ? table.base : String(next.base || '')
+      }
+      return tableSnapshot()
+    }
+
+    async function fetchRoute(url, init) {
+      init = init || {}
+      var method = routeMethod(init.method || 'GET')
+      var decision = resolveRoute({ url: url, method: method }, tableSnapshot())
+      if (!decision.allowed) {
+        post({ type: 'route_denied', text: decision.json.code + ' ' + method + ' ' + (decision.json.path || String(url).slice(0, 120)) })
+        return makeResponse(globalObj, decision)
+      }
+      if (!originalFetch) {
+        return makeResponse(globalObj, syntheticResponse(decision))
+      }
+      try {
+        // 只转发到本机回环；不携带页面 Cookie / Authorization，凭据模式固定 omit
+        var res = await originalFetch(decision.dispatch.url, {
+          method: decision.dispatch.method,
+          headers: decision.dispatch.headers,
+          credentials: 'omit',
+          cache: 'no-store',
+          redirect: 'manual'
+        })
+        return res
+      } catch (e) {
+        var failed = routeJSON(502, 'WEB_SERVER_UNREACHABLE', '已声明的路由 ' + method + ' ' + decision.path + ' 没能连上本机 webServer：' + errorText(e) + '。Lumo 没有 DSH 的 webServer 宿主服务，不会去外部地址找它。', { plugin: table.pluginID, path: decision.path })
+        post({ type: 'route_error', text: failed.json.code + ' ' + method + ' ' + decision.path })
+        return makeResponse(globalObj, failed)
+      }
+    }
+
+    function install() {
+      if (installed || !originalFetch) return installed
+      globalObj.fetch = function (input, init) {
+        var url = typeof input === 'string' ? input : (input && input.url) ? input.url : String(input)
+        var parsed = parsePluginPath(url)
+        if (parsed.kind === 'none') return originalFetch(input, init)
+        return fetchRoute(url, init || {})
+      }
+      installed = true
+      return installed
+    }
+
+    function uninstall() {
+      if (!installed || !originalFetch) return
+      globalObj.fetch = originalFetch
+      installed = false
+    }
+
+    return {
+      table: tableSnapshot,
+      setTable: setTable,
+      resolve: function (url, method) { return resolveRoute({ url: url, method: method || 'GET' }, tableSnapshot()) },
+      fetchRoute: fetchRoute,
+      install: install,
+      uninstall: uninstall,
+      installed: function () { return installed }
+    }
+  }
+
   function createHost(env) {
     env = env || {}
     var React = env.React || null
@@ -100,6 +427,18 @@
 
     var state = freshState()
     var loader = null
+
+    // 受限兼容层：只带当前插件自己的静态路由表（由 Swift 扫描 package.json / 静态入口 / 本机配置后传入）。
+    var routeBridge = createRouteBridge({ global: globalObj, post: post })
+    if (env.routes) {
+      routeBridge.setTable({
+        pluginID: env.pluginID || '',
+        routes: env.routes,
+        allowWrite: env.allowWrite === true,
+        confirmed: env.confirmed === true,
+        base: env.base || ''
+      })
+    }
 
     function freshState() {
       return {
@@ -960,6 +1299,14 @@
       payload = payload || {}
       var token = payload.token ? String(payload.token) : ''
       var json = ''
+      // 每次载入都换掉路由表：没传 routes 就是空表（绝不留上一个插件的路由）。
+      routeBridge.setTable({
+        pluginID: payload.id ? String(payload.id) : '',
+        routes: Array.isArray(payload.routes) ? payload.routes : [],
+        allowWrite: payload.allowWrite === true,
+        confirmed: payload.confirmed === true,
+        base: payload.base ? String(payload.base) : ''
+      })
       try {
         json = await runPlugin(payload)
       } catch (e) {
@@ -983,6 +1330,13 @@
       },
       openView: function (id) { return JSON.stringify(openView(id)) },
       closeView: function () { return JSON.stringify(closeView()) },
+      // 受限路由兼容层（页面 / 宿主 / 测试共用同一套判定）
+      routes: function () { return routeBridge.table() },
+      resolveRoute: function (url, method) { return routeBridge.resolve(url, method) },
+      fetchRoute: function (url, init) { return routeBridge.fetchRoute(url, init) },
+      setRoutes: function (next) { return routeBridge.setTable(next) },
+      installRouteBridge: function () { return routeBridge.install() },
+      uninstallRouteBridge: function () { return routeBridge.uninstall() },
       dispose: teardown,
       viewer: function () { return doc && stage ? true : false }
     }
@@ -993,7 +1347,22 @@
     services: AVAILABLE_SERVICES.slice(),
     normalizeInject: normalizeInject,
     errorText: errorText,
-    createHost: createHost
+    createHost: createHost,
+    routeModel: {
+      normalizeRoutes: normalizeRoutes,
+      parsePluginPath: parsePluginPath,
+      resolveRoute: resolveRoute,
+      syntheticResponse: syntheticResponse,
+      makeResponse: makeResponse,
+      createRouteBridge: createRouteBridge,
+      routeJSON: routeJSON,
+      READ_METHODS: ROUTE_READ_METHODS.slice(),
+      WRITE_METHODS: ROUTE_WRITE_METHODS.slice(),
+      MAX_RESPONSE_BYTES: ROUTE_MAX_RESPONSE_BYTES,
+      MAX_CONCURRENCY: ROUTE_MAX_CONCURRENCY,
+      TIMEOUT_MS: ROUTE_TIMEOUT_MS,
+      LOOPBACK_HOSTS: ROUTE_LOOPBACK_HOSTS.slice()
+    }
   }
 
   // MARK: - 浏览器里自启动

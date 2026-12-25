@@ -14,6 +14,7 @@ enum PermissionPromptPolicy: Int, CaseIterable, Identifiable {
     static var current: Self { Self(rawValue: UserDefaults.standard.object(forKey:"pref.permissionPromptPolicy") as? Int ?? 0) ?? .always }
     static func allowsWithoutPrompt(_ name: String) -> Bool {
         guard current == .never else { return false }
-        return ToolAccess.level == 2 && name != "install_app" && name != "fs_delete"
+        // 完全权限 + 完全不询问：跳过工具层确认；路径越界、权限不足、系统 API 授权和用户主动 ask_user 仍不可绕过。
+        return ToolAccess.level == 2 && name != "ask_user"
     }
 }

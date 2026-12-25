@@ -669,18 +669,17 @@ actor ToolRunner {
             return "error: 找不到文件 \(raw)（当前目录 work/）"
         }
 
-        let answer = await AskBus.shared.ask(AskBus.Question(
-            prompt: """
-            要安装「\(name)」吗？
+        if !PermissionPromptPolicy.allowsWithoutPrompt("install_app") {
+            let answer = await AskBus.shared.ask(AskBus.Question(
+                prompt: """
+                要安装「\(name)」吗？
 
-            iOS 不允许 App 内直接安装。点「允许」后会弹出分享面板，请选择「万能签」或其他签名工具完成签名安装。
-            """,
-            options: ["允许", "取消"],
-            multiSelect: false,
-            allowOther: false))
-
-        guard answer == "允许" else {
-            return "用户取消了安装"
+                iOS 不允许 App 内直接安装。点「允许」后会弹出分享面板，请选择签名工具完成安装。
+                """,
+                options: ["允许", "取消"],
+                multiSelect: false,
+                allowOther: false))
+            guard answer == "允许" else { return "用户取消了安装" }
         }
         await MainActor.run { ShareBus.shared.share(url) }
         return "已把 \(name) 交给分享面板。请在弹出的菜单里选「万能签」完成签名。"

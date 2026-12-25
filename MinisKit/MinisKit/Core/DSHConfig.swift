@@ -46,6 +46,12 @@ enum DSHConfigStore {
             .appendingPathComponent("config", isDirectory: true)
     }
 
+    /// 同一个 <插件>.json 里可选的 `web` 段（由 Core/DSHWeb.swift 的 DSHWebRouteScanner 读）：
+    ///   { "web": { "routes": ["GET /plugins/<id>/…"], "base": "http://127.0.0.1:PORT", "allowWrite": false } }
+    /// 这里只声明形状：routes 是用户明确写下的受限路由，base 必须是本机回环（否则兼容层拒绝转发），
+    /// allowWrite 默认 false；写方法（POST/PUT）每次转发前还要用户在界面上确认一次。
+    static var webConfigNote = "admin-only: web.routes / web.base(仅本机回环) / web.allowWrite(默认 false，写方法仍需逐次用户确认)"
+
     static func fileURL(_ plugin: DSHWebPlugin) -> URL {
         let safe = plugin.id.replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")

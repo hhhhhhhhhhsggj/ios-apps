@@ -65,71 +65,33 @@ struct AskCard: View {
                     .font(.body)
                     .fixedSize(horizontal: false, vertical: true)
 
-                VStack(spacing: 8) {
-                    ForEach(q.options, id: \.self) { opt in
-                        Button {
-                            if q.multiSelect {
-                                if picked.contains(opt) { picked.remove(opt) }
-                                else { picked.insert(opt) }
-                            } else {
-                                AskBus.shared.submit(opt)
-                            }
-                        } label: {
-                            HStack {
-                                Text(opt).font(.subheadline)
-                                Spacer()
+                if q.options.count > 2 || q.multiSelect {
+                    VStack(spacing: 8) {
+                        ForEach(q.options, id: \.self) { opt in
+                            Button {
                                 if q.multiSelect {
-                                    Image(systemName: picked.contains(opt)
-                                          ? "checkmark.square.fill" : "square")
-                                        .foregroundStyle(.tint)
-                                }
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity)
-                            .background(Color(.secondarySystemBackground),
-                                        in: RoundedRectangle(cornerRadius: 11,
-                                                             style: .continuous))
+                                    if picked.contains(opt) { picked.remove(opt) } else { picked.insert(opt) }
+                                } else { AskBus.shared.submit(opt) }
+                            } label: {
+                                HStack {
+                                    Text(opt).font(.subheadline); Spacer()
+                                    if q.multiSelect { Image(systemName: picked.contains(opt) ? "checkmark.square.fill" : "square").foregroundStyle(.tint) }
+                                }.padding(.horizontal,14).padding(.vertical,12).frame(maxWidth:.infinity)
+                                    .background(Color(.secondarySystemBackground),in:RoundedRectangle(cornerRadius:11,style:.continuous))
+                            }.buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
-                }
-
+                } else { Spacer(minLength:0) }
                 if q.allowOther {
                     if showOther || q.options.isEmpty {
-                        HStack {
-                            TextField("其它…", text: $other)
-                                .textFieldStyle(.roundedBorder)
-                            Button("发送") {
-                                let t = other.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !t.isEmpty { AskBus.shared.submit(t) }
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    } else {
-                        Button {
-                            showOther = true
-                        } label: {
-                            Label("其它（自己填）", systemImage: "pencil")
-                                .font(.footnote)
-                        }
-                    }
+                        HStack { TextField("其它…",text:$other).textFieldStyle(.roundedBorder)
+                            Button("发送") { let t=other.trimmingCharacters(in:.whitespacesAndNewlines);if !t.isEmpty { AskBus.shared.submit(t) } }.buttonStyle(.borderedProminent) }
+                    } else { Button { showOther=true } label: { Label("其它（自己填）",systemImage:"pencil").font(.footnote) } }
                 }
-
-                if q.multiSelect {
-                    Button {
-                        let t = picked.joined(separator: "、")
-                        AskBus.shared.submit(t.isEmpty ? "(未选)" : t)
-                    } label: {
-                        Text("确认")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(picked.isEmpty)
-                }
-
-                Spacer(minLength: 0)
+                if q.multiSelect { Button { let t=picked.joined(separator:"、");AskBus.shared.submit(t.isEmpty ? "(未选)" : t) } label: { Text("确认").frame(maxWidth:.infinity) }.buttonStyle(.borderedProminent).disabled(picked.isEmpty) }
+                Spacer(minLength:0)
             }
+
             .padding(20)
             .navigationTitle("需要你决定")
             .navigationBarTitleDisplayMode(.inline)
@@ -141,6 +103,16 @@ struct AskCard: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.scrolls)
+        .safeAreaInset(edge:.bottom,spacing:0) {
+            if !q.multiSelect && q.options.count == 2 {
+                HStack(spacing:12) {
+                    Button(q.options[1]) { AskBus.shared.submit(q.options[1]) }.buttonStyle(.bordered).frame(maxWidth:.infinity)
+                    Button(q.options[0]) { AskBus.shared.submit(q.options[0]) }.buttonStyle(.borderedProminent).frame(maxWidth:.infinity)
+                }.padding(.horizontal,18).padding(.top,10).padding(.bottom,8).background(.regularMaterial)
+            }
+        }
     }
 }
 

@@ -54,6 +54,15 @@ struct DSHWebScreen: View {
         }
         .background(Color(.systemBackground).ignoresSafeArea())
         .task(id: bridge.request?.id ?? request.id) { await bridge.loadCurrent() }
+        // 写方法（POST / PUT）转发前的用户确认：每次调用一条，默认拒绝；不会自动允许。
+        .alert(item: $bridge.writePrompt) { prompt in
+            Alert(
+                title: Text("允许这一条写请求？"),
+                message: Text("\(prompt.pluginID) 请求 \(prompt.method) \(prompt.path)\n来源：\(prompt.source)\n只会转发到本机回环 webServer，不带 Cookie / API key。"),
+                primaryButton: .destructive(Text("拒绝")) { bridge.answerWrite(false) },
+                secondaryButton: .default(Text("允许这一次")) { bridge.answerWrite(true) }
+            )
+        }
     }
 
     // MARK: 顶部
@@ -144,6 +153,11 @@ struct DSHWebScreen: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                    if let d = DSHWebRouteCompat.shared.lastDecision {
+                        Text(d.allowed ? "路由已放行" : "路由 \(d.status) \(d.code)")
+                            .font(.caption2)
+                            .foregroundStyle(d.allowed ? Color.secondary : Color.red)
+                    }
                     Button {
                         showDetail.toggle()
                     } label: {
@@ -198,7 +212,7 @@ struct DSHWebScreen: View {
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        detail("边界", "只提供 slots / sidebarRight / sidebarRightTabs / locale / layout；没有 DSH 的 webServer，插件自己的 /plugins/… /api/… 路由会 404，页面会显示读不到。")
+                        detail("边界", "只提供 slots / sidebarRight / sidebarRightTabs / locale / layout；没有 DSH 的 webServer，只有受限兼容层：每个已启用插件只能访问它自己静态声明的 /plugins/<id>/ 与 /api/<id>/ 路由（默认只读 GET/HEAD、只连本机回环、10 秒超时、响应 ≤2MB、并发 ≤2、不转发 Cookie/API key；POST/PUT 需配置声明且每次确认）。没在静态清单里声明的 /plugins/… /api/… 路由会 404（真实 JSON：ROUTE_NOT_DECLARED），页面会显示读不到。")
                         if !bridge.logs.isEmpty {
                             detail("最后一条日志", bridge.logs.last ?? "")
                         }

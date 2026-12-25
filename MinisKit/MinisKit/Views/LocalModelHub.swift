@@ -8,11 +8,16 @@ private struct LocalChoice: Identifiable {
 }
 @MainActor struct LocalModelHub: View {
     @State private var model: LocalChoice?
+    @State private var showAPI = false
     var body: some View {
         LocalModelMarket { url in model = LocalChoice(url:url) }
-            .sheet(item:$model) { item in
-                LocalPromptView(url:item.url)
+            .toolbar {
+                ToolbarItem(placement:.topBarTrailing) {
+                    Button { showAPI = true } label: { Label("给其它 AI 使用",systemImage:"point.3.connected.trianglepath.dotted") }
+                }
             }
+            .sheet(isPresented:$showAPI) { LocalModelAPISheet() }
+            .sheet(item:$model) { item in LocalPromptView(url:item.url) }
     }
 }
 

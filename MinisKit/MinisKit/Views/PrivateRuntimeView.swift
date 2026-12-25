@@ -69,6 +69,16 @@ import UIKit
             } header: { Text("按需启用") } footer: {
                 Text("仅在对话、Alpine、Python 或本地生成任务活跃时尝试保护。音频可能影响其他播放；定位只在本次启动内启用，不保存轨迹。iOS 仍可暂停或回收应用，不保证锁屏持续运行。")
             }
+            Section("工具权限确认") {
+                Picker("完全权限后的询问", selection: Binding(get: { PermissionPromptPolicy.current.rawValue }, set: { UserDefaults.standard.set($0, forKey: "pref.permissionPromptPolicy") })) {
+                    ForEach(PermissionPromptPolicy.allCases) { policy in
+                        Text(policy.title).tag(policy.rawValue)
+                    }
+                }
+                Text(PermissionPromptPolicy.current.detail).font(.footnote).foregroundStyle(.secondary)
+                Text("完全不询问只跳过 Lumo 工具层确认；路径越界、权限不足、系统授权、用户主动提问和 iOS 沙盒限制仍然有效。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("资源策略") {
                 Toggle("节能优先",isOn:$eco)
                 LabeledContent("系统低电量模式",value:guardState.lowPower ? "开" : "关")

@@ -497,6 +497,7 @@ struct ChatView: View {
     @State private var showPrompts = false
     @State private var quoted: ChatMessage?
     @State private var showModels = false
+    @State private var showLocalModels = false
     @State private var pendingImage: Data?
     @State private var pendingFileText: String?
     @State private var pendingFileName: String?
@@ -803,6 +804,9 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showModels) {
             ModelPickerSheet().environmentObject(st)
+        }
+        .sheet(isPresented: $showLocalModels) {
+            LocalModelHub()
         }
         .onAppear { peekActive = true; receiveAttachments() }
         .onDisappear { peekActive = false }
@@ -1381,6 +1385,7 @@ struct ChatView: View {
             }
             Divider()
             Button("模型参数…") { showParams = true }
+            Button("本地模型 / GGUF…") { showLocalModels = true }
             Button("从云端拉取…") { showModels = true }
             Button("管理配置…") { showModels = true }
         } label: {
