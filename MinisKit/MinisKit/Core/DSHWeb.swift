@@ -409,7 +409,7 @@ enum DSHWebRouteScanner {
             var write = false
             if let s = item as? String {
                 let parts = s.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1).map(String.init)
-                if parts.count == 2 { method = method(parts[0]); path = parts[1] } else { path = parts[0] }
+                if parts.count == 2 { method = normalizedMethod(parts[0]); path = parts[1] } else { path = parts[0] }
             } else if let d = item as? [String: Any] {
                 method = method(d["method"])
                 path = (d["path"] as? String) ?? ""

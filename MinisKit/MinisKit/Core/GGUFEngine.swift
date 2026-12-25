@@ -635,7 +635,7 @@ public final class GGUFEngine: ObservableObject {
 
         // 3) 生成。提示词按 UTF-8 字节交给桥，模板由桥内部套用。
         let promptCString = Array(prompt.utf8CString)
-        let byteCount = max(0, promptCString.count - 1)
+        let byteCount = Int32(clamping: max(0, promptCString.count - 1))
         let contextPointer = Unmanaged.passUnretained(streamBox).toOpaque()
 
         var status: Int32 = LUMO_GGUF_ERR_INTERNAL
@@ -644,7 +644,7 @@ public final class GGUFEngine: ObservableObject {
             status = lumo_gguf_generate(
                 session,
                 base,
-                byteCount,
+byteCount,
                 { context, bytes, length in
                     guard let context, length > 0 else { return }
                     let box = Unmanaged<GGUFStreamBox>.fromOpaque(UnsafeRawPointer(context)).takeUnretainedValue()
@@ -657,22 +657,21 @@ public final class GGUFEngine: ObservableObject {
         }
 
         // 4) 汇报结果（先写结果再关流，消费端读完流一定拿得到结果）。
-        if status == LUMO_GGUF_OK {
+        if status == Int32(LUMO_GGUF_OK) {
             resultBox.set(.success(""))
         } else {
             let message = text(from: errorBuffer)
-            switch status {
-            case LUMO_GGUF_ERR_CANCELED:
+            if status == Int32(LUMO_GGUF_ERR_CANCELED) {
                 resultBox.set(.failure(GGUFError.cancelled))
-            case LUMO_GGUF_ERR_PROMPT_TOO_LONG:
+            } else if status == Int32(LUMO_GGUF_ERR_PROMPT_TOO_LONG) {
                 resultBox.set(.failure(GGUFError.promptTooLong(message.isEmpty ? "输入超出上下文窗口" : message)))
-            case LUMO_GGUF_ERR_MODEL:
+            } else if status == Int32(LUMO_GGUF_ERR_MODEL) {
                 resultBox.set(.failure(GGUFError.loadFailed(message.isEmpty ? "模型不可用" : message)))
-            case LUMO_GGUF_ERR_CONTEXT:
+            } else if status == Int32(LUMO_GGUF_ERR_CONTEXT) {
                 resultBox.set(.failure(GGUFError.contextFailed(message.isEmpty ? "上下文创建失败" : message)))
-            case LUMO_GGUF_ERR_ARGUMENT where byteCount == 0:
+            } else if status == Int32(LUMO_GGUF_ERR_ARGUMENT) && byteCount == 0 {
                 resultBox.set(.failure(GGUFError.emptyPrompt))
-            default:
+            } else {
                 resultBox.set(.failure(GGUFError.generationFailed(message.isEmpty ? "status \(status)" : message)))
             }
         }

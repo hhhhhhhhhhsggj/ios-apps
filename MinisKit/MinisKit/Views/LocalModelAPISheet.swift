@@ -30,7 +30,7 @@ import SwiftUI
                         Text("还没有已安装 GGUF 模型，请先下载或导入。")
                     } else {
                         Picker("本地模型",selection:$selected) {
-                            ForEach(installed) { e in Text(e.displayName).tag(e.id) }
+                            ForEach(installed) { e in Text(e.title).tag(e.id) }
                         }
                     }
                     Stepper("端口：\(port == 0 ? "自动" : String(port))",value:$port,in:0...65535)
