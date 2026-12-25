@@ -1265,7 +1265,7 @@ final class LocalModelStore: ObservableObject {
             guard let normalized = LocalModelKit.normalizedMirrorBaseURL(raw) else {
                 return "镜像地址无效：请填写 https:// 开头的根地址（例如 https://hf-mirror.com），不要带账号、查询参数或片段。"
             }
-            mirrorBaseURL = normalized.absoluteString
+            self.mirrorBaseURL = normalized.absoluteString
             downloadSource = .customMirror
             lastError = nil
             persist()
