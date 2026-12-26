@@ -365,7 +365,7 @@ actor ToolRunner {
         case "guestkit_exec":
             guard RunScope.child == nil, let command = args["command"] as? String, !command.isEmpty, command.utf8.count <= 4096, !command.utf8.contains(0) else { return "error: 只支持主任务执行 1–4096 字节的命令" }
             guard !Task.isCancelled, ToolAccess.level == 2 else { return "error: 已取消或权限已改变" }
-            return await MainActor.run { GuestKitSession.shared.executeCommand(command, timeout: min(300, max(1, args["timeout"] as? Int ?? 60))) }
+            return await GuestKitSession.shared.executeCommand(command, timeout: TimeInterval(min(300, max(1, args["timeout"] as? Int ?? 60))))
         case "console_exec":
             let cmd = args["command"] as? String ?? ""
             guard !cmd.isEmpty else { return "error: 缺少 command" }
