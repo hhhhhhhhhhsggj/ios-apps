@@ -2247,7 +2247,13 @@ final class DevHTTPServer {
         var buffer = Data()
         var headerTimer: DispatchWorkItem?
         var sendTimer: DispatchWorkItem?
+        var bodyTimer: DispatchWorkItem?
         var headerDone = false
+        var bodyDone = false
+        var pendingRequest: DevHTTPRequest?
+        var bodyExpected = 0
+        var bodyBuffer = Data()
+        var corsOrigin: String?
         var method = "-"
         var path = "/"
         var logged = false
