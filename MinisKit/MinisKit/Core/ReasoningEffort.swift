@@ -25,6 +25,7 @@ enum ReasoningEffortSource: String, Codable, CaseIterable, Sendable {
         case .probed:   return "来自服务商返回的候选"
         case .inferred: return "按模型族推断的候选"
         case .fallback: return "内置七档候选"
+        case .plugin:   return "来自 DSH 插件"
         }
     }
 }
