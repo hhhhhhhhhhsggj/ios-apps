@@ -697,10 +697,3 @@ public final class GGUFEngine: ObservableObject {
         }
     }
 }
--> String {
-        buffer.withUnsafeBufferPointer { pointer in
-            guard let base = pointer.baseAddress else { return "" }
-            return String(cString: base)
-        }
-    }
-}
