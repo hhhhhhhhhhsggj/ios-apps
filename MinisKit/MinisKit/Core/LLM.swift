@@ -71,7 +71,11 @@ actor LLMService {
         case .openAI:    return try await openAI(provider, key, system, messages, tools)
         case .anthropic: return try await anthropic(provider, key, system, messages, tools)
         case .gemini:    return try await gemini(provider, key, system, messages, tools)
+        #if canImport(UIKit)
         case .localGGUF: return try await localGGUF(provider: provider, system: system, messages: messages, tools: tools)
+        #else
+        case .localGGUF: throw LLMError.decode("本地 GGUF 仅在 iOS App 目标可用")
+        #endif
         }
     }
 
