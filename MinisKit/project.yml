@@ -39,6 +39,8 @@ targets:
         type: folder
       - path: MinisKit/Resources/plugin-runtime
         type: folder
+      - path: MinisKit/Resources/dsh-plugins
+        type: folder
       - path: MinisKit/Resources/creative
         type: folder
       - path: MinisKit/Resources/icons

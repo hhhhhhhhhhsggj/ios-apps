@@ -8,12 +8,14 @@ enum ReasoningEffortSource: String, Codable, CaseIterable, Sendable {
     case probed
     case inferred
     case fallback
+    case plugin
 
     var label: String {
         switch self {
         case .probed:   return "探测"
         case .inferred: return "推断"
         case .fallback: return "回退"
+        case .plugin:  return "DSH 插件"
         }
     }
 

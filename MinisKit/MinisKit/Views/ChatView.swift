@@ -532,6 +532,7 @@ struct ChatView: View {
     @AppStorage("peek.enabled") private var peekEnabled = true
     @State private var effortDragIndex: Int?
     @State private var showEffortPopover = false
+    @State private var effortThumbIndex = 0.0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1513,6 +1514,22 @@ struct ChatView: View {
     private var effortMenu: (options: [ReasoningEffortOption],
                              selected: ReasoningEffortOption,
                              source: ReasoningEffortSource) {
+        if let chip = DSHInputChipStore.shared.active,
+           st.current?.kind == .openAI {
+            let clean = ReasoningEffortCatalog.sanitizeWords(chip.options)
+            let options = clean.map { value in
+                let base = ReasoningEffortCatalog.option(for: value)
+                return ReasoningEffortOption(id: base.id,
+                                             title: base.title,
+                                             shortTitle: base.shortTitle,
+                                             detail: chip.note,
+                                             intensity: base.intensity,
+                                             isCustom: base.isCustom,
+                                             source: .plugin)
+            }
+            let selected = ReasoningEffortCatalog.selectedOption(current: currentEffort, in: options)
+            return (options, selected, .probed)
+        }
         let resolution: ReasoningEffortResolution
         if let p = st.current {
             resolution = ReasoningEffortMemo.shared.resolution(
@@ -1561,123 +1578,100 @@ struct ChatView: View {
         }
     }
 
-    /// 输入栏只保留一个紧凑按钮，点击后在上方弹出滑杆，避免挤压输入框。
+    /// 输入栏按钮仅占窄宽度；点击后弹出独立滑杆，不改变输入栏高度。
     private var effortButton: some View {
-        Button {
-            showEffortPopover.toggle()
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 11, weight: .semibold))
-                Text(effortMenu.selected.shortTitle)
-                    .font(.system(size: 10, weight: .semibold))
-                    .lineLimit(1)
+        Button { showEffortPopover = true } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "slider.horizontal.3").font(.system(size: 11, weight: .semibold))
+                Text(effortMenu.selected.shortTitle).font(.system(size: 10, weight: .semibold)).lineLimit(1)
             }
             .foregroundStyle(effortTint)
             .padding(.horizontal, 8)
             .frame(height: 34)
             .background(effortTint.opacity(0.11), in: Capsule(style: .continuous))
-            .overlay {
-                Capsule(style: .continuous)
-                    .strokeBorder(effortTint.opacity(0.25), lineWidth: 0.6)
-            }
+            .overlay { Capsule(style: .continuous).strokeBorder(effortTint.opacity(0.25), lineWidth: 0.6) }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("思考强度：\(effortMenu.selected.title)")
         .popover(isPresented: $showEffortPopover,
-                 attachmentAnchor: .point(.top),
-                 arrowEdge: .bottom) {
-            effortSliderBody
-                .padding(12)
+                 attachmentAnchor: .point(.top), arrowEdge: .bottom) {
+            effortSliderPopover
+                .frame(width: 300, height: 116)
                 .presentationCompactAdaptation(.popover)
         }
     }
 
-    /// 横向思考强度滑杆：点击或拖动圆点即可切换档位。
-    /// 每个档位仍使用 provider 的真实 wireValue，不把视觉档位伪装成已探测能力。
-    private var effortSliderBody: some View {
+    /// 独立悬浮面板：顶部档位/来源，中间原生连续 Slider 对齐离散档，底部说明。
+    private var effortSliderPopover: some View {
         let menu = effortMenu
         let options = menu.options
-        let selected = max(0, options.firstIndex(where: { $0.id == menu.selected.id }) ?? 0)
-        return VStack(spacing: 2) {
-            GeometryReader { geo in
-                let inset: CGFloat = 12
-                let usable = max(1, geo.size.width - inset * 2)
-                let step = options.count > 1 ? usable / CGFloat(options.count - 1) : 0
-                ZStack(alignment: .leading) {
-                    Capsule(style: .continuous)
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(height: 5)
-                    Capsule(style: .continuous)
-                        .fill(effortTint.opacity(0.65))
-                        .frame(width: inset + CGFloat(selected) * step, height: 5)
-                    ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
-                        let active = index <= selected
-                        Button {
-                            setEffort(option.id)
-                            effortDragIndex = index
-                        } label: {
-                            Circle()
-                                .fill(active ? effortTint : Color(.tertiarySystemFill))
-                                .frame(width: index == selected ? 17 : 9,
-                                       height: index == selected ? 17 : 9)
-                                .overlay {
-                                    if index == selected {
-                                        Circle().stroke(Color.white.opacity(0.9), lineWidth: 2)
-                                    }
-                                }
-                                .shadow(color: index == selected ? effortTint.opacity(0.35) : .clear,
-                                        radius: 4)
-                        }
-                        .buttonStyle(.plain)
-                        .frame(width: 28, height: 28)
-                        .position(x: inset + CGFloat(index) * step, y: geo.size.height / 2)
-                        .accessibilityLabel(option.title)
-                    }
-                }
-                .padding(.horizontal, inset)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    guard options.count > 1 else { return }
-                    let x = min(max(value.location.x - inset, 0), usable)
-                    let index = min(options.count - 1, max(0, Int((x / step).rounded())))
-                    effortDragIndex = index
-                    setEffort(options[index].id)
-                }.onEnded { _ in
-                    effortDragIndex = nil
-                })
-            }
-            .frame(height: 28)
-
-            HStack {
-                Text("思考")
+        let index = max(0, options.firstIndex(where: { $0.id == menu.selected.id }) ?? 0)
+        let last = max(1, options.count - 1)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles").foregroundStyle(effortTint)
+                Text("思考强度").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Text(menu.selected.title)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(effortTint)
-                Text("· \(menu.source.label)")
-                    .foregroundStyle(.tertiary)
+                Text(menu.selected.title).font(.system(size: 12, weight: .semibold)).foregroundStyle(effortTint)
+                Text(menu.source.label).font(.system(size: 9)).foregroundStyle(.secondary)
             }
-            .font(.system(size: 10))
-            .padding(.horizontal, 8)
+            ZStack {
+                ReasoningMeteorField(active: menu.selected.intensity == 5)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                Slider(value: Binding(get: {
+                    Double(index)
+                }, set: { raw in
+                    let target = min(options.count - 1, max(0, Int(raw.rounded())))
+                    effortThumbIndex = Double(target)
+                    if options[target].id != menu.selected.id { setEffort(options[target].id) }
+                }), in: 0...Double(last), step: 1)
+                .tint(effortTint)
+                .padding(.horizontal, 2)
+                .sensoryFeedback(.selection, trigger: effortThumbIndex)
+            }
+            .frame(height: 24)
+            HStack(spacing: 0) {
+                ForEach(Array(options.enumerated()), id: \.element.id) { item, option in
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            effortThumbIndex = Double(item)
+                            setEffort(option.id)
+                        }
+                    } label: {
+                        Text(option.shortTitle)
+                            .font(.system(size: 9, weight: item == index ? .semibold : .regular))
+                            .foregroundStyle(item == index ? effortTint : Color.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(option.title)
+                }
+            }
+            Text(menu.selected.isCustom ? "自定义服务商档位 · 作用于下一条消息" : "档位越高，模型思考越久；候选来源：\(menu.source.detail)")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
-        .frame(width: activeTheme == .standard ? 178 : 155, height: 45)
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .background {
-            Capsule(style: .continuous).fill(effortTint.opacity(0.10))
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(.regularMaterial)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(effortTint.opacity(0.24), lineWidth: 0.8)
+                }
         }
-        .overlay {
-            ReasoningMeteorField(active: menu.selected.intensity == 5)
-                .clipShape(Capsule(style: .continuous))
-                .opacity(menu.selected.intensity == 5 ? 1 : 0)
+        .onAppear { effortThumbIndex = Double(index) }
+        .onChange(of: menu.selected.id) { _, _ in
+            effortThumbIndex = Double(max(0, options.firstIndex(where: { $0.id == menu.selected.id }) ?? 0))
         }
-        .overlay {
-            Capsule(style: .continuous)
-                .strokeBorder(effortTint.opacity(0.25), lineWidth: 0.6)
-        }
-        .accessibilityLabel("思考强度：\(menu.selected.title)，可左右滑动切换")
-        .padding(.bottom, 2)
+        .accessibilityLabel("思考强度滑杆")
     }
+
 
     private func setEffort(_ v: String) {
         guard var p = st.current else { return }

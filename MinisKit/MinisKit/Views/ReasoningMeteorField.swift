@@ -1,34 +1,47 @@
 import SwiftUI
 
-/// 最大思考强度的轻量流星层：只在 xhigh/最高档显示，不参与推理计算。
+/// 最高思考档的蓝色流星：斜向经过滑杆弹层，循环播放且不占布局空间。
 @MainActor
 struct ReasoningMeteorField: View {
     let active: Bool
     @State private var phase = false
-    private let meteors: [(x: CGFloat, delay: Double, length: CGFloat)] = [
-        (0.12, 0.0, 30), (0.38, 0.7, 22), (0.67, 0.25, 34), (0.86, 1.05, 25)
+
+    private let meteors: [(x: CGFloat, y: CGFloat, delay: Double, length: CGFloat)] = [
+        (0.16, 0.24, 0.00, 34), (0.52, 0.47, 0.82, 27), (0.82, 0.18, 1.54, 39),
+        (0.33, 0.72, 2.21, 25), (0.71, 0.78, 2.92, 31)
     ]
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                ForEach(Array(meteors.enumerated()), id: \.offset) { _, meteor in
-                    Capsule()
-                        .fill(LinearGradient(colors: [.white.opacity(0), .white.opacity(0.9), .purple.opacity(0.9)], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: meteor.length, height: 1.5)
-                        .rotationEffect(.degrees(-28))
-                        .position(x: geo.size.width * meteor.x + (phase ? 28 : -32),
-                                  y: 8 + (phase ? 15 : -7))
-                        .opacity(phase ? 0.82 : 0)
-                        .animation(.easeInOut(duration: 0.75).delay(meteor.delay), value: phase)
+                ForEach(Array(meteors.enumerated()), id: \.offset) { _, item in
+                    meteor(length: item.length)
+                        .position(x: geo.size.width * item.x + (phase ? 32 : -40),
+                                  y: geo.size.height * item.y + (phase ? 18 : -18))
+                        .opacity(phase ? 0.95 : 0)
+                        .animation(.easeInOut(duration: 0.62).delay(item.delay).repeatForever(autoreverses: false), value: phase)
                 }
             }
-            .onAppear { if active { phase = true } }
-            .onChange(of: active) { _, value in
-                phase = false
-                if value { phase = true }
-            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .onAppear { phase = active }
+            .onChange(of: active) { _, value in phase = value }
         }
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func meteor(length: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(LinearGradient(colors: [Color.clear, Color.cyan.opacity(0.18), Color.blue.opacity(0.75), Color.white], startPoint: .leading, endPoint: .trailing))
+                .frame(width: length, height: 2)
+                .blur(radius: 1.2)
+            Circle()
+                .fill(Color.white)
+                .frame(width: 3.5, height: 3.5)
+                .shadow(color: Color.cyan.opacity(0.95), radius: 5)
+                .offset(x: length - 4)
+        }
+        .rotationEffect(.degrees(-24))
     }
 }

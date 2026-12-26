@@ -63,9 +63,22 @@ final class DSHInputChipStore: ObservableObject {
         let dirs = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
         for dir in dirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             guard !disabled.contains(dir.lastPathComponent) else { continue }
-            let pkgURL = dir.appendingPathComponent("package.json")
+            let packageRoot: URL
+            let directPkg = dir.appendingPathComponent("package.json")
+            let pkgURL: URL
+            if FileManager.default.fileExists(atPath: directPkg.path) {
+                packageRoot = dir
+                pkgURL = directPkg
+            } else {
+                let nested = dir.appendingPathComponent("package", isDirectory: true)
+                let nestedPkg = nested.appendingPathComponent("package.json")
+                guard FileManager.default.fileExists(atPath: nestedPkg.path) else { continue }
+                packageRoot = nested
+                pkgURL = nestedPkg
+            }
             guard let data = try? Data(contentsOf: pkgURL),
-                  let pkg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                  let pkg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  packageRoot.standardizedFileURL.path.hasPrefix(dir.standardizedFileURL.path + "/") || packageRoot.standardizedFileURL == dir.standardizedFileURL else { continue }
             let pluginID = (pkg["name"] as? String) ?? dir.lastPathComponent
             guard let chip = DSHInputChipParser.parse(pluginID: pluginID, package: pkg) else { continue }
             if active == nil { active = chip } else { rejected.append(pluginID) }

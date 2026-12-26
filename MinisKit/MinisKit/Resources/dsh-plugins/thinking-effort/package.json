@@ -1,0 +1,20 @@
+{
+  "name": "dsh-lumo-thinking-effort",
+  "title": "Lumo 思考强度",
+  "version": "1.0.0",
+  "description": "为聊天输入区声明思考强度候选；由 Lumo 原生弹层显示与应用。",
+  "dsh": {
+    "client": { "platform": "web", "entry": "lib/client.js" },
+    "lumo": {
+      "inputChip": {
+        "id": "thinking-effort",
+        "slot": "conversation.input.left",
+        "target": "reasoning_effort",
+        "label": { "zh": "思考", "en": "Thinking" },
+        "options": ["default", "none", "minimal", "low", "medium", "high", "xhigh"],
+        "default": "default",
+        "note": "只对支持 reasoning_effort 的模型生效；设置应用于下一条消息。"
+      }
+    }
+  }
+}

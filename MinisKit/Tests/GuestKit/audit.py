@@ -356,6 +356,9 @@ def check_our_code(r: Result, ref: str) -> None:
         plain_code = strip_comments(plain)
         r.check("import SwiptermKit" in engine_code_only, f"{label} 只在引擎段里 import SwiptermKit")
         r.check("import SwiptermKit" not in plain_code, f"{label} 非引擎段不 import SwiptermKit")
+        if label == "GuestKitSession.swift":
+            r.check("import SwiptermKernel" in engine_code_only, "原生内核静态值从 SwiptermKernel 模块导入")
+            r.check("import SwiptermKernel" not in plain_code, "普通构建不依赖 SwiptermKernel")
         for symbol in ["LinuxRuntime", "LinuxTerminal", "LinuxProcess", "LinuxRootImage", "LinuxSignal"]:
             r.check(re.search(rf"\b{symbol}\b", plain_code) is None, f"{label} 非引擎段不出现 {symbol}")
     real_public = set(re.findall(r"^    func ([A-Za-z_]\w*)", engine_session.split("private func boot()")[0], re.M))
@@ -373,6 +376,10 @@ def check_our_code(r: Result, ref: str) -> None:
     r.check("revision: 6adc43a" not in active, "active 配置里没有那个 404 的 commit")
     r.check("- package: SwiptermKit" in active and "product: SwiptermKit" in active,
             "dependencies 里真的启用了 package SwiptermKit / product SwiptermKit")
+    r.check("product: SwiptermKernel" in active,
+            "dependencies 里链接了原生内核 product SwiptermKernel")
+    r.check("product: SwiptermKernel" in active,
+            "GuestKit 原生内核 product SwiptermKernel 已链接")
     r.check(re.search(r"^packages:", active, re.M) is not None, "顶层 packages: 未被注释")
     r.check("LUMO_GUESTKIT" in active, "定义了编译旗标 LUMO_GUESTKIT")
     for label in ["Debug", "Release"]:

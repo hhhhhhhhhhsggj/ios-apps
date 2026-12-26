@@ -69,9 +69,13 @@ targets:
         type: folder
       - path: MinisKit/Resources/Alpine
         type: folder
+      - path: MinisKit/Resources/GuestKit
+        type: folder
       - path: MinisKit/Resources/node
         type: folder
       - path: MinisKit/Resources/plugin-runtime
+        type: folder
+      - path: MinisKit/Resources/dsh-plugins
         type: folder
       - path: MinisKit/Resources/creative
         type: folder
@@ -108,6 +112,8 @@ targets:
       # 真实依赖（0.2.2026122101 的预编译 xcframework）；细节与平台限制见 Tests/GuestKit/README.md：
       - package: SwiptermKit
         product: SwiptermKit
+      - package: SwiptermKit
+        product: SwiptermKernel
       - target: MinisKitWidget
         embed: true
       - target: MinisKitWatch

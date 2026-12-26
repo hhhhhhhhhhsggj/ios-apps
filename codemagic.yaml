@@ -175,6 +175,42 @@ workflows:
           bash ISHBuild/prepare-rootfs.sh --packer=python
           cp .ishbuild/ish/LICENSE.md MinisKit/Resources/Alpine/iSH-License.md
           cp .ishbuild/ish/LICENSE.IOS MinisKit/Resources/Alpine/iSH-iOS.txt
+      - name: Audit GuestKit engine API and built-in image
+        script: |
+          set -eu
+          cd MinisKit
+          curl -sSL --retry 3 --max-time 300 -o /tmp/swipterm-0.2.2026122101.tar.gz \\
+            https://codeload.github.com/swipt-automation/SwiptermKit/tar.gz/refs/tags/0.2.2026122101
+          mkdir -p /tmp/swipterm-0.2.2026122101
+          tar xzf /tmp/swipterm-0.2.2026122101.tar.gz -C /tmp/swipterm-0.2.2026122101 --strip-components=1
+          python3 Tests/GuestKit/audit.py --ref /tmp/swipterm-0.2.2026122101 --offline
+
+      - name: Build bundled GuestKit Alpine root image
+        script: |
+          set -eu
+          cd MinisKit
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew list --versions e2fsprogs >/dev/null 2>&1 || brew install e2fsprogs
+          E2FS="$(brew --prefix e2fsprogs)/sbin"
+          ROOTFS="$CM_BUILD_DIR/MinisKit/.ishbuild/work/alpine-rootfs/plain"
+          DEST="$CM_BUILD_DIR/MinisKit/MinisKit/Resources/GuestKit/root"
+          IMG="$DEST/root.ext4"
+          test -x "$E2FS/mke2fs"
+          test -d "$ROOTFS"
+          mkdir -p "$DEST"
+          rm -f "$IMG"
+          # 256 MiB writable ext4 with 4 KiB blocks/inodes; native kernel is in SwiptermKernel.
+          "$E2FS/mke2fs" -q -F -t ext4 -b 4096 -I 256 -m 1 -L guestkit \
+            -E lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0 \
+            -d "$ROOTFS" "$IMG" 256M
+          printf '{"version":2,"disk":"root.ext4"}\n' > "$DEST/swipterm.json"
+          printf 'alpine=3.21.3\nkernel=swipterm-native\n' > "$DEST/.revision"
+          chmod 644 "$DEST/swipterm.json" "$DEST/.revision"
+          "$E2FS/e2fsck" -fn "$IMG" >/tmp/guestkit-e2fsck.log 2>&1 || { cat /tmp/guestkit-e2fsck.log; exit 1; }
+          "$E2FS/dumpe2fs" -h "$IMG" 2>/dev/null | rg 'Block size: *4096|Inode size: *256'
+          ls -lh "$DEST"
+          gzip -9 -c "$IMG" | wc -c
+
       - name: Boot actual ARM64 guest and verify shell I/O, workspace, timeout and interruption
         script: |
           set -eu
@@ -286,7 +322,10 @@ workflows:
           /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 14' "$APP/Info.plist"
           BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
           nm -gU "$BIN" > "$CM_BUILD_DIR/guest-symbols.txt" 2>/dev/null || nm -g "$BIN" > "$CM_BUILD_DIR/guest-symbols.txt"
-          if ! grep -q '_swipterm_boot' "$CM_BUILD_DIR/guest-symbols.txt"; then echo "真实 SwiptermKit 引擎未链接"; exit 1; fi
+          grep -q '_swipterm_boot' "$CM_BUILD_DIR/guest-symbols.txt" || { echo "真实 SwiptermKit 引擎未链接"; exit 1; }
+          grep -q '_swipterm_native_kernel' "$CM_BUILD_DIR/guest-symbols.txt" || { echo "GuestKit 原生内核未链接"; exit 1; }
+          test -f "$APP/GuestKit/root/swipterm.json"
+          test -f "$APP/GuestKit/root/root.ext4"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist"
           rm -rf "$CM_BUILD_DIR/out"

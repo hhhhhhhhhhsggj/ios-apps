@@ -72,6 +72,7 @@ final class NodeHost: ObservableObject {
         seedMainScript()
         copyFile("bootstrap.mjs", to: bootstrapScript)
         copyFile("dsh-host.mjs", to: dshHostScript)
+        seedBundledDSHPlugins()
 
         if let src = bundleNodeDir?.appendingPathComponent("shims/dsh-tools"),
            fm.fileExists(atPath: src.path) {
@@ -84,6 +85,19 @@ final class NodeHost: ObservableObject {
                 appendLog("拷贝 @deepseek-ai/dsh-tools 适配层失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    /// 内置的 DSH 思考强度插件是只读清单；不覆盖用户已安装或修改过的同名插件。
+    private func seedBundledDSHPlugins() {
+        guard let sourceRoot = Bundle.main.resourceURL?.appendingPathComponent("dsh-plugins", isDirectory: true),
+              let dirs = try? fm.contentsOfDirectory(at: sourceRoot, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return }
+        for source in dirs {
+            let dest = pluginsDir.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+            guard !fm.fileExists(atPath: dest.path) else { continue }
+            do { try fm.copyItem(at: source, to: dest) }
+            catch { appendLog("拷贝内置 DSH 插件 \(source.lastPathComponent) 失败：\(error.localizedDescription)") }
+        }
+        DSHInputChipStore.shared.reload()
     }
 
     private func copyFile(_ name: String, to dest: URL) {

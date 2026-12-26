@@ -291,8 +291,9 @@ import SwiptermKit
                     .font(.callout)
                     .foregroundStyle(Color(uiColor: .secondaryLabel))
 
-                infoCard("根镜像目录（首选）", GuestKitRootLocator.defaultRoot.path)
-                infoCard("引擎要求", "目录内有 swipterm.json（version = 2）和 root.ext4，且 root.ext4 的 /boot 里装有小端、4K 页的 ARM64 内核。引擎只能启动这种根目录，不能直接挂裸 ext4 文件或单放的 Image 文件。")
+                infoCard("内置 Linux 镜像", "首次启动会从 App 资源自动安装 Alpine 3.21.3 根镜像并使用原生 ARM64 内核；你也可以通过下方按钮导入自己的完整镜像目录。")
+                infoCard("根镜像目录", GuestKitRootLocator.defaultRoot.path)
+                infoCard("引擎要求", "根目录包含 swipterm.json（version = 2）和可写 root.ext4。App 内置 Alpine 镜像使用随 GuestKit 引擎链接的原生 ARM64 内核，通常不需要镜像内再装内核；也可以导入自己的完整根目录。不能直接选择裸 ext4 文件或单独的 Image。")
                 infoCard("资源与上限", "\(GuestKitConfiguration.resourcePolicyNote) 本 App 自己的上限：回看 \(GuestKitVT.scrollbackLimit) 行、单次启动日志 32 KiB、挂起输出 64 KiB、就绪等待 \(session.configuration.readyTimeoutSeconds) 秒。")
                 infoCard("启动方式", "不运行镜像自带的 init，由客户机代理直接开登录会话（最稳）；账户 \(session.configuration.userName)。若镜像本身可正常开机，可在配置里改成运行 /sbin/init。")
                 infoCard("前台 / 后台", "退到后台先冻结 vCPU（不丢会话）；超过 \(session.configuration.backgroundStopSeconds) 秒还在后台就自动关机释放内存，回前台即恢复。")

@@ -53,6 +53,7 @@ import Foundation
 
 #if canImport(SwiptermKit) && LUMO_GUESTKIT
 import SwiptermKit
+import SwiptermKernel
 #endif
 
 // MARK: - 编译期可用性
@@ -132,6 +133,8 @@ struct GuestKitConfiguration: Sendable {
     var hostname: String = "guestkit"
     /// 指定镜像里已安装的内核 release；nil 表示让引擎挑最合适的一个。
     var kernelRelease: String?
+    /// 内置 Alpine 镜像默认使用随 GuestKit runtime 提供的原生 ARM64 内核，避免镜像内再塞一份大内核。
+    var useNativeKernel = true
     var readyTimeout: Duration = .seconds(180)
     /// App 退到后台后先 `LinuxRuntime.suspend()`；超过这个时长仍在后台就自动关机释放内存。
     var backgroundStopDelay: Duration = .seconds(30)
@@ -168,6 +171,43 @@ enum GuestKitRootLocator {
     /// 首选位置：Application Support/GuestKit/root。
     static var defaultRoot: URL {
         applicationSupport.appendingPathComponent(GuestKitConfiguration.rootRelativePath, isDirectory: true)
+    }
+
+    /// 首次启动优先把 IPA 内置根镜像复制到可写沙盒；用户选择的自有镜像仍可覆盖。
+    /// bundle 中的 ext4 不能直接启动，因为上游会尝试 O_RDWR 并锁定根目录。
+    @discardableResult
+    static func installBundledRootIfNeeded() -> String? {
+        #if canImport(SwiptermKit) && LUMO_GUESTKIT
+        let fm = FileManager.default
+        if LinuxRootImage.isInstalled(at: defaultRoot) { return nil }
+        guard let resources = Bundle.main.resourceURL else {
+            return "无法读取 App 资源目录，未能安装 GuestKit 镜像。"
+        }
+        let bundled = resources.appendingPathComponent("GuestKit/root", isDirectory: true)
+        var bundledIsDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: bundled.path, isDirectory: &bundledIsDirectory), bundledIsDirectory.boolValue else {
+            return "IPA 没有包含 GuestKit/root 内置镜像资源。"
+        }
+        let parent = defaultRoot.deletingLastPathComponent()
+        let staging = parent.appendingPathComponent(".root-bundle-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            try fm.copyItem(at: bundled, to: staging)
+            guard LinuxRootImage.isInstalled(at: staging) else {
+                try? fm.removeItem(at: staging)
+                return "内置 GuestKit 镜像未通过 SwiptermKit 校验。"
+            }
+            if fm.fileExists(atPath: defaultRoot.path) { try fm.removeItem(at: defaultRoot) }
+            try fm.moveItem(at: staging, to: defaultRoot)
+            UserDefaults.standard.set(defaultRoot.path, forKey: "guestkit.rootPath")
+            return nil
+        } catch {
+            try? fm.removeItem(at: staging)
+            return "安装内置 Linux 镜像失败：\(error.localizedDescription)"
+        }
+        #else
+        return "当前构建未链接 GuestKit Linux 引擎。"
+        #endif
     }
 
     /// 依次尝试：环境变量 LUMO_GUESTKIT_ROOT → UserDefaults "guestkit.rootPath" →
@@ -1444,6 +1484,9 @@ private enum GuestKitSignal {
         isSuspendedInBackground = false
         pendingOutput = Data()
 
+        if let error = GuestKitRootLocator.installBundledRootIfNeeded() {
+            appendLog("内置镜像：\(error)\n")
+        }
         let roots = GuestKitRootLocator.candidates()
         searchedRoots = roots.map(\.path)
         let installed = { (url: URL) in LinuxRootImage.isInstalled(at: url) }
@@ -1464,8 +1507,8 @@ private enum GuestKitSignal {
         guard let root = roots.first(where: installed) else {
             let report = GuestKitRootLocator.report(candidates: roots, installed: installed)
             phase = .failed("""
-            没有找到已导入的根镜像目录。需要一个由上游引擎的公开接口（LinuxRootImageBuilder / LinuxRootImage.install / export）装好的根目录：\
-            目录里有 swipterm.json（version = 2）和 root.ext4，并且 root.ext4 的 /boot 里装有小端、4K 页的 ARM64 内核。\
+            没有找到可启动的 GuestKit 根镜像目录。App 首次启动会自动安装内置 Alpine 根镜像；也可以导入一个包含 swipterm.json（version = 2）和 root.ext4 的完整目录。\
+            内置镜像使用引擎原生 ARM64 内核，通常不需要 root.ext4 的 /boot 内再放内核；自有镜像可使用已安装内核路线。\
             引擎只能启动这种「根目录」，不能直接挂一个裸 ext4 文件或单独的 Image 文件。
 
             检查过的位置：
@@ -1481,7 +1524,9 @@ private enum GuestKitSignal {
 
         let config = configuration
         let kernel: LinuxRuntime.Configuration.Kernel
-        if let release = config.kernelRelease, !release.isEmpty {
+        if config.useNativeKernel {
+            kernel = .native(.swipterm)
+        } else if let release = config.kernelRelease, !release.isEmpty {
             kernel = .release(release)
         } else {
             kernel = .installed
@@ -1730,7 +1775,7 @@ private enum GuestKitSignal {
             // 未装内核时上游文案是 "No kernel is installed in the root."。
             let text = error.errorDescription ?? ""
             if text.lowercased().contains("no kernel is installed") {
-                return "根镜像里没有安装内核。请把 4K 页的 ARM64 内核装进 root.ext4 的 /boot（或 /usr/lib/modules 对应位置）。"
+                return "根镜像没有可用内核：内置镜像使用 Swipterm 原生内核；自有镜像请在 root.ext4 中安装受支持的 ARM64 内核。"
             }
             return "没有可启动的内核：" + (text.isEmpty ? "上游没有给出原因。" : text)
         }
@@ -1795,6 +1840,9 @@ private enum GuestKitSignal {
     func shutdown() async {}
     func executeCommand(_ command: String, timeout: TimeInterval = 60) async -> String {
         "error: 当前构建没有链接 GuestKit Linux 引擎"
+    }
+    func importRoot(from source: URL) async -> String {
+        "当前构建未链接 GuestKit Linux 引擎。"
     }
     func send(_ data: Data) {}
     func interrupt() {}

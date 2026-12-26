@@ -222,6 +222,7 @@ final class DSHBridge: ObservableObject {
     }
 
     private func applyStatus(_ status: [String: Any], trusted: Bool) {
+        Task { @MainActor in DSHInputChipStore.shared.reload() }
         let hostState = (status["state"] as? String) ?? "running"
         nodeVersion = (status["node"] as? String) ?? nodeVersion
         warnings = (status["warnings"] as? [String]) ?? []

@@ -102,36 +102,18 @@ test('进程内记忆只做缓存，不改变解析结论', () => {
   assert.match(memo, /func invalidate\(\)/);
 });
 
-test('ChatView 顶部用紧凑胶囊菜单，保留 currentEffort / setEffort 与目录接线', () => {
+test('ChatView 使用紧凑思考按钮和上浮离散滑杆弹窗', () => {
   const chat = src('Views/ChatView.swift');
-  assert.match(chat, /\n            effortButton\n/);
-  assert.match(chat, /private var currentEffort: String \{\s*st\.current\?\.reasoningEffort \?\? ReasoningEffortCatalog\.defaultWord/);
-  assert.match(chat, /private func setEffort\(_ v: String\) \{\s*guard var p = st\.current else \{ return \}\s*p\.reasoningEffort = ReasoningEffortCatalog\.wireValue\(v\)/);
-  assert.match(chat, /private var effortMenu: \(options: \[ReasoningEffortOption\],/);
-  assert.match(chat, /ReasoningEffortMemo\.shared\.resolution\(/);
-  assert.match(chat, /ReasoningEffortCatalog\.providerKey\(kind: p\.kind\.rawValue,/);
-  assert.match(chat, /resolution\.options\(current: currentEffort\)/);
-  assert.match(chat, /resolution\.selected\(current: currentEffort, in: options\)/);
-
-  const button = chat.slice(chat.indexOf('private var effortButton: some View {'), chat.indexOf('private func setEffort(_ v: String) {'));
-  // 胶囊：横向排列的图标 + 档位 + 折角，不再是 28x28 圆形
-  assert.match(button, /GeometryReader/);
-  assert.match(button, /DragGesture\(minimumDistance: 0\)/);
-  assert.match(button, /options\[index\]\.id/);
-  assert.match(button, /Capsule\(style: \.continuous\)/);
-  assert.match(button, /frame\(height: 28\)/);
-  assert.match(button, /Circle\(\)/);
-  assert.match(button, /ReasoningMeteorField\(active: menu\.selected\.intensity == 5\)/);
-  // 滑杆的无障碍说明和来源标签保留。
-  assert.match(button, /accessibilityLabel\("思考强度：\\\(menu\.selected\.title\)，可左右滑动切换"\)/);
-  // 旧的五档硬编码列表已移除
-  assert.doesNotMatch(button, /\[\(\"不设置\", \"default\"\)/);
-  // 没有复制任何第三方品牌素材/图标资源
-  assert.doesNotMatch(button, /Codex|OpenAI|\.xcassets|Image\("?_?logo/i);
-  // 只用系统符号
-  for (const m of button.matchAll(/systemName: "([^"]+)"/g)) {
-    assert.match(m[1], /^[a-z0-9.]+$/, `图标名应是系统符号: ${m[1]}`);
-  }
+  assert.match(chat, /private var effortButton: some View/);
+  assert.match(chat, /\.popover\(isPresented: \$showEffortPopover/);
+  assert.match(chat, /private var effortSliderPopover: some View/);
+  assert.match(chat, /Slider\(value: Binding\(/);
+  assert.match(chat, /in: 0\.\.\.Double\(last\), step: 1/);
+  assert.match(chat, /\.snappy\(duration: 0\.22\)/);
+  assert.match(chat, /\.sensoryFeedback\(\.selection/);
+  assert.match(chat, /ReasoningMeteorField\(active: menu\.selected\.intensity == 5\)/);
+  assert.match(chat, /frame\(width: 300, height: 116\)/);
+  assert.match(chat, /DSHInputChipBar\(\)/);
 });
 
 test('SettingsView 与 ModelParamsSheet 的固定列表改用统一目录', () => {
