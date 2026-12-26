@@ -168,6 +168,17 @@ final class AppState: ObservableObject {
         }
     }
 
+    @discardableResult
+    func setReasoningEffort(_ raw: String?, source: String) -> String? {
+        guard var p = current else { return nil }
+        let old = p.reasoningEffort
+        p.reasoningEffort = ReasoningEffortCatalog.wireValue(raw)
+        update(p)
+        let next = p.reasoningEffort ?? ReasoningEffortCatalog.defaultWord
+        Console.shared.append(.output, "[思考强度] \(source)：\(old ?? ReasoningEffortCatalog.defaultWord) → \(next)")
+        return p.reasoningEffort
+    }
+
     func apiKey(for p: Provider) -> String {
         Keychain.get(p.keyRef) ?? ""
     }

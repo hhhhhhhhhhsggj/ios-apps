@@ -103,7 +103,7 @@ enum ToolBatch {
             return ToolFailure.decorate(err, kind: .arguments, tool: call.name, retries: 0, retrySafe: safe)
         }
 
-        let interactive = ["linux_exec", "ask_user", "install_app", "subagent_wait", "spawn_subagent", "python_exec", "script_run"]
+        let interactive = ["linux_exec", "guestkit_exec", "ask_user", "install_app", "subagent_wait", "spawn_subagent", "python_exec", "script_run"]
         var retries = 0
         var out = ""
         while true {

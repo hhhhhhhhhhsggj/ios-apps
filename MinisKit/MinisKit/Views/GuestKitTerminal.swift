@@ -114,6 +114,8 @@ import SwiptermKit
     @Environment(\.scenePhase) private var scenePhase
     @State private var focusTicket = 0
     @State private var showsInfo = false
+    @State private var showsRootPicker = false
+    @State private var importMessage = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -127,6 +129,18 @@ import SwiptermKit
         .sheet(isPresented: $showsInfo) {
             GuestKitInfoSheet(session: session)
         }
+        .sheet(isPresented: $showsRootPicker) {
+            FolderDocumentPicker { url in
+                guard let url else { return }
+                Task { @MainActor in
+                    importMessage = await session.importRoot(from: url)
+                }
+            }
+            .ignoresSafeArea()
+        }
+        .alert("根镜像导入", isPresented: Binding(get: { !importMessage.isEmpty }, set: { if !$0 { importMessage = "" } })) {
+            Button("好", role: .cancel) { importMessage = "" }
+        } message: { Text(importMessage) }
         .onChange(of: scenePhase) { _, newPhase in
             // 退到后台先 suspend 冻住 vCPU；超过后台阈值仍没人回来就自动关机释放内存；
             // 回前台立刻取消定时器并 resume（不丢会话）。
@@ -272,9 +286,10 @@ import SwiptermKit
             VStack(alignment: .leading, spacing: 14) {
                 Label("GuestKit 增强终端", systemImage: "cpu")
                     .font(.headline)
+                    .foregroundStyle(Color(uiColor: .label))
                 Text("用真实 ARM64 Linux 引擎启动你自己导入的根镜像，走公开接口、解释执行（非 JIT），只在这台设备内运行。")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(uiColor: .secondaryLabel))
 
                 infoCard("根镜像目录（首选）", GuestKitRootLocator.defaultRoot.path)
                 infoCard("引擎要求", "目录内有 swipterm.json（version = 2）和 root.ext4，且 root.ext4 的 /boot 里装有小端、4K 页的 ARM64 内核。引擎只能启动这种根目录，不能直接挂裸 ext4 文件或单放的 Image 文件。")
@@ -282,6 +297,16 @@ import SwiptermKit
                 infoCard("启动方式", "不运行镜像自带的 init，由客户机代理直接开登录会话（最稳）；账户 \(session.configuration.userName)。若镜像本身可正常开机，可在配置里改成运行 /sbin/init。")
                 infoCard("前台 / 后台", "退到后台先冻结 vCPU（不丢会话）；超过 \(session.configuration.backgroundStopSeconds) 秒还在后台就自动关机释放内存，回前台即恢复。")
                 infoCard("卸载", "「引擎信息」面板里可以一键卸载：先关机，再删除本 App 沙盒 GuestKit 目录里的根镜像，并清空日志。")
+
+                Button {
+                    showsRootPicker = true
+                } label: {
+                    Label("导入根镜像目录", systemImage: "folder.badge.plus")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(session.phase.isTransitioning || session.isEngineRunning)
 
                 Button {
                     session.start()
@@ -358,14 +383,15 @@ import SwiptermKit
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: title)
                 .font(.caption.bold())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color(uiColor: .secondaryLabel))
             Text(verbatim: detail)
                 .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(Color(uiColor: .label))
                 .textSelection(.enabled)
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 8))
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -573,6 +599,8 @@ final class GuestKitTerminalSurface: UIView, UIKeyInput {
     private var ctrlLatched = false
     private weak var ctrlButton: UIButton?
     private lazy var keyBar: UIView = self.makeKeyBar()
+    private var pendingFeed = Data()
+    private var feedScheduled = false
 
     // MARK: 生命周期
 
@@ -634,8 +662,18 @@ final class GuestKitTerminalSurface: UIView, UIKeyInput {
 
     func feed(_ data: Data) {
         guard !data.isEmpty else { return }
-        vt.feed(data)
-        setNeedsDisplay()
+        pendingFeed.append(data)
+        // 高频日志只在下一次主线程 runloop 合并绘制，避免每个 stdout 包都触发完整终端重绘。
+        guard !feedScheduled else { return }
+        feedScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let batch = self.pendingFeed
+            self.pendingFeed = Data()
+            self.feedScheduled = false
+            self.vt.feed(batch)
+            self.setNeedsDisplay()
+        }
     }
 
     // MARK: 绘制

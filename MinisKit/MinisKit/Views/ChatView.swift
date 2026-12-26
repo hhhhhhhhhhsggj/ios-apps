@@ -531,6 +531,7 @@ struct ChatView: View {
     /// 与 TerminalPeek 共用同一个偏好键：菜单里可以关掉并重新打开小窗
     @AppStorage("peek.enabled") private var peekEnabled = true
     @State private var effortDragIndex: Int?
+    @State private var showEffortPopover = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1157,6 +1158,8 @@ struct ChatView: View {
             }
             .buttonStyle(.plain)
 
+            DSHInputChipBar()
+
             effortButton
 
             Button {
@@ -1558,9 +1561,41 @@ struct ChatView: View {
         }
     }
 
-    /// Codex 风格的横向思考强度滑杆：点击或拖动圆点即可切换档位。
-    /// 每个档位仍使用 provider 的真实 wireValue，不把视觉档位伪装成已探测能力。
+    /// 输入栏只保留一个紧凑按钮，点击后在上方弹出滑杆，避免挤压输入框。
     private var effortButton: some View {
+        Button {
+            showEffortPopover.toggle()
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(effortMenu.selected.shortTitle)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(effortTint)
+            .padding(.horizontal, 8)
+            .frame(height: 34)
+            .background(effortTint.opacity(0.11), in: Capsule(style: .continuous))
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(effortTint.opacity(0.25), lineWidth: 0.6)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("思考强度：\(effortMenu.selected.title)")
+        .popover(isPresented: $showEffortPopover,
+                 attachmentAnchor: .point(.top),
+                 arrowEdge: .bottom) {
+            effortSliderBody
+                .padding(12)
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    /// 横向思考强度滑杆：点击或拖动圆点即可切换档位。
+    /// 每个档位仍使用 provider 的真实 wireValue，不把视觉档位伪装成已探测能力。
+    private var effortSliderBody: some View {
         let menu = effortMenu
         let options = menu.options
         let selected = max(0, options.firstIndex(where: { $0.id == menu.selected.id }) ?? 0)

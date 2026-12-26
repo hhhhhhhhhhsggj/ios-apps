@@ -36,7 +36,7 @@ struct TerminalTrace: Identifiable, Equatable {
     var secret: Bool { Self.isPrivate(name) }
 
     /// 终端类工具名。`linux_exec` 是 iSH 里的真实 Alpine Linux；`console_exec` 仍是 App 内置终端。
-    static let executables: Set<String> = ["linux_exec", "console_exec", "python_exec", "js_eval", "script_run"]
+    static let executables: Set<String> = ["linux_exec", "guestkit_exec", "console_exec", "python_exec", "js_eval", "script_run"]
 
     /// 明确按私有处理的工具：剪贴板读写、朗读（内容是用户隐私文本）
     static let privateTools: Set<String> = ["clipboard", "speak"]

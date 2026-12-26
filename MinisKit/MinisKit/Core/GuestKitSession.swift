@@ -1180,6 +1180,11 @@ private enum GuestKitSignal {
     private var exitTask: Task<Void, Never>?
     private var backgroundStopTask: Task<Void, Never>?
     private var pendingOutput = Data()
+    /// AI 命令复用现有 PTY 的输出捕获状态；不另开第二个 terminal.read() 竞争泵任务。
+    private var commandMarker: String?
+    private var commandBuffer = Data()
+    private var commandWaiter: CheckedContinuation<String, Never>?
+    private var commandTimeoutTask: Task<Void, Never>?
     private var terminalSize = (columns: UInt16(80), rows: UInt16(24))
     private var isPaused = false
     private var isStopping = false
@@ -1194,6 +1199,38 @@ private enum GuestKitSignal {
 
     // MARK: 对外操作
 
+    /// 从「文件」选择的目录导入为 App 管理的 GuestKit/root。
+    /// 只接受包含 swipterm.json(version=2) 和 root.ext4 的完整根目录，拒绝裸镜像文件。
+    func importRoot(from source: URL) async -> String {
+        guard !phase.isTransitioning, runtime == nil else { return "引擎正在运行或启动，请先关机后再导入。" }
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return "选择的不是目录。请选择包含 swipterm.json 和 root.ext4 的 GuestKit 根目录。"
+        }
+        let diagnosis = GuestKitRootLocator.diagnose(source)
+        guard diagnosis.hasPrefix("目录结构完整") else {
+            return "目录不是可用的 GuestKit 根镜像：\(diagnosis)"
+        }
+        let destination = GuestKitRootLocator.defaultRoot
+        if FileManager.default.fileExists(atPath: destination.path) {
+            return "App 内已有根镜像，请先在「引擎信息」中卸载后再导入。"
+        }
+        let parent = destination.deletingLastPathComponent()
+        let staging = parent.appendingPathComponent(".root-import-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: source, to: staging)
+            try FileManager.default.moveItem(at: staging, to: destination)
+            UserDefaults.standard.set(destination.path, forKey: "guestkit.rootPath")
+            return "根镜像已导入：\(destination.lastPathComponent)。现在可以启动 Linux 引擎。"
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            return "导入失败：\(error.localizedDescription)"
+        }
+    }
+
     /// 启动（或重新启动）引擎。已经就绪且 shell 在跑时什么也不做。
     func start() {
         if phase.isTransitioning { return }
@@ -1204,6 +1241,39 @@ private enum GuestKitSignal {
         bootTask?.cancel()
         phase = .preparing
         bootTask = Task { [weak self] in await self?.boot() }
+    }
+
+    /// 给 AI Agent 的非交互命令执行：复用同一个已登录 PTY，使用唯一标记截取输出。
+    /// 终端读取始终只有 pumpTask 一处，避免 AI 命令与 UI 争抢同一个 terminal.read()。
+    func executeCommand(_ command: String, timeout: TimeInterval = 60) async -> String {
+        guard shell == .running, let terminal else { return "error: GuestKit Linux 引擎尚未启动登录会话" }
+        guard commandMarker == nil else { return "error: 已有一个 Linux Agent 命令在运行" }
+        let clean = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.utf8.count <= 4096, !clean.utf8.contains(0) else { return "error: 命令为空、过长或含非法字节" }
+        let marker = "__LUMO_GUESTKIT_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))__"
+        commandMarker = marker
+        commandBuffer = Data()
+        let script = "set +e; (\(clean)); __lumo_rc=$?; printf '\\n\(marker)%s\\n' \"$__lumo_rc\""
+        return await withCheckedContinuation { continuation in
+            commandWaiter = continuation
+            commandTimeoutTask?.cancel()
+            commandTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(1, min(timeout, 300)) * 1_000_000_000))
+                guard !Task.isCancelled, let self, self.commandMarker == marker else { return }
+                self.finishCommand("error: Linux 命令超过 \(Int(timeout)) 秒没有返回标记，可能仍在运行；若要中断，请在终端按 Ctrl-C。")
+            }
+            Task { await terminal.write(Data((script + "\n").utf8)) }
+        }
+    }
+
+    private func finishCommand(_ result: String) {
+        commandTimeoutTask?.cancel()
+        commandTimeoutTask = nil
+        commandMarker = nil
+        commandBuffer = Data()
+        guard let waiter = commandWaiter else { return }
+        commandWaiter = nil
+        waiter.resume(returning: result)
     }
 
     /// 关机：关终端、停泵、让引擎收回客户机并停掉虚拟机。
@@ -1542,6 +1612,18 @@ private enum GuestKitSignal {
 
     private func deliver(_ data: Data) {
         guard !data.isEmpty else { return }
+        if let marker = commandMarker {
+            commandBuffer.append(data)
+            let text = String(decoding: commandBuffer, as: UTF8.self)
+            if let range = text.range(of: marker) {
+                let output = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let code = tail.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first ?? "0"
+                finishCommand("exit_code=\(code)\n\(output)")
+                return
+            }
+            if commandBuffer.count > 256 * 1024 { commandBuffer = Data(commandBuffer.suffix(128 * 1024)) }
+        }
         if let sink = onOutput {
             sink(data)
         } else {
@@ -1562,6 +1644,7 @@ private enum GuestKitSignal {
     }
 
     private func finishShell(_ description: String) {
+        if commandMarker != nil { finishCommand("error: Linux 登录会话已结束：\(description)") }
         pumpTask?.cancel()
         pumpTask = nil
         exitTask?.cancel()
@@ -1710,6 +1793,9 @@ private enum GuestKitSignal {
 
     func start() {}
     func shutdown() async {}
+    func executeCommand(_ command: String, timeout: TimeInterval = 60) async -> String {
+        "error: 当前构建没有链接 GuestKit Linux 引擎"
+    }
     func send(_ data: Data) {}
     func interrupt() {}
     func resize(columns: Int, rows: Int) {}
