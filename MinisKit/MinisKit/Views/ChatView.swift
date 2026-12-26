@@ -530,6 +530,7 @@ struct ChatView: View {
     @State private var peekActive = true
     /// 与 TerminalPeek 共用同一个偏好键：菜单里可以关掉并重新打开小窗
     @AppStorage("peek.enabled") private var peekEnabled = true
+    @State private var effortDragIndex: Int?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1557,51 +1558,90 @@ struct ChatView: View {
         }
     }
 
-    /// 紧凑胶囊菜单：收起时只有「图标 + 当前档位」，展开后按档位列候选并标注来源
+    /// Codex 风格的横向思考强度滑杆：点击或拖动圆点即可切换档位。
+    /// 每个档位仍使用 provider 的真实 wireValue，不把视觉档位伪装成已探测能力。
     private var effortButton: some View {
         let menu = effortMenu
-        return Menu {
-            ForEach(menu.options) { option in
-                Button {
-                    setEffort(option.id)
-                } label: {
-                    if option.id == menu.selected.id {
-                        Label("\(option.title) · \(option.detail)", systemImage: "checkmark")
-                    } else {
-                        Label(option.title, systemImage: effortIcon(option))
+        let options = menu.options
+        let selected = max(0, options.firstIndex(where: { $0.id == menu.selected.id }) ?? 0)
+        return VStack(spacing: 2) {
+            GeometryReader { geo in
+                let inset: CGFloat = 12
+                let usable = max(1, geo.size.width - inset * 2)
+                let step = options.count > 1 ? usable / CGFloat(options.count - 1) : 0
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(height: 5)
+                    Capsule(style: .continuous)
+                        .fill(effortTint.opacity(0.65))
+                        .frame(width: inset + CGFloat(selected) * step, height: 5)
+                    ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                        let active = index <= selected
+                        Button {
+                            setEffort(option.id)
+                            effortDragIndex = index
+                        } label: {
+                            Circle()
+                                .fill(active ? effortTint : Color(.tertiarySystemFill))
+                                .frame(width: index == selected ? 17 : 9,
+                                       height: index == selected ? 17 : 9)
+                                .overlay {
+                                    if index == selected {
+                                        Circle().stroke(Color.white.opacity(0.9), lineWidth: 2)
+                                    }
+                                }
+                                .shadow(color: index == selected ? effortTint.opacity(0.35) : .clear,
+                                        radius: 4)
+                        }
+                        .buttonStyle(.plain)
+                        .frame(width: 28, height: 28)
+                        .position(x: inset + CGFloat(index) * step, y: geo.size.height / 2)
+                        .accessibilityLabel(option.title)
                     }
                 }
+                .padding(.horizontal, inset)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                    guard options.count > 1 else { return }
+                    let x = min(max(value.location.x - inset, 0), usable)
+                    let index = min(options.count - 1, max(0, Int((x / step).rounded())))
+                    effortDragIndex = index
+                    setEffort(options[index].id)
+                }.onEnded { _ in
+                    effortDragIndex = nil
+                })
             }
-            Divider()
-            Text("候选来源：\(menu.source.label) · \(menu.source.detail)")
-            Text("档位越高思考越久、越贵；自定义词原样发送")
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: effortIcon(menu.selected))
-                    .font(.system(size: 9, weight: .semibold))
-                Text(effortLabel)
-                    .font(.system(size: 11, weight: .bold))
-                    .lineLimit(1)
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 7, weight: .heavy))
-                    .opacity(0.75)
-            }
-            .foregroundStyle(effortTint)
-            .padding(.horizontal, 9)
             .frame(height: 28)
-            .background {
-                Capsule(style: .continuous).fill(effortTint.opacity(0.14))
+
+            HStack {
+                Text("思考")
+                Spacer()
+                Text(menu.selected.title)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(effortTint)
+                Text("· \(menu.source.label)")
+                    .foregroundStyle(.tertiary)
             }
-            .overlay {
-                Capsule(style: .continuous)
-                    .strokeBorder(effortTint.opacity(0.28), lineWidth: 0.6)
-            }
-            .contentShape(Capsule())
+            .font(.system(size: 10))
+            .padding(.horizontal, 8)
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .accessibilityLabel("思考强度：\(menu.selected.title)")
-        .padding(.bottom, 4)
+        .frame(width: activeTheme == .standard ? 178 : 155, height: 45)
+        .padding(.horizontal, 8)
+        .background {
+            Capsule(style: .continuous).fill(effortTint.opacity(0.10))
+        }
+        .overlay {
+            ReasoningMeteorField(active: menu.selected.intensity == 5)
+                .clipShape(Capsule(style: .continuous))
+                .opacity(menu.selected.intensity == 5 ? 1 : 0)
+        }
+        .overlay {
+            Capsule(style: .continuous)
+                .strokeBorder(effortTint.opacity(0.25), lineWidth: 0.6)
+        }
+        .accessibilityLabel("思考强度：\(menu.selected.title)，可左右滑动切换")
+        .padding(.bottom, 2)
     }
 
     private func setEffort(_ v: String) {

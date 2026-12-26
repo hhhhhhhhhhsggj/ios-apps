@@ -115,17 +115,15 @@ test('ChatView 顶部用紧凑胶囊菜单，保留 currentEffort / setEffort �
 
   const button = chat.slice(chat.indexOf('private var effortButton: some View {'), chat.indexOf('private func setEffort(_ v: String) {'));
   // 胶囊：横向排列的图标 + 档位 + 折角，不再是 28x28 圆形
-  assert.match(button, /HStack\(spacing: 4\)/);
+  assert.match(button, /GeometryReader/);
+  assert.match(button, /DragGesture\(minimumDistance: 0\)/);
+  assert.match(button, /options\[index\]\.id/);
   assert.match(button, /Capsule\(style: \.continuous\)/);
-  assert.match(button, /strokeBorder\(effortTint\.opacity\(0\.28\), lineWidth: 0\.6\)/);
   assert.match(button, /frame\(height: 28\)/);
-  assert.doesNotMatch(button, /frame\(width: 28, height: 28\)/);
-  assert.match(button, /Image\(systemName: "chevron\.up"\)/);
-  // 菜单来自目录：ForEach(menu.options)，勾选当前项，展示来源脚注
-  assert.match(button, /ForEach\(menu\.options\)/);
-  assert.match(button, /Label\("\\\(option\.title\) · \\\(option\.detail\)", systemImage: "checkmark"\)/);
-  assert.match(button, /Text\("候选来源：\\\(menu\.source\.label\) · \\\(menu\.source\.detail\)"\)/);
-  assert.match(button, /accessibilityLabel\("思考强度：\\\(menu\.selected\.title\)"\)/);
+  assert.match(button, /Circle\(\)/);
+  assert.match(button, /ReasoningMeteorField\(active: menu\.selected\.intensity == 5\)/);
+  // 滑杆的无障碍说明和来源标签保留。
+  assert.match(button, /accessibilityLabel\("思考强度：\\\(menu\.selected\.title\)，可左右滑动切换"\)/);
   // 旧的五档硬编码列表已移除
   assert.doesNotMatch(button, /\[\(\"不设置\", \"default\"\)/);
   // 没有复制任何第三方品牌素材/图标资源

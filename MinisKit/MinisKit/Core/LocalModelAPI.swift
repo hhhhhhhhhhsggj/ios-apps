@@ -1,11 +1,18 @@
 import Foundation
 import Network
 import UIKit
+import Security
+import Darwin
 
-/// 仅绑定 127.0.0.1；不做局域网监听、不接收工具 schema、不持久化 prompt。
+enum LocalModelScope: String, Sendable { case loopback, lan }
+
+/// 默认只绑定回环；局域网必须显式开启，并用本次启动随机 Bearer 令牌保护。
 @MainActor final class LocalModelAPI: ObservableObject {
     static let shared = LocalModelAPI()
     @Published private(set) var port: UInt16?
+    @Published private(set) var scope: LocalModelScope = .loopback
+    @Published private(set) var token = ""
+    @Published private(set) var lanAddresses: [String] = []
     @Published private(set) var modelName = ""
     @Published private(set) var busy = false
     @Published private(set) var lastError = ""
@@ -14,18 +21,55 @@ import UIKit
     private var requestID: UInt64 = 0
     private let queue = DispatchQueue(label: "lumo.local-model-api", qos: .userInitiated)
     private init() {}
-    var baseURL: String? { port.map { "http://127.0.0.1:\($0)/v1" } }
+    var baseURL: String? {
+        guard let port else { return nil }
+        if scope == .lan, let ip = lanAddresses.first { return "http://\(ip):\(port)/v1" }
+        return "http://127.0.0.1:\(port)/v1"
+    }
 
-    func start(model: URL, requestedPort: UInt16 = 0) async throws -> UInt16 {
+    private static func makeToken() -> String? {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
+        return Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func privateIPv4Addresses() -> [String] {
+        var result: [String] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ptr) == 0 else { return result }
+        defer { freeifaddrs(ptr) }
+        var node = ptr
+        while let current = node {
+            defer { node = current.pointee.ifa_next }
+            guard let addr = current.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+                  (current.pointee.ifa_flags & UInt32(IFF_LOOPBACK)) == 0 else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = String(cString: host)
+            let parts = ip.split(separator: ".").compactMap { Int($0) }
+            guard parts.count == 4, (parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1]))) else { continue }
+            result.append(ip)
+        }
+        return Array(NSOrderedSet(array: result)) as? [String] ?? result
+    }
+
+    func start(model: URL, requestedPort: UInt16 = 0, scope: LocalModelScope = .loopback) async throws -> UInt16 {
         guard model.isFileURL, model.pathExtension.lowercased() == "gguf",
               FileManager.default.fileExists(atPath: model.path) else {
             throw LocalModelAPIError.invalidModel
         }
+        guard requestedPort == 0 || (1024...65535).contains(requestedPort) else { throw LocalModelAPIError.invalidPort }
         stop()
         selectedModel = model
         modelName = "lumo-local"
+        self.scope = scope
+        self.token = scope == .lan ? (Self.makeToken() ?? "") : ""
+        guard scope == .loopback || !token.isEmpty else { throw LocalModelAPIError.tokenUnavailable }
+        lanAddresses = scope == .lan ? Self.privateIPv4Addresses() : []
         let p = NWParameters.tcp
-        p.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: requestedPort) ?? .any)
+        p.includePeerToPeer = false
+        let host: NWEndpoint.Host = scope == .lan ? .ipv4(.any) : .ipv4(.loopback)
+        p.requiredLocalEndpoint = .hostPort(host: host, port: NWEndpoint.Port(rawValue: requestedPort) ?? .any)
         let l = try NWListener(using: p)
         listener = l
         return try await withCheckedThrowingContinuation { continuation in
@@ -54,9 +98,13 @@ import UIKit
     }
 
     func stop() {
+        requestID &+= 1
         listener?.stateUpdateHandler = nil
         listener?.newConnectionHandler = nil
-        listener?.cancel(); listener = nil; port = nil; selectedModel = nil; modelName = ""; busy = false
+        listener?.cancel(); listener = nil
+        port = nil; selectedModel = nil; modelName = ""; busy = false
+        token = ""; scope = .loopback; lanAddresses = []
+        GGUFEngine.shared.stop()
     }
 
     nonisolated private func accept(_ c: NWConnection) {
@@ -87,6 +135,18 @@ import UIKit
         let parts = (head.first ?? "").split(separator: " ")
         guard parts.count >= 2 else { send(400,["error":"bad_request"],connection); return }
         let method = String(parts[0]), path = String(parts[1])
+        let headers = Dictionary(uniqueKeysWithValues: head.dropFirst().compactMap { line -> (String, String)? in
+            let pieces = line.split(separator: ":", maxSplits: 1).map(String.init)
+            guard pieces.count == 2 else { return nil }
+            return (pieces[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), pieces[1].trimmingCharacters(in: .whitespacesAndNewlines))
+        })
+        if scope == .lan {
+            guard let raw = headers["authorization"], raw.lowercased().hasPrefix("bearer "),
+                  raw.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines) == token else {
+                send(401, ["error": "unauthorized"], connection, extra: ["WWW-Authenticate": "Bearer realm=\"Lumo Local\""]); return
+            }
+        }
+        if method == "OPTIONS" { send(405, ["error": "method_not_allowed"], connection, extra: ["Allow": "GET, POST"]); return }
         if method == "GET" && path == "/v1/models" {
             send(200,["object":"list","data":[["id":"lumo-local","object":"model","owned_by":"local"]]],connection); return
         }
@@ -114,15 +174,25 @@ import UIKit
         }
     }
 
-    nonisolated private func send(_ code: Int, _ payload: [String:Any], _ c: NWConnection) {
+    nonisolated private func send(_ code: Int, _ payload: [String:Any], _ c: NWConnection, extra: [String: String] = [:]) {
         let data = (try? JSONSerialization.data(withJSONObject:payload, options:[.fragmentsAllowed])) ?? Data("{}".utf8)
-        let reason = code == 200 ? "OK" : "Error"
-        let head = Data("HTTP/1.1 \(code) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: \(data.count)\r\n\r\n".utf8)
+        let reason = code == 200 ? "OK" : (code == 401 ? "Unauthorized" : code == 405 ? "Method Not Allowed" : "Error")
+        var lines = ["HTTP/1.1 \(code) \(reason)", "Content-Type: application/json; charset=utf-8", "Cache-Control: no-store", "X-Content-Type-Options: nosniff", "Connection: close", "Content-Length: \(data.count)"]
+        for (key, value) in extra { lines.append("\(key): \(value)") }
+        let head = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
         var out = head; out.append(data); c.send(content:out,completion:.contentProcessed { _ in c.cancel() })
     }
 }
 
 enum LocalModelAPIError: LocalizedError {
-    case invalidModel, noPort, stopped
-    var errorDescription: String? { switch self { case .invalidModel: return "先选择已安装的 GGUF 模型"; case .noPort: return "系统未返回监听端口"; case .stopped: return "本地模型服务已停止" } }
+    case invalidModel, invalidPort, tokenUnavailable, noPort, stopped
+    var errorDescription: String? {
+        switch self {
+        case .invalidModel: return "先选择已安装的 GGUF 模型"
+        case .invalidPort: return "端口需为 1024–65535，或设为自动"
+        case .tokenUnavailable: return "无法生成局域网访问令牌，已拒绝启动"
+        case .noPort: return "系统未返回监听端口"
+        case .stopped: return "本地模型服务已停止"
+        }
+    }
 }

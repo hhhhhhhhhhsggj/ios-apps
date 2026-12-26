@@ -75,7 +75,7 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>语音转文字</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>用于你启动的局域网只读服务、连接局域网开发端口或 AltServer。</string>
+    <string>用于你主动启动的局域网开发服务、AltServer，以及手动开启的局域网本地模型 API。局域网模型服务默认关闭，开启后使用一次性令牌和明文 HTTP，请只在可信 Wi‑Fi 使用。</string>
 
     <key>NSBonjourServices</key>
     <array>
