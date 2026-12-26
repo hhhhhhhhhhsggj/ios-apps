@@ -179,7 +179,7 @@ workflows:
         script: |
           set -eu
           cd MinisKit
-          curl -sSL --retry 3 --max-time 300 -o /tmp/swipterm-0.2.2026122101.tar.gz \\
+          curl -sSL --retry 3 --max-time 300 -o /tmp/swipterm-0.2.2026122101.tar.gz \
             https://codeload.github.com/swipt-automation/SwiptermKit/tar.gz/refs/tags/0.2.2026122101
           mkdir -p /tmp/swipterm-0.2.2026122101
           tar xzf /tmp/swipterm-0.2.2026122101.tar.gz -C /tmp/swipterm-0.2.2026122101 --strip-components=1
