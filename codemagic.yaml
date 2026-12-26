@@ -207,7 +207,7 @@ workflows:
           printf 'alpine=3.21.3\nkernel=swipterm-native\n' > "$DEST/.revision"
           chmod 644 "$DEST/swipterm.json" "$DEST/.revision"
           "$E2FS/e2fsck" -fn "$IMG" >/tmp/guestkit-e2fsck.log 2>&1 || { cat /tmp/guestkit-e2fsck.log; exit 1; }
-          "$E2FS/dumpe2fs" -h "$IMG" 2>/dev/null | rg 'Block size: *4096|Inode size: *256'
+          "$E2FS/dumpe2fs" -h "$IMG" 2>/dev/null | grep -E 'Block size: *4096|Inode size: *256'
           ls -lh "$DEST"
           gzip -9 -c "$IMG" | wc -c
 
