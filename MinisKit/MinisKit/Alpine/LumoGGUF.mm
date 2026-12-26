@@ -520,6 +520,22 @@ void lumo_gguf_clear_stop(lumo_gguf_session * session) {
     session->stop.store(false, std::memory_order_relaxed);
 }
 
+void lumo_gguf_update_config(lumo_gguf_session * session,
+                             const lumo_gguf_config * config) {
+    if (session == nullptr || config == nullptr) {
+        return;
+    }
+    // 只覆盖生成期字段；上下文布局字段已由 open 固化，可安全复用模型。
+    session->cfg.max_tokens = config->max_tokens;
+    session->cfg.max_seconds = config->max_seconds;
+    session->cfg.temperature = config->temperature;
+    session->cfg.top_p = config->top_p;
+    session->cfg.top_k = config->top_k;
+    session->cfg.repeat_penalty = config->repeat_penalty;
+    session->cfg.repeat_last_n = config->repeat_last_n;
+    session->cfg.seed = config->seed;
+}
+
 int32_t lumo_gguf_describe(const lumo_gguf_session * session, char * buffer, size_t buffer_size) {
     if (session == nullptr || buffer == nullptr || buffer_size == 0) {
         return LUMO_GGUF_ERR_ARGUMENT;

@@ -6,6 +6,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
     case openAI      // OpenAI 兼容：DeepSeek / Moonshot / 硅基流动 / 通义 / 本地 Ollama ...
     case anthropic   // Claude
     case gemini      // Google
+    case localGGUF   // Lumo 内置 llama.cpp / GGUF，本机离线推理
 
     var id: String { rawValue }
 
@@ -14,6 +15,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable {
         case .openAI:    return "OpenAI 兼容"
         case .anthropic: return "Anthropic"
         case .gemini:    return "Google Gemini"
+        case .localGGUF: return "本地 GGUF"
         }
     }
 }
@@ -41,6 +43,8 @@ struct Provider: Identifiable, Codable, Equatable {
     var extraHeaders: String? = nil
     /// 额外请求体字段，JSON 对象字符串（会合并进 body）
     var extraBody: String? = nil
+    /// 本地 GGUF 只保存 LocalModelStore 的稳定 id；不把绝对沙盒路径写进配置。
+    var localModelID: String? = nil
     /// 从服务端拉取到的模型列表（用于切换）
     var models: [String] = []
 
@@ -146,7 +150,7 @@ extension Provider {
     enum CodingKeys: String, CodingKey {
         case id, kind, name, baseURL, model, keyRef
         case temperature, topP, maxTokens, reasoningEffort, thinkingBudget
-        case systemOverride, extraHeaders, extraBody, models
+        case systemOverride, extraHeaders, extraBody, models, localModelID
     }
 
     init(from decoder: Decoder) throws {
@@ -168,6 +172,7 @@ extension Provider {
         extraHeaders = try c.decodeIfPresent(String.self, forKey: .extraHeaders)
         extraBody = try c.decodeIfPresent(String.self, forKey: .extraBody)
         models = try c.decodeIfPresent([String].self, forKey: .models) ?? []
+        localModelID = try c.decodeIfPresent(String.self, forKey: .localModelID)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -187,6 +192,7 @@ extension Provider {
         try c.encodeIfPresent(extraHeaders, forKey: .extraHeaders)
         try c.encodeIfPresent(extraBody, forKey: .extraBody)
         try c.encode(models, forKey: .models)
+        try c.encodeIfPresent(localModelID, forKey: .localModelID)
     }
 }
 
@@ -215,6 +221,8 @@ enum ModelSuggestions {
                     "claude-3-5-haiku-20241022"]
         case .gemini:
             return ["gemini-2.0-flash", "gemini-2.5-pro", "gemini-1.5-flash"]
+        case .localGGUF:
+            return ["lumo-local"]
         }
     }
 }

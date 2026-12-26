@@ -174,10 +174,14 @@ public struct GGUFBudget: Sendable, Equatable {
 /// 桥在 open 时就建好上下文与采样器链（`s->cfg` 也会被 generate 读取 max_tokens/max_seconds），
 /// 所以其中任何一项变了都必须重开 session —— 否则「改预算/改温度」对已加载的模型完全不生效。
 fileprivate struct GGUFLoadKey: Equatable {
+    // 只有会改变 llama 上下文/权重布局的字段才参与加载指纹。
+    // 采样参数在每轮生成前通过 lumo_gguf_update_config 更新，避免换温度就重载数百 MB 权重。
     let nCtx: UInt32
     let nBatch: UInt32
     let threads: Int32
     let gpuLayers: Int32
+    let flags: UInt32
+    // 保留采样字段用于诊断/兼容旧契约；它们不参与 Equatable 加载指纹。
     let maxTokens: UInt32
     let maxSeconds: UInt32
     let temperature: Float
@@ -186,13 +190,13 @@ fileprivate struct GGUFLoadKey: Equatable {
     let repeatPenalty: Float
     let repeatLastN: Int32
     let seed: UInt32
-    let flags: UInt32
 
     init(_ c: lumo_gguf_config) {
         nCtx = c.n_ctx
         nBatch = c.n_batch
         threads = c.n_threads
         gpuLayers = c.n_gpu_layers
+        flags = c.flags
         maxTokens = c.max_tokens
         maxSeconds = c.max_seconds
         temperature = c.temperature
@@ -201,7 +205,12 @@ fileprivate struct GGUFLoadKey: Equatable {
         repeatPenalty = c.repeat_penalty
         repeatLastN = c.repeat_last_n
         seed = c.seed
-        flags = c.flags
+    }
+
+    static func == (lhs: GGUFLoadKey, rhs: GGUFLoadKey) -> Bool {
+        lhs.nCtx == rhs.nCtx && lhs.nBatch == rhs.nBatch &&
+        lhs.threads == rhs.threads && lhs.gpuLayers == rhs.gpuLayers &&
+        lhs.flags == rhs.flags
     }
 }
 
@@ -622,6 +631,9 @@ public final class GGUFEngine: ObservableObject {
             return
         }
 
+        // 采样参数不参与加载指纹：每轮只更新生成期配置，避免重复加载权重。
+        withUnsafePointer(to: &config) { lumo_gguf_update_config(session, $0) }
+
         // 2) 开跑前清停止位（与 stop() 互斥），并核对加载途中是否已被停止。
         //    stop() 先置 stopFlag 再调 requestStop，因此这里“清完再看 flag”不会漏掉任何停止请求：
         //    · 停止发生在清位之前 → flag 已置位，这里直接返回 cancelled；
@@ -679,6 +691,13 @@ public final class GGUFEngine: ObservableObject {
     }
 
     nonisolated private static func text(from buffer: [CChar]) -> String {
+        buffer.withUnsafeBufferPointer { pointer in
+            guard let base = pointer.baseAddress else { return "" }
+            return String(cString: base)
+        }
+    }
+}
+-> String {
         buffer.withUnsafeBufferPointer { pointer in
             guard let base = pointer.baseAddress else { return "" }
             return String(cString: base)

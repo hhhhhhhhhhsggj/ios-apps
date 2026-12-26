@@ -24,8 +24,7 @@ final class BrowserBus: NSObject, ObservableObject {
     @Published var urlText = ""
     @Published var loading = false
     @Published var lastAction = ""
-    /// 用户手动操作后，把页面内容交给对话
-    @Published var handoff: String?
+    /// 页面正文只由用户明确点击“把这一页交给 AI”时生成，不作为自动状态推送。
     /// 最近操作记录（给用户看 AI 在干什么）
     @Published var actions: [String] = []
     /// AI 正在操作：锁定界面，防止误触打断
@@ -145,13 +144,13 @@ final class BrowserBus: NSObject, ObservableObject {
         if actions.count > 40 { actions.removeFirst(20) }
     }
 
-    /// 把当前页面内容交给对话输入框
-    func handoffToAI(limit: Int = 3000) async {
+    /// 仅在用户明确点击按钮后读取并返回页面内容；不修改 ChatEngine.draft。
+    func handoffToAI(limit: Int = 3000) async -> String {
         let text = await readText(limit: limit)
         let title = pageTitle
         let url = urlText
-        handoff = "【当前页面】\(title)\n\(url)\n\n\(text)"
         closeByUser()
+        return "【当前页面】\(title)\n\(url)\n\n\(text)"
     }
 
     static func normalize(_ raw: String) -> URL? {
@@ -457,7 +456,10 @@ struct WebSheet: View {
                 }
 
                 Button {
-                    Task { await bus.handoffToAI() }
+                    Task {
+                        let page = await bus.handoffToAI()
+                        ChatEngine.shared.draft = page
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "wand.and.stars")

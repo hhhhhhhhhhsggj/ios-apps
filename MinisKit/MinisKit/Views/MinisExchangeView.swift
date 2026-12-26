@@ -1,29 +1,30 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 /// One foreground selection, no stored bookmark, no automatic background scans.
 @MainActor struct MinisExchangeView: View {
     @State private var folder: URL?
-    @State private var picker = false
     @State private var running = false
     @State private var exporting = false
     @State private var confirm = false
     @State private var authorized = false
     @State private var result = "尚未同步"
     @State private var date: Date?
+    @State private var bookmark: Data?
     var body: some View {
         Form {
             Section("共享位置") {
                 Toggle("使用授权的文件夹",isOn:Binding(get:{folder != nil},set:{ on in
-                    if on { picker = true } else { folder=nil; authorized=false; result="已断开，不保留文件夹授权"; date=nil }
+                    if on { chooseFolder() } else { folder?.stopAccessingSecurityScopedResource(); folder=nil; authorized=false; bookmark=nil; UserDefaults.standard.removeObject(forKey: "minis.exchange.folder.bookmark"); result="已断开，不保留文件夹授权"; date=nil }
                 })).disabled(running)
                 if let folder {
                     LabeledContent("文件夹",value:folder.lastPathComponent)
-                    Button("更换文件夹…",systemImage:"folder.badge.gearshape") { picker=true }.disabled(running)
+                    Button("更换文件夹…",systemImage:"folder.badge.gearshape") { chooseFolder() }.disabled(running)
                     Text("若目录为空，先在系统“文件”中把文件复制到这里；选择文件夹不会自动把云端/其它 App 的私有内容导入。")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Button("打开文件夹…",systemImage:"folder") { picker=true }
+                    Button("打开文件夹…",systemImage:"folder") { chooseFolder() }
                         .buttonStyle(.borderedProminent).disabled(running)
                     Text("点此打开 iOS 文件选择器，选择共享位置后，再手动授权并同步。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -50,19 +51,10 @@ import UniformTypeIdentifiers
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }.navigationTitle("Minis 文件交换")
-        .fileImporter(isPresented:$picker, allowedContentTypes:[.folder]) { selection in
-            switch selection {
-            case .success(let url):
-                guard !Self.isInsideExchange(url) else {
-                    folder=nil; authorized=false; result="不能选择 Minis 自己的工作目录 work/Exchange，请改用「文件」里的专用文件夹"; date=nil
-                    return
-                }
-                folder=url; authorized=false; result="已选文件夹，等待手动授权并确认同步"; date=nil
-            case .failure(let error): result=error.localizedDescription
-            }
-        }
+        .onAppear { restoreBookmark() }
         .onDisappear {
-            // 离开页面即放弃本次文件夹授权，不保留可复用的安全作用域访问。
+            // 页面离开时结束当前访问，但保留书签；下次进入由系统重新解析授权。
+            if let folder { folder.stopAccessingSecurityScopedResource() }
             folder=nil; authorized=false
         }
         .confirmationDialog(exporting ? "将 Exchange 中的文件发送到所选目录？" : "将所选目录的文件复制到 Exchange？",isPresented:$confirm,titleVisibility:.visible) {
@@ -76,6 +68,48 @@ import UniformTypeIdentifiers
         let chosen=url.standardizedFileURL.resolvingSymlinksInPath().path
         let root=local.standardizedFileURL.resolvingSymlinksInPath().path
         return chosen == root || chosen.hasPrefix(root + "/")
+    }
+
+    private func chooseFolder() {
+        FilePick.pickFolder { url in
+            guard let url else { return }
+            guard !Self.isInsideExchange(url) else {
+                result = "不能选择 Minis 自己的工作目录 work/Exchange，请改用「文件」里的专用文件夹"
+                return
+            }
+            guard url.startAccessingSecurityScopedResource() else {
+                result = "系统未授予文件夹访问权，请在「文件」中重新选择并允许访问。"
+                return
+            }
+            do {
+                bookmark = try url.bookmarkData(options: .minimalBookmark,
+                                                includingResourceValuesForKeys: nil,
+                                                relativeTo: nil)
+                UserDefaults.standard.set(bookmark, forKey: "minis.exchange.folder.bookmark")
+                folder?.stopAccessingSecurityScopedResource()
+                folder = url; authorized = false; result = "已选文件夹，等待手动授权并确认同步"; date = nil
+            } catch {
+                url.stopAccessingSecurityScopedResource()
+                result = "无法保存文件夹授权：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func restoreBookmark() {
+        guard let data = UserDefaults.standard.data(forKey: "minis.exchange.folder.bookmark") else { return }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [.withoutUI], relativeTo: nil,
+                                 bookmarkDataIsStale: &stale), !Self.isInsideExchange(url),
+              url.startAccessingSecurityScopedResource() else {
+            result = "文件夹授权已失效，请重新点击「打开文件夹」。"
+            return
+        }
+        folder = url; bookmark = data
+        if stale, let refreshed = try? url.bookmarkData(options: .minimalBookmark,
+                                                         includingResourceValuesForKeys: nil,
+                                                         relativeTo: nil) {
+            UserDefaults.standard.set(refreshed, forKey: "minis.exchange.folder.bookmark")
+        }
     }
 
     private func sync() {

@@ -56,6 +56,7 @@ private final class ScopedFile {
 struct LocalModelMarket: View {
     @ObservedObject private var store: LocalModelStore
     private let open: (URL) -> Void
+    private let useInChat: ((LocalModelEntry) -> Void)?
 
     /// 选中的文件及其安全作用域访问（取消 / 关闭页面 / 导入结束都会释放）
     @State private var candidateFile: ScopedFile?
@@ -69,8 +70,10 @@ struct LocalModelMarket: View {
     @State private var actionError: String?
     @State private var notice: String?
 
-    init(open: @escaping (URL) -> Void) {
+    init(open: @escaping (URL) -> Void,
+         useInChat: ((LocalModelEntry) -> Void)? = nil) {
         self.open = open
+        self.useInChat = useInChat
         self._store = ObservedObject(wrappedValue: LocalModelStore.shared)
     }
 
@@ -626,6 +629,11 @@ struct LocalModelMarket: View {
             VStack(spacing: 8) {
                 primaryButton("用这个模型", icon: "play.circle.fill") {
                     openEntry(entry)
+                }
+                if useInChat != nil {
+                    secondaryButton("用于主聊天", icon: "bubble.left.and.bubble.right") {
+                        useInChat?(entry)
+                    }
                 }
                 HStack(spacing: 8) {
                     secondaryButton(verified ? "重新校验" : "校验", icon: "checkmark.shield") {

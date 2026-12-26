@@ -9,7 +9,9 @@ import Darwin
 // 覆盖：默认不启动、仅回环监听、端口可设、MIME、GET/HEAD、大文件分块、目录重定向、
 //       路径越界/编码绕过/符号链接/隐藏文件拒绝、Host 校验、方法限制、
 //       /api/health 与 /api/files 真实状态、日志脱敏、并发上限、请求头超时、
-//       停止/重启、局域网确认与令牌/ Cookie 访问控制、随机令牌轮换。
+//       停止/重启、局域网确认与令牌/ Cookie 访问控制、随机令牌轮换、
+//       OPTIONS 预检与仅回环源 CORS、POST/PUT/PATCH/DELETE + 有限 JSON 请求体、
+//       /api/echo 回显（只回显请求头名/查询键名）、/api/state 内存动态状态。
 
 struct TestFailure: Error, CustomStringConvertible {
     let message: String
@@ -124,6 +126,23 @@ struct DevServerCheck {
         return try rawRequest(port: port, lines.joined(separator: "\r\n"))
     }
 
+    /// 带请求体的原始请求（Content-Length 自动补齐，除非调用方自己给了）。
+    static func requestBody(port: UInt16, method: String, path: String, host: String? = nil, headers: [String: String] = [:], body: String, timeout: TimeInterval = 5) throws -> RawResponse {
+        var lines = ["\(method) \(path) HTTP/1.1"]
+        if let host = host { lines.append("Host: \(host)") }
+        lines.append("Connection: close")
+        let hasLength = headers.keys.contains { $0.lowercased() == "content-length" }
+        for key in headers.keys.sorted() {
+            if let value = headers[key] { lines.append("\(key): \(value)") }
+        }
+        if !hasLength {
+            lines.append("Content-Length: \(body.utf8.count)")
+        }
+        lines.append("")
+        lines.append("")
+        return try rawRequest(port: port, lines.joined(separator: "\r\n") + body, timeout: timeout)
+    }
+
     static func openStalled(port: UInt16, partial: String = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n") -> Int32 {
         let fd = connectSocket(port: port)
         precondition(fd >= 0, "stalled connect")
@@ -210,7 +229,7 @@ struct DevServerCheck {
         try expect(!symServer.snapshot().isRunning, "拒绝启动后不应运行")
 
         // 2) 本机服务器
-        let server = DevHTTPServer(workRoot: work, maxConcurrency: 2, headerTimeout: 0.4, sendTimeout: 5, chunkSize: 64 * 1024, maxLogs: 100)
+        let server = DevHTTPServer(workRoot: work, maxConcurrency: 2, headerTimeout: 0.4, sendTimeout: 5, chunkSize: 64 * 1024, maxLogs: 100, bodyTimeout: 0.4)
         let port = try server.start(port: 0, exposure: .loopbackOnly)
         try expect(port >= 1024, "自动分配端口应有效")
         let running = server.snapshot()
@@ -292,18 +311,172 @@ struct DevServerCheck {
         let dupHost = try rawRequest(port: port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
         try expect(dupHost.status == 400, "重复 Host 应 400")
 
-        // 8) 方法限制与不接受请求体
+        // 8) 方法策略：静态站点只读，只读接口拒绝写方法，OPTIONS 是预检
         let post = try request(port: port, method: "POST", path: "/", host: "127.0.0.1:\(port)")
-        try expect(post.status == 405 && post.headers["allow"] == "GET, HEAD", "POST 应 405 且 Allow 正确")
-        try expect(post.headers["access-control-allow-origin"] == nil, "405 不应带 CORS 头")
+        try expect(post.status == 405 && post.headers["allow"] == "GET, HEAD, OPTIONS", "静态站点 POST 应 405 且 Allow 正确：\(post.headers["allow"] ?? "nil")")
+        try expect(post.headers["access-control-allow-origin"] == nil, "无 Origin 时不应带 CORS 头")
+        let putStatic = try request(port: port, method: "PUT", path: "/index.html", host: "127.0.0.1:\(port)")
+        try expect(putStatic.status == 405, "静态站点 PUT 应 405，实际 \(putStatic.status)")
         let deleteAPI = try request(port: port, method: "DELETE", path: "/api/health", host: "127.0.0.1:\(port)")
-        try expect(deleteAPI.status == 405, "DELETE 应 405")
+        try expect(deleteAPI.status == 405, "DELETE /api/health 应 405，实际 \(deleteAPI.status)")
+        try expect(deleteAPI.headers["allow"] == "GET, HEAD, OPTIONS", "/api/health 只应允许只读方法：\(deleteAPI.headers["allow"] ?? "nil")")
+        let postFiles = try request(port: port, method: "POST", path: "/api/files", host: "127.0.0.1:\(port)")
+        try expect(postFiles.status == 405, "POST /api/files 应 405，实际 \(postFiles.status)")
+        let unknownPost = try request(port: port, method: "POST", path: "/api/nope", host: "127.0.0.1:\(port)")
+        try expect(unknownPost.status == 404, "未知 API 的写方法应 404，实际 \(unknownPost.status)")
         let options = try request(port: port, method: "OPTIONS", path: "/", host: "127.0.0.1:\(port)")
-        try expect(options.status == 405, "OPTIONS 应 405")
+        try expect(options.status == 204, "OPTIONS 预检应 204，实际 \(options.status)")
+        try expect(options.headers["allow"] == "GET, HEAD, OPTIONS", "OPTIONS Allow 应只列只读方法：\(options.headers["allow"] ?? "nil")")
+        try expect(options.headers["access-control-allow-origin"] == nil, "无 Origin 的预检不应发 CORS 头")
+        try expect(options.body.isEmpty, "预检不应有响应体")
         let withBody = try rawRequest(port: port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
-        try expect(withBody.status == 400, "带请求体应 400")
+        try expect(withBody.status == 400, "GET 带请求体应 400，实际 \(withBody.status)")
+        let deleteWithBody = try rawRequest(port: port, "DELETE /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        try expect(deleteWithBody.status == 400, "DELETE 带请求体应 400，实际 \(deleteWithBody.status)")
+        let chunked = try rawRequest(port: port, "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        try expect(chunked.status == 400, "分块请求体应被拒绝，实际 \(chunked.status)")
         let absolute = try rawRequest(port: port, "GET http://127.0.0.1/index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         try expect(absolute.status == 400, "绝对形式请求目标应 400")
+
+        // 8b) CORS：只回显白名单内的回环源，永不通配、不带凭据
+        let loopbackOrigin = "http://localhost:5173"
+        let preflight = try request(port: port, method: "OPTIONS", path: "/api/echo", host: "127.0.0.1:\(port)", headers: ["Origin": loopbackOrigin, "Access-Control-Request-Method": "POST"])
+        try expect(preflight.status == 204, "本机源预检应 204，实际 \(preflight.status)")
+        try expect(preflight.headers["access-control-allow-origin"] == loopbackOrigin, "预检应回显本机源：\(preflight.headers["access-control-allow-origin"] ?? "nil")")
+        try expect(preflight.headers["allow"] == "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE", "预检 Allow 应列出该接口全部方法：\(preflight.headers["allow"] ?? "nil")")
+        try expect(preflight.headers["access-control-allow-methods"]?.contains("POST") == true, "预检应声明允许方法")
+        try expect(preflight.headers["access-control-allow-headers"]?.lowercased().contains("content-type") == true, "预检应声明允许请求头")
+        try expect(preflight.headers["access-control-max-age"] == "600", "预检应给出 Max-Age")
+        try expect(preflight.headers["vary"]?.contains("Origin") == true, "CORS 响应应带 Vary: Origin")
+        try expect(preflight.headers["access-control-allow-credentials"] == nil, "不应下发 Allow-Credentials")
+        try expect(preflight.body.isEmpty, "预检不应有响应体")
+        let evilPreflight = try request(port: port, method: "OPTIONS", path: "/api/echo", host: "127.0.0.1:\(port)", headers: ["Origin": "https://evil.example"])
+        try expect(evilPreflight.status == 403, "非本机源预检应 403，实际 \(evilPreflight.status)")
+        try expect(evilPreflight.headers["access-control-allow-origin"] == nil, "被拒源不应拿到 CORS 头")
+        let evilGet = try request(port: port, path: "/api/health", host: "127.0.0.1:\(port)", headers: ["Origin": "https://evil.example"])
+        try expect(evilGet.status == 200 && evilGet.headers["access-control-allow-origin"] == nil, "被拒源 GET 不应带 CORS 头")
+        let sitePreflight = try request(port: port, method: "OPTIONS", path: "/index.html", host: "127.0.0.1:\(port)", headers: ["Origin": "http://127.0.0.1:3000"])
+        try expect(sitePreflight.status == 204 && sitePreflight.headers["allow"] == "GET, HEAD, OPTIONS", "静态站点预检只允许读取")
+        try expect(sitePreflight.headers["access-control-allow-methods"] == "GET, HEAD, OPTIONS", "静态站点 CORS 只能声明只读方法：\(sitePreflight.headers["access-control-allow-methods"] ?? "nil")")
+        let corsGet = try request(port: port, path: "/api/health", host: "127.0.0.1:\(port)", headers: ["Origin": "http://127.0.0.1:3000"])
+        try expect(corsGet.headers["access-control-allow-origin"] == "http://127.0.0.1:3000", "本机源 GET 应回显 CORS 头")
+        try expect(corsGet.headers["access-control-allow-origin"] != "*", "绝不能返回通配符")
+        let noOrigin = try request(port: port, path: "/api/health", host: "127.0.0.1:\(port)")
+        try expect(noOrigin.headers["access-control-allow-origin"] == nil, "无 Origin 不应发送 CORS 头")
+        let nullOrigin = try request(port: port, path: "/api/health", host: "127.0.0.1:\(port)", headers: ["Origin": "null"])
+        try expect(nullOrigin.headers["access-control-allow-origin"] == nil, "null 源不应拿到 CORS 头")
+
+        // 8c) POST/PUT/PATCH/DELETE 与有限 JSON 请求体 + /api/echo
+        let secretBody = "body-secret-value-\(UUID().uuidString)"
+        let echoBody = "{\"hello\":\"world\",\"n\":7,\"secret\":\"\(secretBody)\"}"
+        let echo = try requestBody(port: port, method: "POST", path: "/api/echo?x=1&token=hidden-token-value", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json", "X-DevServer-Token": "echo-header-secret-value"], body: echoBody)
+        try expect(echo.status == 200, "POST /api/echo 应 200，实际 \(echo.status)")
+        try expect(echo.headers["content-type"]?.hasPrefix("application/json") == true, "echo 应返回 JSON")
+        guard let echoObj = try JSONSerialization.jsonObject(with: echo.body) as? [String: Any] else {
+            throw TestFailure(message: "echo 不是 JSON 对象")
+        }
+        try expect((echoObj["ok"] as? Bool) == true && (echoObj["method"] as? String) == "POST", "echo 应回显方法")
+        try expect((echoObj["path"] as? String) == "/api/echo", "echo 应回显脱敏路径")
+        try expect((echoObj["json"] as? Bool) == true && (echoObj["bodyBytes"] as? Int) == echoBody.utf8.count, "echo 应报告真实 body 字节数")
+        let echoedBody = echoObj["body"] as? [String: Any]
+        try expect((echoedBody?["hello"] as? String) == "world" && (echoedBody?["secret"] as? String) == secretBody, "echo 应回显调用方自己的 JSON 对象")
+        let queryKeys = echoObj["queryKeys"] as? [String] ?? []
+        try expect(queryKeys == ["x"], "echo 只应列出查询键名且不含 token：\(queryKeys)")
+        let headerNames = echoObj["headerNames"] as? [String] ?? []
+        try expect(headerNames.contains("content-type") && headerNames.contains("x-devserver-token"), "echo 应列出请求头名：\(headerNames)")
+        try expect((echoObj["headerCount"] as? Int) == headerNames.count, "echo headerCount 应真实")
+        try expect(!echo.text.contains("hidden-token-value"), "echo 不应回显查询参数值")
+        try expect(!echo.text.contains("echo-header-secret-value"), "echo 不应回显请求头值")
+        try expect(!echo.text.contains(base.path), "echo 不应包含绝对路径")
+        let echoPut = try requestBody(port: port, method: "PUT", path: "/api/echo", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json; charset=utf-8"], body: "{\"a\":1}")
+        let echoPutObj = try JSONSerialization.jsonObject(with: echoPut.body) as? [String: Any]
+        try expect(echoPut.status == 200 && (echoPutObj?["method"] as? String) == "PUT", "PUT /api/echo 应 200")
+        let echoPatch = try requestBody(port: port, method: "PATCH", path: "/api/echo", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json"], body: "{\"b\":true}")
+        try expect(echoPatch.status == 200, "PATCH /api/echo 应 200，实际 \(echoPatch.status)")
+        let echoDelete = try request(port: port, method: "DELETE", path: "/api/echo", host: "127.0.0.1:\(port)")
+        let echoDeleteObj = try JSONSerialization.jsonObject(with: echoDelete.body) as? [String: Any]
+        try expect(echoDelete.status == 200 && (echoDeleteObj?["method"] as? String) == "DELETE" && (echoDeleteObj?["json"] as? Bool) == false, "DELETE /api/echo 应 200 且无 body")
+        let echoGet = try request(port: port, path: "/api/echo", host: "127.0.0.1:\(port)")
+        try expect(echoGet.status == 200 && echoGet.headers["content-type"]?.hasPrefix("application/json") == true, "GET /api/echo 应返回接口说明")
+        let echoHead = try request(port: port, method: "HEAD", path: "/api/echo", host: "127.0.0.1:\(port)")
+        try expect(echoHead.status == 200 && echoHead.body.isEmpty, "HEAD /api/echo 不应有响应体")
+        // 请求体校验：Content-Type / 非法 JSON / 非对象 / 空体 / 超限 / 压缩
+        let wrongType = try requestBody(port: port, method: "POST", path: "/api/echo", host: "127.0.0.1:\(port)", headers: ["Content-Type": "text/plain"], body: "hello")
+        try expect(wrongType.status == 415, "非 JSON Content-Type 应 415，实际 \(wrongType.status)")
+        let noType = try requestBody(port: port, method: "POST", path: "/api/echo", host: "127.0.0.1:\(port)", body: "{\"a\":1}")
+        try expect(noType.status == 415, "缺少 Content-Type 应 415，实际 \(noType.status)")
+        try expect(noType.text.contains("只接受 application/json"), "415 应说明只接受 application/json")
+        let badJSON = try requestBody(port: port, method: "POST", path: "/api/echo", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json"], body: "{oops")
+        try expect(badJSON.status == 400, "非法 JSON 应 400，实际 \(badJSON.status)")
+        let arrayBody = try requestBody(port: port, method: "POST", path: "/api/echo", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json"], body: "[1,2,3]")
+        try expect(arrayBody.status == 400, "非对象 JSON 应 400，实际 \(arrayBody.status)")
+        let emptyBody = try rawRequest(port: port, "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        try expect(emptyBody.status == 400, "空请求体应 400，实际 \(emptyBody.status)")
+        let tooBig = try rawRequest(port: port, "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: \(DevBodyPolicy.maxBodyBytes + 1)\r\nConnection: close\r\n\r\n")
+        try expect(tooBig.status == 413, "超过上限的请求体应 413（请求体过大），实际 \(tooBig.status)")
+        let gzipBody = try rawRequest(port: port, "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        try expect(gzipBody.status == 415, "压缩请求体应 415，实际 \(gzipBody.status)")
+        // 请求体不完整：bodyTimeout 到点后断开，不挂住连接
+        let partialBody = openStalled(port: port, partial: "POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"a\":")
+        try expect(socketClosed(fd: partialBody, timeout: 3), "请求体超时后连接应关闭")
+        close(partialBody)
+        let idleAfterBody = awaitIdle(server, timeout: 3.0)
+        try expect(idleAfterBody, "请求体超时后活动连接应归零")
+        let bodyLogs = server.snapshot().logs
+        try expect(bodyLogs.contains { $0.note.contains("请求体超时") }, "日志应记录请求体超时")
+        let bodyLogJSON = String(decoding: try JSONEncoder().encode(bodyLogs), as: UTF8.self)
+        try expect(!bodyLogJSON.contains(secretBody), "日志泄露了请求体内容")
+        try expect(!bodyLogJSON.contains("echo-header-secret-value"), "日志泄露了请求头值")
+
+        // 8d) /api/state：只存在于内存里的动态状态
+        let filesBeforeState = try request(port: port, path: "/api/files", host: "127.0.0.1:\(port)")
+        let filesBeforeObj = try JSONSerialization.jsonObject(with: filesBeforeState.body) as? [String: Any]
+        let countBeforeState = filesBeforeObj?["count"] as? Int ?? -1
+        let state0 = try request(port: port, path: "/api/state", host: "127.0.0.1:\(port)")
+        guard let state0Obj = try JSONSerialization.jsonObject(with: state0.body) as? [String: Any] else {
+            throw TestFailure(message: "state 不是 JSON 对象")
+        }
+        try expect(state0.status == 200 && (state0Obj["ok"] as? Bool) == true, "GET /api/state 应 200 JSON")
+        try expect((state0Obj["storage"] as? String) == "memory", "state 应说明只存内存")
+        try expect((state0Obj["count"] as? Int) == 0, "初始状态应为空")
+        let revision0 = state0Obj["revision"] as? Int ?? -1
+        let statePost = try requestBody(port: port, method: "POST", path: "/api/state", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json"], body: "{\"theme\":\"dark\",\"zoom\":2,\"flag\":true}")
+        guard let statePostObj = try JSONSerialization.jsonObject(with: statePost.body) as? [String: Any] else {
+            throw TestFailure(message: "state POST 不是 JSON")
+        }
+        try expect(statePost.status == 200, "POST /api/state 应 200，实际 \(statePost.status)")
+        try expect((statePostObj["applied"] as? [String])?.contains("theme") == true, "POST 应返回 applied")
+        try expect((statePostObj["count"] as? Int) == 3, "POST 后应有 3 个键")
+        try expect((statePostObj["revision"] as? Int) == revision0 + 1, "POST 应递增 revision")
+        let stateGet = try request(port: port, path: "/api/state", host: "127.0.0.1:\(port)")
+        let stateGetObj = try JSONSerialization.jsonObject(with: stateGet.body) as? [String: Any]
+        let stateValues = stateGetObj?["values"] as? [String: Any] ?? [:]
+        try expect((stateValues["theme"] as? String) == "dark", "state 应保留字符串值")
+        try expect((stateValues["zoom"] as? NSNumber)?.doubleValue == 2, "state 应保留数值")
+        try expect((stateValues["flag"] as? NSNumber)?.boolValue == true, "state 应保留布尔值")
+        let statePatch = try requestBody(port: port, method: "PATCH", path: "/api/state", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json"], body: "{\"theme\":\"light\",\"nope\":1}")
+        let statePatchObj = try JSONSerialization.jsonObject(with: statePatch.body) as? [String: Any]
+        try expect((statePatchObj?["applied"] as? [String]) == ["theme"], "PATCH 只应更新已存在的键：\(String(describing: statePatchObj?["applied"]))")
+        try expect((statePatchObj?["ignored"] as? [String]) == ["nope"], "PATCH 应把未知键放进 ignored")
+        try expect((statePatchObj?["count"] as? Int) == 3, "PATCH 不应新增键")
+        let statePut = try requestBody(port: port, method: "PUT", path: "/api/state", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json"], body: "{\"only\":\"one\"}")
+        let statePutObj = try JSONSerialization.jsonObject(with: statePut.body) as? [String: Any]
+        try expect((statePutObj?["count"] as? Int) == 1 && (statePutObj?["removed"] as? Int) == 3, "PUT 应整体替换并报告删除数")
+        let stateDelete = try request(port: port, method: "DELETE", path: "/api/state", host: "127.0.0.1:\(port)")
+        let stateDeleteObj = try JSONSerialization.jsonObject(with: stateDelete.body) as? [String: Any]
+        try expect((stateDeleteObj?["count"] as? Int) == 0 && (stateDeleteObj?["removed"] as? Int) == 1, "DELETE 应清空状态")
+        try expect((stateDeleteObj?["revision"] as? Int) == revision0 + 4, "四次写入应使 revision 递增 4")
+        let badKey = try requestBody(port: port, method: "POST", path: "/api/state", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json"], body: "{\"bad key!\":1}")
+        try expect(badKey.status == 400, "非法状态键应 400，实际 \(badKey.status)")
+        let tooManyKeys = (0..<(DevBodyPolicy.maxStateKeys + 1)).map { "\"k\($0)\":1" }.joined(separator: ",")
+        let tooMany = try requestBody(port: port, method: "POST", path: "/api/state", host: "127.0.0.1:\(port)", headers: ["Content-Type": "application/json"], body: "{\(tooManyKeys)}")
+        try expect(tooMany.status == 400, "状态键超过上限应 400，实际 \(tooMany.status)")
+        let interactiveSnap = server.snapshot()
+        try expect(interactiveSnap.stateRevision >= revision0 + 4 && interactiveSnap.stateUpdates >= 4, "快照应反映真实状态写入")
+        try expect(interactiveSnap.echoRequests >= 5, "快照应统计 echo 请求")
+        let filesAfterState = try request(port: port, path: "/api/files", host: "127.0.0.1:\(port)")
+        let filesAfterObj = try JSONSerialization.jsonObject(with: filesAfterState.body) as? [String: Any]
+        try expect((filesAfterObj?["count"] as? Int) == countBeforeState, "交互式接口不应写入 work/Sites")
 
         // 9) /api/health 真实状态
         let health = try request(port: port, path: "/api/health", host: "127.0.0.1:\(port)")

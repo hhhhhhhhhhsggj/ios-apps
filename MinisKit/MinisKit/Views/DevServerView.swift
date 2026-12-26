@@ -74,7 +74,7 @@ struct DevServerView: View {
                 lanApproved = false
             }
         } message: {
-            Text("会在 Wi-Fi 等本地接口监听，同一网络下任何拿到令牌的设备都能只读访问 work/Sites。明文 HTTP，公共 Wi-Fi 下请勿开启。")
+            Text("会在 Wi-Fi 等本地接口监听，同一网络下任何拿到令牌的设备都能访问 work/Sites 与本机 API（状态仅内存）。明文 HTTP，公共 Wi-Fi 下请勿开启。")
         }
         .alert("停止服务？", isPresented: $confirmStop) {
             Button("停止", role: .destructive) { stopNow() }
@@ -299,7 +299,7 @@ struct DevServerView: View {
         Section {
             Text("静态站点只读来自「文件」里的 work/Sites/ 文件夹。把 index.html、CSS、JS、图片放进去；/ 返回 index.html，目录自动补斜杠但不列文件清单，不跟随符号链接。")
                 .font(.caption)
-            Text("GET  /api/health  真实运行状态（端口、绑定、连接数、流量）\nGET  /api/files   work/Sites 实时文件清单\nGET  /            work/Sites/index.html\nHEAD 支持以上所有路径；其它方法 405；不接受请求体")
+            Text("GET    /api/health  真实运行状态（端口、绑定、连接数、流量）\nGET    /api/files   work/Sites 实时文件清单\nGET    /api/state   内存里的动态状态（仅内存，不落盘）\nPOST   /api/state   合并 JSON 对象里的键（PUT 全量替换 / PATCH 只改已存在键 / DELETE 清空）\nPOST   /api/echo    回显方法、请求头名与 ≤16KB 的 JSON 请求体（PUT / PATCH / DELETE 同理）\nOPTIONS *           预检：只对本机回环源回显 CORS，不用 *，不下发凭据\nGET    /            work/Sites/index.html\n静态站点只允许 GET / HEAD / OPTIONS；请求体上限 16KB，只收 application/json 对象")
                 .font(.system(size: 11.5, design: .monospaced))
                 .textSelection(.enabled)
             VStack(alignment: .leading, spacing: 4) {
@@ -319,7 +319,7 @@ struct DevServerView: View {
         } header: {
             Text("站点与接口")
         } footer: {
-            Text("只有只读 GET/HEAD；不提供命令执行、文件写入、凭据读写接口，不发送 CORS 通配头，不提供公网绑定或端口映射。")
+            Text("静态站点只读；交互式接口只解析有上限的 JSON 请求体并把状态留在内存里；不提供命令执行、文件写入、凭据读写接口，不发送 CORS 通配头，不提供公网绑定或端口映射。")
         }
     }
 
@@ -395,7 +395,9 @@ struct DevServerView: View {
 
     private var securitySection: some View {
         Section {
-            Label("只读静态站点：仅 work/Sites/ 内的普通文件", systemImage: "lock.doc")
+            Label("静态站点只读：仅 work/Sites/ 内的普通文件", systemImage: "lock.doc")
+                .font(.footnote)
+            Label("交互式接口只解析 ≤16KB 的 JSON，状态只在内存里", systemImage: "lock.rotation")
                 .font(.footnote)
             Label("拒绝路径越界、编码绕过、隐藏文件与符号链接", systemImage: "lock.shield")
                 .font(.footnote)

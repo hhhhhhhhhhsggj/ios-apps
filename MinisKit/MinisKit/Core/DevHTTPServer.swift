@@ -1,16 +1,21 @@
 import Foundation
+import CoreFoundation
 import Network
 import Darwin
 import Security
 
-// MinisKit 本机开发 HTTP 服务（用户主动启动、只读、仅 work/Sites）。
+// MinisKit 本机开发 HTTP 服务（用户主动启动；静态站点只读 + /api 交互式 JSON 端点）。
 // 与 Sideload/LocalHTTPServer 完全独立：不共享单例、队列、端口和路由。
 // 安全边界：
 //  - 默认只监听 127.0.0.1；局域网模式必须每次启动显式确认，并要求每请求令牌。
 //    接入 App 时若启用局域网，需在 Info.plist 提供 NSLocalNetworkUsageDescription（本分支未改现有 Info.plist）。
-//  - 仅 GET / HEAD，只读 work/Sites/ 下的普通文件（不跟随符号链接，不列目录）。
-//  - 只监听私有地址来源（回环 / RFC1918 / 链路本地），不提供公网绑定、端口映射或 CORS *。
-//  - 不执行命令、不写文件、不读写凭据；日志只记录路径（不含查询参数、请求头、令牌）。
+//  - 静态站点（work/Sites）仍然只读：只允许 GET / HEAD / OPTIONS，只提供普通文件（不跟随符号链接，不列目录）。
+//  - 交互式 JSON 端点（/api/state、/api/echo）支持 POST / PUT / PATCH / DELETE，
+//    但只解析有上限的小请求体（≤ DevBodyPolicy.maxBodyBytes）、只接受 application/json 对象；
+//    状态只存在于内存，绝不落盘、不改写 work/Sites、不执行任何外部命令。
+//  - CORS 只回显白名单内的回环源（永不 `*`、不下发 Allow-Credentials），局域网模式完全不发 CORS 头。
+//  - 只监听私有地址来源（回环 / RFC1918 / 链路本地），不提供公网绑定或端口映射。
+//  - 不执行命令、不写文件、不读写凭据；日志只记录路径（不含查询参数、请求头、请求体、令牌）。
 
 // MARK: - 对外模型
 
@@ -166,6 +171,10 @@ struct DevHTTPRequest: Equatable {
     let target: DevRequestTarget
     let version: String
     let headers: [String: String]
+    /// 请求声明的 body 长度（0 表示没有 body）。超过上限时在解析阶段直接 413，不会读入内存。
+    let contentLength: Int
+
+    var contentType: String? { headers["content-type"] }
 }
 
 struct DevHTTPReject: Error, Equatable {
@@ -258,20 +267,33 @@ enum DevRequestParser {
             throw reject(400, "缺少 Host", method, logPath)
         }
         if headers["transfer-encoding"] != nil {
-            throw reject(400, "不接受请求体", method, logPath)
-        }
-        if let rawLength = headers["content-length"] {
-            guard let length = Int(rawLength.trimmingCharacters(in: .whitespaces)), length >= 0 else {
-                throw reject(400, "Content-Length 非法", method, logPath)
-            }
-            if length > 0 {
-                throw reject(400, "不接受请求体", method, logPath)
-            }
+            throw reject(400, "不接受分块传输编码", method, logPath)
         }
         if headers["expect"] != nil {
             throw reject(400, "不支持 Expect", method, logPath)
         }
-        return DevHTTPRequest(method: method, target: target, version: version, headers: headers)
+        var contentLength = 0
+        if let rawLength = headers["content-length"] {
+            let trimmed = rawLength.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty,
+                  trimmed.count <= 9,
+                  trimmed.allSatisfy({ $0.isNumber }),
+                  let length = Int(trimmed),
+                  length >= 0 else {
+                throw reject(400, "Content-Length 非法", method, logPath)
+            }
+            guard length <= DevBodyPolicy.maxBodyBytes else {
+                throw DevHTTPReject(status: 413, message: "请求体过大", note: "请求体超过上限", method: method, path: logPath)
+            }
+            contentLength = length
+        }
+        if let encoding = headers["content-encoding"] {
+            let value = encoding.trimmingCharacters(in: .whitespaces).lowercased()
+            if !value.isEmpty && value != "identity" {
+                throw DevHTTPReject(status: 415, message: "不支持压缩请求体", note: "Content-Encoding 不支持", method: method, path: logPath)
+            }
+        }
+        return DevHTTPRequest(method: method, target: target, version: version, headers: headers, contentLength: contentLength)
     }
 
     static func reject(_ status: Int, _ message: String, _ method: String, _ path: String) -> DevHTTPReject {
@@ -332,6 +354,251 @@ enum DevHostPolicy {
             return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
         }
         return false
+    }
+}
+
+// MARK: - 方法策略（静态站点只读；/api/state、/api/echo 可交互）
+
+enum DevMethodPolicy {
+    static let siteAllowed: [String] = ["GET", "HEAD", "OPTIONS"]
+    static let apiReadOnly: [String] = ["GET", "HEAD", "OPTIONS"]
+    static let apiInteractive: [String] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]
+    /// 允许携带请求体的方法（GET / HEAD / OPTIONS / DELETE 仍然禁止请求体）。
+    static let bodyMethods: Set<String> = ["POST", "PUT", "PATCH"]
+    static let knownEndpoints: [String] = ["/api/health", "/api/files", "/api/state", "/api/echo"]
+
+    static func allowedMethods(for target: DevRequestTarget) -> [String] {
+        guard target.isAPI else { return siteAllowed }
+        switch target.segments {
+        case ["api", "echo"], ["api", "state"]:
+            return apiInteractive
+        default:
+            return apiReadOnly
+        }
+    }
+
+    static func isKnownAPI(_ target: DevRequestTarget) -> Bool {
+        let segments = target.segments
+        return segments == ["api", "health"] || segments == ["api", "files"] || segments == ["api", "state"] || segments == ["api", "echo"]
+    }
+
+    static func methodAllowed(_ method: String, for target: DevRequestTarget) -> Bool {
+        allowedMethods(for: target).contains(method)
+    }
+
+    static func acceptsBody(_ method: String) -> Bool {
+        bodyMethods.contains(method)
+    }
+}
+
+// MARK: - 请求体策略（有限、仅 JSON 对象）
+
+struct DevBodyError: Error, Equatable {
+    let status: Int
+    let message: String
+    let note: String
+}
+
+enum DevBodyPolicy {
+    /// 请求体硬上限：超过即在解析阶段 413 拒绝，不读入内存。
+    static let maxBodyBytes = 16 * 1024
+    static let jsonContentType = "application/json"
+    static let maxStateKeys = 24
+    static let maxStateKeyLength = 64
+    static let maxStateValueLength = 256
+
+    static func baseContentType(_ raw: String?) -> String {
+        guard let raw = raw else { return "" }
+        let lower = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        return lower.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? lower
+    }
+
+    /// 只接受 Content-Type: application/json 的非空 JSON 对象。
+    static func parseJSONObject(body: Data, contentType: String?) throws -> [String: Any] {
+        let base = baseContentType(contentType)
+        guard !base.isEmpty else {
+            throw DevBodyError(status: 415, message: "只接受 application/json 请求体（缺少 Content-Type）", note: "缺少 JSON Content-Type")
+        }
+        guard base == jsonContentType else {
+            throw DevBodyError(status: 415, message: "只接受 application/json 请求体", note: "Content-Type 不支持")
+        }
+        guard !body.isEmpty else {
+            throw DevBodyError(status: 400, message: "请求体为空，需要 JSON 对象", note: "请求体为空")
+        }
+        guard body.count <= maxBodyBytes else {
+            throw DevBodyError(status: 413, message: "请求体过大", note: "请求体超过上限")
+        }
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: body, options: [])
+        } catch {
+            throw DevBodyError(status: 400, message: "JSON 解析失败", note: "JSON 解析失败")
+        }
+        guard let object = parsed as? [String: Any] else {
+            throw DevBodyError(status: 400, message: "JSON 必须是对象", note: "JSON 不是对象")
+        }
+        return object
+    }
+}
+
+/// 已解析的请求体（只在状态队列内使用）。
+struct DevParsedBody {
+    let object: [String: Any]
+    let byteCount: Int
+    let contentType: String
+}
+
+// MARK: - CORS 策略（仅回环源，永不通配）
+
+enum DevCORSPolicy {
+    static let allowHeaders = "Content-Type, X-DevServer-Token, Authorization"
+    static let maxAgeSeconds = 600
+
+    /// 只有回环源（http://127.0.0.1[:port] / http://localhost[:port] / http://[::1][:port]）会被回显；
+    /// 局域网模式一律不发 CORS 头；永不返回 `*`，也不下发 Allow-Credentials。
+    static func allowedOrigin(_ rawHeader: String, lanEnabled: Bool) -> String? {
+        guard !lanEnabled else { return nil }
+        let value = rawHeader.trimmingCharacters(in: .whitespaces)
+        guard !value.isEmpty, value.utf8.count <= 128 else { return nil }
+        guard value.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7f }) else { return nil }
+        let lower = value.lowercased()
+        guard lower.hasPrefix("http://") else { return nil }
+        let rest = String(lower.dropFirst("http://".count))
+        guard !rest.isEmpty, !rest.contains("/"), !rest.contains("@"), !rest.contains("?"), !rest.contains("#") else { return nil }
+        let hostPart: String
+        let portPart: String?
+        if rest.hasPrefix("[") {
+            guard let end = rest.firstIndex(of: "]") else { return nil }
+            hostPart = String(rest[rest.index(after: rest.startIndex)..<end])
+            let tail = rest[rest.index(after: end)...]
+            if tail.isEmpty {
+                portPart = nil
+            } else {
+                guard tail.hasPrefix(":") else { return nil }
+                portPart = String(tail.dropFirst())
+            }
+        } else {
+            let pieces = rest.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            hostPart = String(pieces[0])
+            portPart = pieces.count == 2 ? String(pieces[1]) : nil
+        }
+        if let portPart = portPart {
+            guard !portPart.isEmpty, portPart.count <= 5, portPart.allSatisfy({ $0.isNumber }),
+                  let number = Int(portPart), (1...65535).contains(number) else { return nil }
+        }
+        guard hostPart == "127.0.0.1" || hostPart == "localhost" || hostPart == "::1" else { return nil }
+        return value
+    }
+}
+
+// MARK: - 内存状态（/api/state，仅内存、有上限、不落盘）
+
+enum DevStateValue: Equatable {
+    case text(String)
+    case number(Double)
+    case flag(Bool)
+    case nothing
+
+    var json: Any {
+        switch self {
+        case .text(let value): return value
+        case .number(let value): return value
+        case .flag(let value): return value
+        case .nothing: return NSNull()
+        }
+    }
+
+    static func scalar(_ raw: Any, maxLength: Int = DevBodyPolicy.maxStateValueLength) -> DevStateValue? {
+        if raw is NSNull { return .nothing }
+        if let text = raw as? String {
+            guard text.count <= maxLength else { return nil }
+            return .text(text)
+        }
+        if let number = raw as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return .flag(number.boolValue)
+            }
+            let value = number.doubleValue
+            guard value.isFinite else { return nil }
+            return .number(value)
+        }
+        return nil
+    }
+}
+
+/// 只在服务器状态队列上访问，不需要锁，不持久化。
+final class DevStateStore {
+    private var values: [String: DevStateValue] = [:]
+    private(set) var revision = 0
+    private(set) var updatedAt: Date?
+
+    static let maxKeys = DevBodyPolicy.maxStateKeys
+    static let maxKeyLength = DevBodyPolicy.maxStateKeyLength
+
+    var count: Int { values.count }
+
+    var jsonValues: [String: Any] {
+        var out: [String: Any] = [:]
+        for (key, value) in values {
+            out[key] = value.json
+        }
+        return out
+    }
+
+    static func isValidKey(_ key: String) -> Bool {
+        guard !key.isEmpty, key.count <= maxKeyLength else { return false }
+        for scalar in key.unicodeScalars {
+            let v = scalar.value
+            let isLetter = (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+            let isDigit = v >= 48 && v <= 57
+            let isPunct = v == 95 || v == 45 || v == 46
+            if !(isLetter || isDigit || isPunct) { return false }
+        }
+        return true
+    }
+
+    struct ApplyResult {
+        let applied: [String]
+        let ignored: [String]
+        let removed: Int
+    }
+
+    /// - replaceAll：整体替换（PUT）
+    /// - onlyExisting：只更新已存在的键（PATCH），未知键进入 ignored
+    func merge(_ object: [String: Any], replaceAll: Bool, onlyExisting: Bool) throws -> ApplyResult {
+        var next: [String: DevStateValue] = replaceAll ? [:] : values
+        var applied: [String] = []
+        var ignored: [String] = []
+        for key in object.keys.sorted() {
+            guard DevStateStore.isValidKey(key) else {
+                throw DevBodyError(status: 400, message: "状态键非法：\(key.prefix(24))", note: "状态键非法")
+            }
+            guard let value = DevStateValue.scalar(object[key] ?? NSNull()) else {
+                throw DevBodyError(status: 400, message: "状态值只支持字符串/数字/布尔/null，且字符串不超过 \(DevBodyPolicy.maxStateValueLength) 字符", note: "状态值不支持")
+            }
+            if onlyExisting && values[key] == nil {
+                ignored.append(key)
+                continue
+            }
+            next[key] = value
+            applied.append(key)
+        }
+        guard next.count <= DevStateStore.maxKeys else {
+            throw DevBodyError(status: 400, message: "状态键过多（上限 \(DevStateStore.maxKeys) 个）", note: "状态键过多")
+        }
+        let removed = values.keys.filter { next[$0] == nil }.count
+        values = next
+        revision += 1
+        updatedAt = Date()
+        return ApplyResult(applied: applied, ignored: ignored, removed: removed)
+    }
+
+    func clear() -> Int {
+        let removed = values.count
+        values.removeAll()
+        revision += 1
+        updatedAt = Date()
+        return removed
     }
 }
 
@@ -615,6 +882,21 @@ enum DevServerCrypto {
         return nil
     }
 
+    /// 只返回查询参数名（不含值），并剔除 `token`，用于 /api/echo 与日志脱敏。
+    static func queryKeys(in query: String) -> [String] {
+        guard !query.isEmpty else { return [] }
+        var keys: [String] = []
+        for part in query.split(separator: "&", omittingEmptySubsequences: true) {
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let rawKey = String(pair[0])
+            let key = rawKey.removingPercentEncoding ?? rawKey
+            let cleaned = DevLogSanitizer.note(key)
+            guard !cleaned.isEmpty, cleaned.lowercased() != "token" else { continue }
+            if !keys.contains(cleaned) { keys.append(cleaned) }
+        }
+        return keys.sorted()
+    }
+
     static func strippingQueryKey(_ name: String, from query: String) -> String {
         guard !query.isEmpty else { return "" }
         let kept = query.split(separator: "&", omittingEmptySubsequences: true).compactMap { part -> String? in
@@ -693,6 +975,8 @@ final class DevHTTPServer {
     static let defaultMaxConcurrency = 6
     static let defaultHeaderTimeout: TimeInterval = 8
     static let defaultSendTimeout: TimeInterval = 30
+    /// 等待有限请求体到齐的最长时间（秒）。
+    static let defaultBodyTimeout: TimeInterval = 5
     static let defaultChunkSize = 256 * 1024
     static let defaultMaxLogs = 200
     /// 重启时等待旧 listener 真正释放监听套接字的最长时间（秒）。
@@ -707,6 +991,7 @@ final class DevHTTPServer {
     let sendTimeout: TimeInterval
     let chunkSize: Int
     let maxLogs: Int
+    let bodyTimeout: TimeInterval
 
     /// 主线程回调；每次状态、日志或统计变化时发送快照。
     var onChange: ((DevServerSnapshot) -> Void)?
@@ -734,13 +1019,18 @@ final class DevHTTPServer {
     private var bytesSent = 0
     private var streamedFiles = 0
     private var chunkedFiles = 0
+    private var echoRequests = 0
+    private var stateUpdates = 0
+    /// /api/state 的内存存储：只在状态队列访问，不落盘。
+    private var state = DevStateStore()
 
     init(workRoot: URL? = nil,
          maxConcurrency: Int = 6,
          headerTimeout: TimeInterval = 8,
          sendTimeout: TimeInterval = 30,
          chunkSize: Int = 256 * 1024,
-         maxLogs: Int = 200) {
+         maxLogs: Int = 200,
+         bodyTimeout: TimeInterval = DevHTTPServer.defaultBodyTimeout) {
         let root = workRoot ?? DevHTTPServer.defaultWorkRoot()
         self.workRoot = root
         self.siteRoot = root.appendingPathComponent(DevHTTPServer.sitesFolderName, isDirectory: true)
@@ -749,6 +1039,7 @@ final class DevHTTPServer {
         self.sendTimeout = max(1, sendTimeout)
         self.chunkSize = max(4 * 1024, chunkSize)
         self.maxLogs = max(1, maxLogs)
+        self.bodyTimeout = max(0.2, bodyTimeout)
     }
 
     static func defaultWorkRoot() -> URL {
@@ -917,6 +1208,9 @@ final class DevHTTPServer {
             self.bytesSent = 0
             self.streamedFiles = 0
             self.chunkedFiles = 0
+            self.echoRequests = 0
+            self.stateUpdates = 0
+            self.state = DevStateStore()
             self.logs.removeAll()
             // 运行期状态：只把 ready/waiting/failed 反映到快照，不因短暂 waiting 就丢弃用户的服务意图。
             let lifecycle = ListenerLifecycle()
@@ -1199,7 +1493,7 @@ final class DevHTTPServer {
         closeRecordOnQueue(rec)
     }
 
-    // MARK: 读取请求头
+    // MARK: 读取请求头与（有限）请求体
 
     private func receiveOnQueue(_ rec: ConnRecord) {
         rec.conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self, weak rec] data, _, isComplete, error in
@@ -1210,14 +1504,21 @@ final class DevHTTPServer {
             }
             if let data = data {
                 rec.buffer.append(data)
-                if rec.buffer.count > DevRequestParser.maxHeaderBytes {
+            }
+            if let marker = rec.buffer.range(of: Data("\r\n\r\n".utf8)) {
+                // 只有请求头部分计入 16KB 上限；同包到达的请求体字节交给下面的有限解析。
+                guard marker.lowerBound <= DevRequestParser.maxHeaderBytes else {
                     self.respondErrorOnQueue(rec, status: 431, message: "请求头过大", extra: [:], note: "请求头过大")
                     return
                 }
-            }
-            if let marker = rec.buffer.range(of: Data("\r\n\r\n".utf8)) {
                 let head = rec.buffer.subdata(in: 0..<marker.lowerBound)
-                self.handleHeadOnQueue(rec, headData: head)
+                let leftover = rec.buffer.subdata(in: marker.upperBound..<rec.buffer.count)
+                rec.buffer = Data()
+                self.handleHeadOnQueue(rec, headData: head, leftover: leftover)
+                return
+            }
+            if rec.buffer.count > DevRequestParser.maxHeaderBytes {
+                self.respondErrorOnQueue(rec, status: 431, message: "请求头过大", extra: [:], note: "请求头过大")
                 return
             }
             if isComplete {
@@ -1228,7 +1529,7 @@ final class DevHTTPServer {
         }
     }
 
-    private func handleHeadOnQueue(_ rec: ConnRecord, headData: Data) {
+    private func handleHeadOnQueue(_ rec: ConnRecord, headData: Data, leftover: Data) {
         rec.headerDone = true
         rec.headerTimer?.cancel()
         rec.headerTimer = nil
@@ -1253,9 +1554,9 @@ final class DevHTTPServer {
             respondErrorOnQueue(rec, status: 403, message: "拒绝的 Host", extra: [:], note: "Host 不在允许列表")
             return
         }
-        guard request.method == "GET" || request.method == "HEAD" else {
-            respondErrorOnQueue(rec, status: 405, message: "只支持 GET / HEAD", extra: ["Allow": "GET, HEAD"], note: "方法不允许")
-            return
+        // CORS：只对白名单内的回环源回显；其它源一律不发送任何 CORS 头（局域网模式恒为 nil）。
+        if let origin = request.headers["origin"] {
+            rec.corsOrigin = DevCORSPolicy.allowedOrigin(origin, lanEnabled: lanEnabled)
         }
         if lanEnabled {
             switch authorizeOnQueue(request) {
@@ -1263,7 +1564,7 @@ final class DevHTTPServer {
                 respondErrorOnQueue(rec, status: 401, message: "需要局域网访问令牌", extra: ["WWW-Authenticate": "Bearer realm=\"MinisKit DevServer\""], note: "未授权")
                 return
             case .queryToken:
-                if request.target.isAPI {
+                if request.target.isAPI || request.method == "OPTIONS" {
                     rec.setCookie = sessionCookieOnQueue()
                 } else {
                     let cleaned = DevServerCrypto.strippingQueryKey("token", from: request.target.query)
@@ -1275,11 +1576,154 @@ final class DevHTTPServer {
                 break
             }
         }
+        if request.method == "OPTIONS" {
+            respondPreflightOnQueue(rec, request: request)
+            return
+        }
+        guard DevMethodPolicy.methodAllowed(request.method, for: request.target) else {
+            if request.target.isAPI && !DevMethodPolicy.isKnownAPI(request.target) {
+                let payload: [String: Any] = ["ok": false, "error": "not_found", "endpoints": DevMethodPolicy.knownEndpoints]
+                respondDataOnQueue(rec, status: 404, body: jsonData(payload), contentType: "application/json; charset=utf-8", extra: [:], note: "未知接口")
+                return
+            }
+            if request.target.isAPI {
+                let allow = DevMethodPolicy.allowedMethods(for: request.target).joined(separator: ", ")
+                respondErrorOnQueue(rec, status: 405, message: "该接口不支持 \(request.method)", extra: ["Allow": allow], note: "方法不允许")
+            } else {
+                respondErrorOnQueue(rec, status: 405, message: "静态站点只支持 GET / HEAD / OPTIONS", extra: ["Allow": "GET, HEAD, OPTIONS"], note: "方法不允许")
+            }
+            return
+        }
+        guard DevMethodPolicy.acceptsBody(request.method) else {
+            guard request.contentLength == 0 else {
+                respondErrorOnQueue(rec, status: 400, message: "不接受请求体", extra: [:], note: "方法不接受请求体")
+                return
+            }
+            dispatchOnQueue(rec, request: request, body: nil)
+            return
+        }
+        guard request.contentLength > 0 else {
+            respondErrorOnQueue(rec, status: 400, message: "请求体为空，需要 JSON 对象", extra: [:], note: "缺少请求体")
+            return
+        }
+        startBodyOnQueue(rec, request: request, leftover: leftover)
+    }
+
+    // MARK: 读取有限请求体
+
+    private func startBodyOnQueue(_ rec: ConnRecord, request: DevHTTPRequest, leftover: Data) {
+        let expected = request.contentLength
+        guard leftover.count <= expected else {
+            respondErrorOnQueue(rec, status: 400, message: "请求体超出 Content-Length", extra: [:], note: "请求体长度不符")
+            return
+        }
+        rec.pendingRequest = request
+        rec.bodyExpected = expected
+        rec.bodyBuffer = leftover
+        if rec.bodyBuffer.count >= expected {
+            handleBodyOnQueue(rec)
+            return
+        }
+        let timer = DispatchWorkItem { [weak self, weak rec] in
+            guard let self = self, let rec = rec, !rec.closed, !rec.bodyDone else { return }
+            rec.logged = true
+            self.appendLog(method: rec.method, path: rec.path, status: 0, bytes: rec.responseBytesSent, ms: Int(Date().timeIntervalSince(rec.startedAt) * 1000), note: "请求体超时")
+            self.closeRecordOnQueue(rec)
+        }
+        rec.bodyTimer = timer
+        queue.asyncAfter(deadline: .now() + bodyTimeout, execute: timer)
+        receiveBodyOnQueue(rec)
+    }
+
+    private func receiveBodyOnQueue(_ rec: ConnRecord) {
+        rec.conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self, weak rec] data, _, isComplete, error in
+            guard let self = self, let rec = rec, !rec.closed, !rec.bodyDone else { return }
+            if error != nil {
+                self.closeRecordOnQueue(rec)
+                return
+            }
+            if let data = data {
+                if rec.bodyBuffer.count + data.count > rec.bodyExpected {
+                    // 超出行声明长度的字节一律拒绝，不读入内存。
+                    rec.bodyTimer?.cancel()
+                    rec.bodyTimer = nil
+                    self.respondErrorOnQueue(rec, status: 400, message: "请求体超出 Content-Length", extra: [:], note: "请求体长度不符")
+                    return
+                }
+                rec.bodyBuffer.append(data)
+            }
+            if rec.bodyBuffer.count >= rec.bodyExpected {
+                self.handleBodyOnQueue(rec)
+                return
+            }
+            if isComplete {
+                rec.bodyTimer?.cancel()
+                rec.bodyTimer = nil
+                self.respondErrorOnQueue(rec, status: 400, message: "请求体不完整", extra: [:], note: "请求体不完整")
+                return
+            }
+            self.receiveBodyOnQueue(rec)
+        }
+    }
+
+    private func handleBodyOnQueue(_ rec: ConnRecord) {
+        guard !rec.bodyDone else { return }
+        rec.bodyDone = true
+        rec.bodyTimer?.cancel()
+        rec.bodyTimer = nil
+        guard let request = rec.pendingRequest else {
+            closeRecordOnQueue(rec)
+            return
+        }
+        let body = rec.bodyBuffer
+        rec.bodyBuffer = Data()
+        let object: [String: Any]
+        do {
+            object = try DevBodyPolicy.parseJSONObject(body: body, contentType: request.contentType)
+        } catch let failure as DevBodyError {
+            respondErrorOnQueue(rec, status: failure.status, message: failure.message, extra: [:], note: failure.note)
+            return
+        } catch {
+            respondErrorOnQueue(rec, status: 400, message: "JSON 解析失败", extra: [:], note: "JSON 解析失败")
+            return
+        }
+        let parsed = DevParsedBody(
+            object: object,
+            byteCount: body.count,
+            contentType: DevBodyPolicy.baseContentType(request.contentType)
+        )
+        dispatchOnQueue(rec, request: request, body: parsed)
+    }
+
+    private func dispatchOnQueue(_ rec: ConnRecord, request: DevHTTPRequest, body: DevParsedBody?) {
         if request.target.isAPI {
-            routeAPIOnQueue(rec, request: request)
+            routeAPIOnQueue(rec, request: request, body: body)
         } else {
             routeSiteOnQueue(rec, request: request)
         }
+    }
+
+    // MARK: CORS 预检
+
+    private func respondPreflightOnQueue(_ rec: ConnRecord, request: DevHTTPRequest) {
+        let allowed = DevMethodPolicy.allowedMethods(for: request.target)
+        let allow = allowed.joined(separator: ", ")
+        if let origin = request.headers["origin"] {
+            guard let checked = DevCORSPolicy.allowedOrigin(origin, lanEnabled: lanEnabled) else {
+                rec.corsOrigin = nil
+                respondErrorOnQueue(rec, status: 403, message: "CORS 源不在本机允许列表", extra: ["Allow": allow], note: "CORS 源被拒")
+                return
+            }
+            rec.corsOrigin = checked
+        }
+        var extra: [String: String] = ["Allow": allow]
+        if rec.corsOrigin != nil {
+            extra["Access-Control-Allow-Methods"] = allow
+            extra["Access-Control-Allow-Headers"] = DevCORSPolicy.allowHeaders
+            extra["Access-Control-Max-Age"] = "\(DevCORSPolicy.maxAgeSeconds)"
+        }
+        let head = buildHead(status: 204, contentType: nil, length: 0, extra: extra, corsOrigin: rec.corsOrigin)
+        sendOnceOnQueue(rec, data: Data(head.utf8), status: 204, note: "预检")
     }
 
     // MARK: 鉴权
@@ -1338,7 +1782,7 @@ final class DevHTTPServer {
 
     // MARK: 路由：/api
 
-    private func routeAPIOnQueue(_ rec: ConnRecord, request: DevHTTPRequest) {
+    private func routeAPIOnQueue(_ rec: ConnRecord, request: DevHTTPRequest, body: DevParsedBody?) {
         let segments = request.target.segments
         if segments == ["api", "health"] {
             let now = Date()
@@ -1346,7 +1790,8 @@ final class DevHTTPServer {
             let payload: [String: Any] = [
                 "ok": true,
                 "server": "MinisKit DevServer",
-                "version": 1,
+                "version": 2,
+                "interactive": true,
                 "time": Int(now.timeIntervalSince1970),
                 "uptimeSeconds": uptime,
                 "port": Int(port),
@@ -1361,7 +1806,12 @@ final class DevHTTPServer {
                 "bytesSent": bytesSent,
                 "streamedFiles": streamedFiles,
                 "chunkedFiles": chunkedFiles,
-                "chunkBytes": chunkSize
+                "chunkBytes": chunkSize,
+                "bodyLimitBytes": DevBodyPolicy.maxBodyBytes,
+                "stateRevision": state.revision,
+                "stateUpdates": stateUpdates,
+                "echoRequests": echoRequests,
+                "corsOriginPolicy": "loopback-only"
             ]
             respondDataOnQueue(rec, status: 200, body: jsonData(payload), contentType: "application/json; charset=utf-8", extra: [:], note: "健康检查")
             return
@@ -1401,8 +1851,133 @@ final class DevHTTPServer {
             respondDataOnQueue(rec, status: 200, body: jsonData(payload), contentType: "application/json; charset=utf-8", extra: [:], note: "目录状态")
             return
         }
-        let payload: [String: Any] = ["ok": false, "error": "not_found", "endpoints": ["/api/health", "/api/files"]]
+        if segments == ["api", "state"] {
+            routeStateOnQueue(rec, request: request, body: body)
+            return
+        }
+        if segments == ["api", "echo"] {
+            routeEchoOnQueue(rec, request: request, body: body)
+            return
+        }
+        let payload: [String: Any] = ["ok": false, "error": "not_found", "endpoints": DevMethodPolicy.knownEndpoints]
         respondDataOnQueue(rec, status: 404, body: jsonData(payload), contentType: "application/json; charset=utf-8", extra: [:], note: "未知接口")
+    }
+
+    // MARK: 路由：/api/state（仅内存的动态状态）
+
+    private func routeStateOnQueue(_ rec: ConnRecord, request: DevHTTPRequest, body: DevParsedBody?) {
+        switch request.method {
+        case "GET", "HEAD":
+            respondDataOnQueue(rec, status: 200, body: jsonData(statePayload()), contentType: "application/json; charset=utf-8", extra: [:], note: "内存状态")
+        case "POST", "PUT", "PATCH":
+            guard let body = body else {
+                respondErrorOnQueue(rec, status: 400, message: "请求体为空，需要 JSON 对象", extra: [:], note: "缺少请求体")
+                return
+            }
+            let replaceAll = request.method == "PUT"
+            let onlyExisting = request.method == "PATCH"
+            let result: DevStateStore.ApplyResult
+            do {
+                result = try state.merge(body.object, replaceAll: replaceAll, onlyExisting: onlyExisting)
+            } catch let failure as DevBodyError {
+                respondErrorOnQueue(rec, status: failure.status, message: failure.message, extra: [:], note: failure.note)
+                return
+            } catch {
+                respondErrorOnQueue(rec, status: 400, message: "状态更新失败", extra: [:], note: "状态更新失败")
+                return
+            }
+            stateUpdates += 1
+            var payload = statePayload()
+            payload["applied"] = result.applied
+            payload["ignored"] = result.ignored
+            payload["removed"] = result.removed
+            payload["bodyBytes"] = body.byteCount
+            let note: String
+            switch request.method {
+            case "POST": note = "状态合并"
+            case "PUT": note = "状态替换"
+            default: note = "状态更新"
+            }
+            respondDataOnQueue(rec, status: 200, body: jsonData(payload), contentType: "application/json; charset=utf-8", extra: [:], note: note)
+        case "DELETE":
+            let removed = state.clear()
+            stateUpdates += 1
+            var payload = statePayload()
+            payload["removed"] = removed
+            respondDataOnQueue(rec, status: 200, body: jsonData(payload), contentType: "application/json; charset=utf-8", extra: [:], note: "状态清空")
+        default:
+            let allow = DevMethodPolicy.allowedMethods(for: request.target).joined(separator: ", ")
+            respondErrorOnQueue(rec, status: 405, message: "该接口不支持 \(request.method)", extra: ["Allow": allow], note: "方法不允许")
+        }
+    }
+
+    private func statePayload() -> [String: Any] {
+        let now = Date()
+        let uptime = startedAt.map { max(0, Int(now.timeIntervalSince($0))) } ?? 0
+        var payload: [String: Any] = [
+            "ok": true,
+            "endpoint": "/api/state",
+            "revision": state.revision,
+            "count": state.count,
+            "values": state.jsonValues,
+            "storage": "memory",
+            "maxKeys": DevStateStore.maxKeys,
+            "maxValueLength": DevBodyPolicy.maxStateValueLength,
+            "methods": DevMethodPolicy.apiInteractive,
+            "time": Int(now.timeIntervalSince1970),
+            "uptimeSeconds": uptime,
+            "port": Int(port),
+            "bind": lanEnabled ? "lan" : "loopback",
+            "stateUpdates": stateUpdates,
+            "totalRequests": totalRequests
+        ]
+        if let updatedAt = state.updatedAt {
+            payload["updatedAt"] = Int(updatedAt.timeIntervalSince1970)
+        } else {
+            payload["updatedAt"] = NSNull()
+        }
+        return payload
+    }
+
+    // MARK: 路由：/api/echo（回显方法/请求头名/JSON 请求体）
+
+    private func routeEchoOnQueue(_ rec: ConnRecord, request: DevHTTPRequest, body: DevParsedBody?) {
+        echoRequests += 1
+        let queryKeys = DevServerCrypto.queryKeys(in: request.target.query)
+        let headerNames = request.headers.keys.sorted()
+        var payload: [String: Any] = [
+            "ok": true,
+            "endpoint": "/api/echo",
+            "server": "MinisKit DevServer",
+            "method": request.method,
+            "path": request.target.normalizedPath,
+            "queryKeys": queryKeys,
+            "headerNames": headerNames,
+            "headerCount": headerNames.count,
+            "bodyLimitBytes": DevBodyPolicy.maxBodyBytes,
+            "methods": DevMethodPolicy.apiInteractive,
+            "time": Int(Date().timeIntervalSince1970),
+            "stateRevision": state.revision
+        ]
+        if let body = body {
+            payload["json"] = true
+            payload["contentType"] = body.contentType
+            payload["bodyBytes"] = body.byteCount
+            payload["body"] = body.object
+        } else {
+            payload["json"] = false
+            payload["bodyBytes"] = 0
+            payload["body"] = NSNull()
+        }
+        let note: String
+        switch request.method {
+        case "POST": note = "回显 POST"
+        case "PUT": note = "回显 PUT"
+        case "PATCH": note = "回显 PATCH"
+        case "DELETE": note = "回显 DELETE"
+        default: note = "回显接口说明"
+        }
+        respondDataOnQueue(rec, status: 200, body: jsonData(payload), contentType: "application/json; charset=utf-8", extra: [:], note: note)
     }
 
     private func jsonData(_ object: Any) -> Data {
@@ -1417,6 +1992,7 @@ final class DevHTTPServer {
     private func reasonPhrase(_ status: Int) -> String {
         switch status {
         case 200: return "OK"
+        case 204: return "No Content"
         case 301: return "Moved Permanently"
         case 303: return "See Other"
         case 400: return "Bad Request"
@@ -1426,6 +2002,7 @@ final class DevHTTPServer {
         case 405: return "Method Not Allowed"
         case 408: return "Request Timeout"
         case 413: return "Payload Too Large"
+        case 415: return "Unsupported Media Type"
         case 431: return "Request Header Fields Too Large"
         case 500: return "Internal Server Error"
         case 503: return "Service Unavailable"
@@ -1433,7 +2010,7 @@ final class DevHTTPServer {
         }
     }
 
-    private func buildHead(status: Int, contentType: String?, length: Int64, extra: [String: String]) -> String {
+    private func buildHead(status: Int, contentType: String?, length: Int64, extra: [String: String], corsOrigin: String? = nil) -> String {
         var headers: [String: String] = [
             "Content-Length": "\(length)",
             "Connection": "close",
@@ -1442,6 +2019,12 @@ final class DevHTTPServer {
             "Referrer-Policy": "no-referrer",
             "Cross-Origin-Resource-Policy": "same-origin"
         ]
+        // CORS 只回显白名单内的回环源（绝不通配、不带 Allow-Credentials）。
+        if let origin = corsOrigin {
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Vary"] = "Origin"
+            headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+        }
         if let contentType = contentType {
             headers["Content-Type"] = contentType
         }
@@ -1463,7 +2046,7 @@ final class DevHTTPServer {
         if let cookie = rec.setCookie {
             merged["Set-Cookie"] = cookie
         }
-        let head = buildHead(status: status, contentType: contentType, length: Int64(body.count), extra: merged)
+        let head = buildHead(status: status, contentType: contentType, length: Int64(body.count), extra: merged, corsOrigin: rec.corsOrigin)
         var out = Data(head.utf8)
         if rec.method != "HEAD" {
             out.append(body)
@@ -1481,7 +2064,7 @@ final class DevHTTPServer {
         if let cookie = setCookie {
             extra["Set-Cookie"] = cookie
         }
-        let head = buildHead(status: status, contentType: nil, length: 0, extra: extra)
+        let head = buildHead(status: status, contentType: nil, length: 0, extra: extra, corsOrigin: rec.corsOrigin)
         sendOnceOnQueue(rec, data: Data(head.utf8), status: status, note: note)
     }
 
@@ -1527,7 +2110,7 @@ final class DevHTTPServer {
             return
         }
         let size = Int64(st.st_size)
-        let head = buildHead(status: 200, contentType: DevMIME.type(for: url), length: size, extra: ["Cache-Control": "no-cache", "Accept-Ranges": "none"])
+        let head = buildHead(status: 200, contentType: DevMIME.type(for: url), length: size, extra: ["Cache-Control": "no-cache", "Accept-Ranges": "none"], corsOrigin: rec.corsOrigin)
         if headOnly {
             Darwin.close(fd)
             let out = Data(head.utf8)
@@ -1620,6 +2203,8 @@ final class DevHTTPServer {
         rec.headerTimer = nil
         rec.sendTimer?.cancel()
         rec.sendTimer = nil
+        rec.bodyTimer?.cancel()
+        rec.bodyTimer = nil
         if rec.fd >= 0 {
             Darwin.close(rec.fd)
             rec.fd = -1

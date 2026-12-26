@@ -645,7 +645,7 @@ struct CodeAgentView: View {
             err("还没有模型：去设置里添加一个 provider")
             return
         }
-        guard !st.apiKey(for: p).isEmpty else {
+        guard p.kind == .localGGUF || !st.apiKey(for: p).isEmpty else {
             err("「\(p.name)」还没填 API Key，填好再发")
             return
         }

@@ -165,7 +165,10 @@ struct ProviderEditor: View {
     @State private var topPText = ""
     @State private var maxTokText = ""
     @State private var budgetText = ""
-    @State private var reasoning = "default"
+    @State private var reasoning = ReasoningEffortCatalog.defaultWord
+    /// 候选来自 Core/ReasoningEffort.swift 的统一目录（内置七档 + 自定义词）
+    @State private var effortOptions: [ReasoningEffortOption] = ReasoningEffortCatalog.options()
+    @State private var effortSource: ReasoningEffortSource = .fallback
     @State private var sysOverride = ""
     @State private var extraHeaders = ""
     @State private var extraBody = ""
@@ -206,7 +209,14 @@ struct ProviderEditor: View {
                 topPText = p.topP.map { String(format: "%g", $0) } ?? ""
                 maxTokText = p.maxTokens.map(String.init) ?? ""
                 budgetText = p.thinkingBudget.map(String.init) ?? ""
-                reasoning = p.reasoningEffort ?? "default"
+                let effort = ReasoningEffortMemo.shared.resolution(
+                    providerKey: ReasoningEffortCatalog.providerKey(kind: p.kind.rawValue,
+                                                                   baseURL: p.baseURL,
+                                                                   model: p.model),
+                    model: p.model)
+                effortOptions = effort.options(current: p.reasoningEffort)
+                effortSource = effort.source
+                reasoning = ReasoningEffortCatalog.normalize(p.reasoningEffort)
                 sysOverride = p.systemOverride ?? ""
                 extraHeaders = p.extraHeaders ?? ""
                 extraBody = p.extraBody ?? ""
@@ -355,6 +365,8 @@ struct ProviderEditor: View {
             return "Anthropic 官方接口，Base URL 一般是 https://api.anthropic.com"
         case .gemini:
             return "Google AI Studio 的 Gemini 接口。"
+        case .localGGUF:
+            return "Lumo 内置 llama.cpp，在手机本机离线运行 GGUF；从本地模型页面选择已安装模型。"
         }
     }
 
@@ -378,6 +390,11 @@ struct ProviderEditor: View {
             p.name = "Gemini"
             p.baseURL = "https://generativelanguage.googleapis.com"
             p.model = "gemini-2.0-flash"
+        case .localGGUF:
+            p.name = "本地 GGUF"
+            p.baseURL = "local://gguf"
+            p.model = "lumo-local"
+            p.localModelID = nil
         }
         models = []
         msg = nil
@@ -409,11 +426,9 @@ struct ProviderEditor: View {
     private var advancedSection: some View {
         Section {
             Picker("思考强度", selection: $reasoning) {
-                Text("不设置").tag("default")
-                Text("低").tag("low")
-                Text("中").tag("medium")
-                Text("高").tag("high")
-                Text("关闭").tag("none")
+                ForEach(effortOptions) { option in
+                    Text(option.title).tag(option.id)
+                }
             }
             numField("温度", $tempText, "0–2")
             numField("Top P", $topPText, "0–1")
@@ -422,7 +437,7 @@ struct ProviderEditor: View {
         } header: {
             Text("高级参数")
         } footer: {
-            Text("留空使用服务端默认。思考强度用于 OpenAI 系；思考预算用于 Claude / Gemini。")
+            Text("留空使用服务端默认。思考强度用于 OpenAI 系（候选来源：\(effortSource.label)）；思考预算用于 Claude / Gemini。")
         }
     }
 
@@ -485,7 +500,7 @@ struct ProviderEditor: View {
         p.topP = Double(topPText)
         p.maxTokens = Int(maxTokText)
         p.thinkingBudget = Int(budgetText)
-        p.reasoningEffort = (reasoning == "default") ? nil : reasoning
+        p.reasoningEffort = ReasoningEffortCatalog.wireValue(reasoning)
         p.systemOverride = sysOverride.isEmpty ? nil : sysOverride
         p.extraHeaders = extraHeaders.isEmpty ? nil : extraHeaders
         p.extraBody = extraBody.isEmpty ? nil : extraBody

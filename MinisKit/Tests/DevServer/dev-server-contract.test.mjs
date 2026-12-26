@@ -71,10 +71,17 @@ test('局域网必须显式确认，且每次启动生成随机令牌与可靠�
   assert.match(view, /每次启动均需确认/)
 })
 
-test('只读 GET/HEAD、拒绝越界与符号链接、仅 work/Sites', () => {
-  assert.match(core, /guard request\.method == "GET" \|\| request\.method == "HEAD" else/)
-  assert.match(core, /status: 405, message: "只支持 GET \/ HEAD", extra: \["Allow": "GET, HEAD"\]/)
+test('静态站点只读 GET/HEAD/OPTIONS、拒绝越界与符号链接、仅 work/Sites', () => {
+  // 静态站点方法白名单写死在策略里：只读；方法不允许时 405 并给出 Allow
+  assert.match(core, /static let siteAllowed: \[String\] = \["GET", "HEAD", "OPTIONS"\]/)
+  assert.match(core, /static let apiReadOnly: \[String\] = \["GET", "HEAD", "OPTIONS"\]/)
+  assert.match(core, /guard DevMethodPolicy\.methodAllowed\(request\.method, for: request\.target\) else/)
+  assert.match(core, /status: 405, message: "静态站点只支持 GET \/ HEAD \/ OPTIONS", extra: \["Allow": "GET, HEAD, OPTIONS"\]/)
   assert.match(core, /不接受请求体/)
+  // 只有 /api/state 与 /api/echo 允许写方法，其它路径（含未知 /api/*）都不给
+  assert.match(core, /case \["api", "echo"\], \["api", "state"\]:\s*\n\s*return apiInteractive/)
+  assert.match(core, /static let apiInteractive: \[String\] = \["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"\]/)
+  assert.match(core, /static let knownEndpoints: \[String\] = \["\/api\/health", "\/api\/files", "\/api\/state", "\/api\/echo"\]/)
   assert.match(core, /static let siteRootLabel = "work\/Sites"/)
   assert.match(core, /appendingPathComponent\(DevHTTPServer\.sitesFolderName, isDirectory: true\)/)
   assert.match(core, /static func parse\(_ raw: String\)/)
@@ -127,9 +134,25 @@ test('GET/HEAD、MIME、大文件分块、超时与并发限制', () => {
   assert.match(core, /"Cross-Origin-Resource-Policy": "same-origin"/)
 })
 
-test('无 CORS *、无公网暴露、无命令/写入/凭据接口', () => {
-  assert.doesNotMatch(core + view, /Access-Control-Allow-Origin/i)
-  assert.doesNotMatch(core + view, /"Access-Control-Allow-[A-Za-z]+"\s*[:=]/)
+test('CORS 只回显白名单内的回环源、永不通配，无公网暴露、无命令/写入/凭据接口', () => {
+  // CORS：仅回环源白名单 + 显式回显，绝不下发 * 或 Allow-Credentials
+  assert.match(core, /enum DevCORSPolicy/)
+  assert.match(core, /guard !lanEnabled else \{ return nil \}/)
+  assert.match(core, /guard hostPart == "127\.0\.0\.1" \|\| hostPart == "localhost" \|\| hostPart == "::1" else \{ return nil \}/)
+  assert.match(core, /headers\["Access-Control-Allow-Origin"\] = origin/)
+  assert.match(core, /headers\["Vary"\] = "Origin"/)
+  assert.match(core, /extra\["Access-Control-Allow-Methods"\] = allow/)
+  assert.match(core, /extra\["Access-Control-Allow-Headers"\] = DevCORSPolicy\.allowHeaders/)
+  assert.match(core, /static let allowHeaders = "Content-Type, X-DevServer-Token, Authorization"/)
+  assert.doesNotMatch(core, /Access-Control-Allow-Credentials/)
+  // 任何地方都不允许把 CORS 源写成通配符
+  assert.doesNotMatch(core + view, /Allow-Origin[^\n]*\*/)
+  assert.doesNotMatch(core + view, /allowOrigin\s*[:=]\s*"\*"/)
+  assert.doesNotMatch(core, /allowHeaders = "[^"]*\*/)
+  assert.doesNotMatch(core, /Access-Control-Allow-Origin[^\n]*\*/)
+  // 非回环来源（含局域网模式）拿不到 CORS 头
+  assert.match(core, /guard let checked = DevCORSPolicy\.allowedOrigin\(origin, lanEnabled: lanEnabled\) else \{/)
+  assert.match(core, /message: "CORS 源不在本机允许列表"/)
   assert.doesNotMatch(core, /Process\(|NSTask|posix_spawn|popen|\bsystem\(/)
   assert.doesNotMatch(core, /SecItem|Keychain|kSecClass/)
   assert.doesNotMatch(core, /URLSession|WKWebView|WebKit/)
@@ -143,6 +166,94 @@ test('无 CORS *、无公网暴露、无命令/写入/凭据接口', () => {
   // 视图只展示与复制，不发网络请求
   assert.doesNotMatch(view, /URLSession|URLRequest|NWConnection/)
 })
+
+test('OPTIONS 预检、POST/PUT/PATCH/DELETE 与有限 JSON 请求体解析', () => {
+  // 请求体上限与解析入口
+  assert.match(core, /static let maxBodyBytes = 16 \* 1024/)
+  assert.match(core, /static let jsonContentType = "application\/json"/)
+  assert.match(core, /static func parseJSONObject\(body: Data, contentType: String\?\) throws -> \[String: Any\]/)
+  // 超限在请求头阶段就 413，不读入内存
+  assert.match(core, /throw DevHTTPReject\(status: 413, message: "请求体过大", note: "请求体超过上限"/)
+  // 只要 application/json，其它 415；空体/非对象/非法 JSON 都是 400
+  assert.match(core, /guard base == jsonContentType else \{\s*\n\s*throw DevBodyError\(status: 415, message: "只接受 application\/json 请求体", note: "Content-Type 不支持"\)/)
+  assert.match(core, /message: "只接受 application\/json 请求体（缺少 Content-Type）"/)
+  assert.match(core, /throw DevBodyError\(status: 400, message: "JSON 必须是对象", note: "JSON 不是对象"\)/)
+  assert.match(core, /throw DevBodyError\(status: 400, message: "JSON 解析失败", note: "JSON 解析失败"\)/)
+  assert.match(core, /if !value\.isEmpty && value != "identity"/)
+  assert.match(core, /不接受分块传输编码/)
+  assert.match(core, /不支持 Expect/)
+  // GET/HEAD/OPTIONS/DELETE 一律不接受请求体
+  assert.match(core, /static let bodyMethods: Set<String> = \["POST", "PUT", "PATCH"\]/)
+  assert.match(core, /guard DevMethodPolicy\.acceptsBody\(request\.method\) else \{\s*\n\s*guard request\.contentLength == 0 else \{\s*\n\s*respondErrorOnQueue\(rec, status: 400, message: "不接受请求体"/)
+  assert.match(core, /guard request\.contentLength > 0 else \{\s*\n\s*respondErrorOnQueue\(rec, status: 400, message: "请求体为空，需要 JSON 对象"/)
+  // 有限 body 读取：按 Content-Length 收齐、多出的字节直接拒绝、带超时
+  assert.match(core, /private func startBodyOnQueue\(_ rec: ConnRecord, request: DevHTTPRequest, leftover: Data\)/)
+  assert.match(core, /private func receiveBodyOnQueue\(_ rec: ConnRecord\)/)
+  assert.match(core, /private func handleBodyOnQueue\(_ rec: ConnRecord\)/)
+  assert.match(core, /if rec\.bodyBuffer\.count \+ data\.count > rec\.bodyExpected \{/)
+  assert.match(core, /message: "请求体超出 Content-Length"/)
+  assert.match(core, /message: "请求体不完整"/)
+  assert.match(core, /static let defaultBodyTimeout: TimeInterval = 5/)
+  assert.match(core, /let bodyTimeout: TimeInterval/)
+  assert.match(core, /queue\.asyncAfter\(deadline: \.now\(\) \+ bodyTimeout, execute: timer\)/)
+  assert.match(core, /note: "请求体超时"/)
+  // 请求头 16KB 上限只算头部，同包到达的 body 不算进 431
+  assert.match(core, /guard marker\.lowerBound <= DevRequestParser\.maxHeaderBytes else/)
+  // OPTIONS 预检：204 + Allow，绝不读 body
+  assert.match(core, /private func respondPreflightOnQueue\(_ rec: ConnRecord, request: DevHTTPRequest\)/)
+  assert.match(core, /let head = buildHead\(status: 204, contentType: nil, length: 0, extra: extra, corsOrigin: rec\.corsOrigin\)/)
+  assert.match(core, /sendOnceOnQueue\(rec, data: Data\(head\.utf8\), status: 204, note: "预检"\)/)
+  assert.match(core, /case 204: return "No Content"/)
+  assert.match(core, /case 415: return "Unsupported Media Type"/)
+  // 预检与 405 都要给出该路径真实允许的方法
+  assert.match(core, /let allowed = DevMethodPolicy\.allowedMethods\(for: request\.target\)/)
+  assert.match(core, /extra\["Access-Control-Max-Age"\] = "\\\(DevCORSPolicy\.maxAgeSeconds\)"/)
+  assert.match(core, /message: "该接口不支持 \\\(request\.method\)"/)
+})
+
+test('/api/state 与 /api/echo 是内存里的动态端点，不落盘、不回显敏感值', () => {
+  // 路由接入
+  assert.match(core, /if segments == \["api", "state"\] \{/)
+  assert.match(core, /if segments == \["api", "echo"\] \{/)
+  assert.match(core, /private func routeStateOnQueue\(_ rec: ConnRecord, request: DevHTTPRequest, body: DevParsedBody\?\)/)
+  assert.match(core, /private func routeEchoOnQueue\(_ rec: ConnRecord, request: DevHTTPRequest, body: DevParsedBody\?\)/)
+  // /api/state：GET 读、POST 合并、PUT 替换、PATCH 只改已存在键、DELETE 清空
+  assert.match(core, /case "GET", "HEAD":\s*\n\s*respondDataOnQueue\(rec, status: 200, body: jsonData\(statePayload\(\)\)/)
+  assert.match(core, /let replaceAll = request\.method == "PUT"/)
+  assert.match(core, /let onlyExisting = request\.method == "PATCH"/)
+  assert.match(core, /result = try state\.merge\(body\.object, replaceAll: replaceAll, onlyExisting: onlyExisting\)/)
+  assert.match(core, /let removed = state\.clear\(\)/)
+  assert.match(core, /"storage": "memory"/)
+  assert.match(core, /"revision": state\.revision/)
+  assert.match(core, /"methods": DevMethodPolicy\.apiInteractive/)
+  // 状态仅内存：DevStateStore 里没有任何文件/进程/网络 API
+  const store = core.slice(core.indexOf('final class DevStateStore'), core.indexOf('// MARK: - MIME'))
+  assert.match(store, /private var values: \[String: DevStateValue\] = \[:\]/)
+  assert.match(store, /revision \+= 1/)
+  assert.match(store, /guard next\.count <= DevStateStore\.maxKeys else \{/)
+  assert.doesNotMatch(store, /FileManager|contentsOf|createFile|write\(|UserDefaults|Process\(|URLSession|posix_spawn/)
+  assert.match(core, /static let maxStateKeys = 24/)
+  assert.match(core, /static let maxStateValueLength = 256/)
+  assert.match(store, /guard DevStateStore\.isValidKey\(key\) else \{/)
+  assert.match(store, /message: "状态键非法/)
+  assert.match(store, /message: "状态键过多/)
+  // /api/echo：只回显请求头名与查询键名，绝不回显任何值
+  const echo = core.slice(core.indexOf('private func routeEchoOnQueue'), core.indexOf('private func jsonData'))
+  assert.match(echo, /"method": request\.method/)
+  assert.match(echo, /"path": request\.target\.normalizedPath/)
+  assert.match(echo, /"queryKeys": queryKeys/)
+  assert.match(echo, /"headerNames": headerNames/)
+  assert.match(echo, /payload\["bodyBytes"\] = body\.byteCount/)
+  assert.match(echo, /payload\["body"\] = body\.object/)
+  assert.match(echo, /payload\["json"\] = true/)
+  assert.doesNotMatch(echo, /headerValues|headerMap|request\.headers\[|queryValues|cookieValue|authorization/i)
+  assert.match(core, /guard !cleaned\.isEmpty, cleaned\.lowercased\(\) != "token" else \{ continue \}/)
+  // echo/state 都不碰文件系统，也不写日志正文
+  assert.doesNotMatch(echo, /FileManager|createFile|write\(|Process\(|URLSession/)
+  const logRegion = core.slice(core.indexOf('private func appendLog'), core.indexOf('// MARK: 内部类型'))
+  assert.doesNotMatch(logRegion, /bodyBuffer|pendingRequest/)
+})
+
 
 test('/api/health 与 /api/files 真实状态，日志脱敏', () => {
   assert.match(core, /segments == \["api", "health"\]/)
@@ -178,7 +289,13 @@ test('行为测试覆盖关键路径，且不扫描/探测真机网络', () => {
     '/../secret.txt', '/%2e%2e/secret.txt', '/%252e%252e/secret.txt', '/index.html%00.txt',
     'Content-Length: 3', 'evil.example', 'missingHost', 'HEAD', 'POST', 'DELETE', 'OPTIONS',
     '"large.bin"', 'X-DevServer-Token', 'devsrv_session=', 'SameSite=Strict', 'HttpOnly',
-    '303', '401', '403', '405', '431', '503', '超时', '并发上限', 'awaitIdle'
+    '303', '401', '403', '405', '431', '503', '超时', '并发上限', 'awaitIdle',
+    // 交互式 JSON 端点
+    '/api/echo', '/api/state', 'PUT', 'PATCH',
+    'access-control-allow-origin', 'access-control-allow-methods', 'Access-Control-Request-Method',
+    'http://localhost:5173', 'https://evil.example', 'vary',
+    '204', '413', '415', '只接受 application/json', '请求体过大', '请求体超时',
+    '"revision"', '"headerNames"', '"queryKeys"', '"storage"'
   ]) {
     assert.ok(check.includes(needle), `行为测试缺少 ${needle}`)
   }

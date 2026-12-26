@@ -6,7 +6,9 @@ struct ModelParamsSheet: View {
     @EnvironmentObject var st: AppState
     @Environment(\.dismiss) private var dismiss
 
-    @State private var effort = "default"
+    @State private var effort = ReasoningEffortCatalog.defaultWord
+    /// 候选来自 Core/ReasoningEffort.swift 的统一目录（内置七档 + 服务商自定义词）
+    @State private var effortOptions: [ReasoningEffortOption] = ReasoningEffortCatalog.options()
     @State private var temp = ""
     @State private var topP = ""
     @State private var maxTok = ""
@@ -28,11 +30,9 @@ struct ModelParamsSheet: View {
                     ImageInputSection(provider: p, apiKey: st.apiKey(for: p)).id(LLMService.visionKey(p) + p.baseURL)
                     Section {
                         Picker("思考强度", selection: $effort) {
-                            Text("不设置").tag("default")
-                            Text("低").tag("low")
-                            Text("中").tag("medium")
-                            Text("高").tag("high")
-                            Text("关闭").tag("none")
+                            ForEach(effortOptions) { option in
+                                Text(option.title).tag(option.id)
+                            }
                         }
                         numField("思考预算", $budget, "≥1024")
                     } header: {
@@ -97,7 +97,13 @@ struct ModelParamsSheet: View {
 
     private func load() {
         guard let p = provider else { return }
-        effort = p.reasoningEffort ?? "default"
+        let catalog = ReasoningEffortMemo.shared.resolution(
+            providerKey: ReasoningEffortCatalog.providerKey(kind: p.kind.rawValue,
+                                                           baseURL: p.baseURL,
+                                                           model: p.model),
+            model: p.model)
+        effortOptions = catalog.options(current: p.reasoningEffort)
+        effort = ReasoningEffortCatalog.normalize(p.reasoningEffort)
         temp = p.temperature.map { String(format: "%g", $0) } ?? ""
         topP = p.topP.map { String(format: "%g", $0) } ?? ""
         maxTok = p.maxTokens.map(String.init) ?? ""
@@ -106,7 +112,7 @@ struct ModelParamsSheet: View {
 
     private func save() {
         guard var p = provider else { dismiss(); return }
-        p.reasoningEffort = (effort == "default") ? nil : effort
+        p.reasoningEffort = ReasoningEffortCatalog.wireValue(effort)
         p.temperature = Double(temp)
         p.topP = Double(topP)
         p.maxTokens = Int(maxTok)

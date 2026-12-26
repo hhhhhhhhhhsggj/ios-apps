@@ -1,6 +1,21 @@
 import Foundation
 
-/// 流式对话：OpenAI 兼容走 SSE 增量；其余协议回退一次性返回
+@MainActor
+private final class LocalStreamSink {
+    private let onDelta: (String, String) -> Void
+    private(set) var text = ""
+
+    init(onDelta: @escaping @MainActor (String, String) -> Void) {
+        self.onDelta = onDelta
+    }
+
+    func append(_ chunk: String) {
+        text += chunk
+        onDelta(chunk, "")
+    }
+}
+
+/// 流式对话：OpenAI 兼容走 SSE 增量；本地 GGUF 走同一套 UI 回调；其余协议回退一次性返回
 extension LLMService {
 
     /// 逐块返回正文与思考。SSE 在服务 actor 合并，最多约 20 次/秒回到 MainActor，末尾强制冲刷。
@@ -10,9 +25,26 @@ extension LLMService {
                     tools: [ToolSpec],
                     onDelta: @escaping @MainActor (String, String) -> Void) async throws -> LLMReply {
 
-        guard !key.isEmpty else { throw LLMError.noKey }
-
         let p = LLMService.applyDevOverrides(p)
+
+        if p.kind == .localGGUF {
+            guard let id = p.localModelID,
+                  let url = await MainActor.run(body: { LocalModelStore.shared.fileURL(for: id) }) else {
+                throw GGUFError.modelMissing("未选择已安装的 GGUF 模型")
+            }
+            let prompt = localPrompt(system: system, messages: messages, tools: tools)
+            if tools.isEmpty {
+                let output = try await GGUFEngine.shared.generate(model: url, prompt: prompt) { chunk in
+                    onDelta(chunk, "")
+                }
+                var reply = LLMReply(); reply.text = output
+                return reply
+            }
+            let output = try await GGUFEngine.shared.generate(model: url, prompt: prompt) { _ in }
+            return localReply(output, tools: tools)
+        }
+
+        guard !key.isEmpty else { throw LLMError.noKey }
 
         // 非 OpenAI 兼容的协议暂时整段返回，行为不变（chat 内部同样会检查图片）
         guard p.kind == .openAI else {

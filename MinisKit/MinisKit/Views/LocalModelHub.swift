@@ -9,8 +9,21 @@ private struct LocalChoice: Identifiable {
 @MainActor struct LocalModelHub: View {
     @State private var model: LocalChoice?
     @State private var showAPI = false
+    @Environment(\.dismiss) private var dismiss
     var body: some View {
-        LocalModelMarket { url in model = LocalChoice(url:url) }
+        LocalModelMarket(open: { url in model = LocalChoice(url:url) }, useInChat: { entry in
+            guard case .installed = entry.status else { return }
+            var p = Provider(kind: .localGGUF,
+                             name: "本地 · \(entry.title)",
+                             baseURL: "local://gguf",
+                             model: entry.title)
+            p.localModelID = entry.id
+            let st = AppState.shared
+            st.addProvider(p)
+            st.currentProviderID = p.id
+            st.save()
+            dismiss()
+        })
             .toolbar {
                 ToolbarItem(placement:.topBarTrailing) {
                     Button { showAPI = true } label: { Label("给其它 AI 使用",systemImage:"point.3.connected.trianglepath.dotted") }

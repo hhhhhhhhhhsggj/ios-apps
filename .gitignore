@@ -18,7 +18,7 @@ MinisKit/MinisKit/Resources/Alpine/*.zip
 MinisKit/MinisKit/Resources/Alpine/manifest.json
 __pycache__/
 
-MinisKit/MinisKit/Resources/LLama/
+MinisKit/Resources/LLama/
 *.gguf
 *.gguf.part
 *.ext4

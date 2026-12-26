@@ -106,6 +106,11 @@ void lumo_gguf_request_stop(lumo_gguf_session * _Nonnull session);
 /// 与 request_stop 的顺序约定：先清再核对，避免加载/开跑之间的停止请求被吞掉。
 void lumo_gguf_clear_stop(lumo_gguf_session * _Nonnull session);
 
+/// 更新不改变上下文布局的采样/时间预算；用于复用已加载权重，避免仅改温度就重载模型。
+/// 必须在 generate 前由同一后台串行队列调用。
+void lumo_gguf_update_config(lumo_gguf_session * _Nonnull session,
+                             const lumo_gguf_config * _Nonnull config);
+
 /// 写入一行会话描述（llama 版本、模型描述、n_ctx、训练上下文、模板有无、是否 Metal、实际线程数）。
 /// 返回值：需要的字节数（不含结尾 NUL）；buffer_size 不足时内容被截断但仍以 NUL 结尾。
 int32_t lumo_gguf_describe(const lumo_gguf_session * _Nonnull session,

@@ -56,6 +56,9 @@ actor LLMService {
               messages: [ChatMessage],
               tools: [ToolSpec]) async throws -> LLMReply {
 
+        if provider.kind == .localGGUF {
+            return try await localGGUF(provider: provider, system: system, messages: messages, tools: tools)
+        }
         guard !key.isEmpty else { throw LLMError.noKey }
 
         let messages = Self.sanitize(messages.filter { $0.modelVisible })
@@ -66,6 +69,7 @@ actor LLMService {
         case .openAI:    return try await openAI(provider, key, system, messages, tools)
         case .anthropic: return try await anthropic(provider, key, system, messages, tools)
         case .gemini:    return try await gemini(provider, key, system, messages, tools)
+        case .localGGUF: return try await localGGUF(provider: provider, system: system, messages: messages, tools: tools)
         }
     }
 
@@ -691,7 +695,8 @@ actor LLMService {
         if let t = p.temperature { body["temperature"] = t }
         if let tp = p.topP { body["top_p"] = tp }
         if let mt = p.maxTokens { body["max_tokens"] = mt }
-        if let re = p.reasoningEffort, !re.isEmpty, re != "none" {
+        if let re = p.reasoningEffort, !re.isEmpty, re != "default" {
+            // 自定义词也原样传给兼容网关；关闭由网关能力决定，不能悄悄改成另一个强度。
             body["reasoning_effort"] = re
         }
         mergeExtra(&body, p.extraBody)
@@ -798,9 +803,57 @@ actor LLMService {
         return URL(string: b + "/user/balance")
     }
 
+    // MARK: 本地 GGUF 统一路由
+
+    func localPrompt(system: String, messages: [ChatMessage], tools: [ToolSpec]) -> String {
+        var prompt = system.isEmpty ? "" : "[系统]\n\(system)\n\n"
+        for message in Self.sanitize(messages.filter { $0.modelVisible }) {
+            let role = message.role == .user ? "用户" : message.role == .assistant ? "助手" : message.role == .tool ? "工具" : "系统"
+            prompt += "[\(role)]\n\(message.text)\n\n"
+        }
+        if !tools.isEmpty {
+            prompt += "[工具说明]\n" + tools.map { "- \($0.name): \($0.description) 参数：\($0.parameters)" }.joined(separator: "\n")
+            prompt += "\n如需调用工具，只输出严格 JSON {\\\"tool\\\":\\\"名称\\\",\\\"arguments\\\":{...}}；不要假装工具已执行。\n\n"
+        }
+        return prompt
+    }
+
+    func localReply(_ output: String, tools: [ToolSpec]) -> LLMReply {
+        var reply = LLMReply(); reply.text = output
+        guard !tools.isEmpty, let data = output.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let name = (obj["tool"] as? String) ?? (obj["name"] as? String),
+              tools.contains(where: { $0.name == name }) else { return reply }
+        let args: String
+        if let value = obj["arguments"] {
+            args = (try? String(data: JSONSerialization.data(withJSONObject: value), encoding: .utf8)) ?? "{}"
+        } else { args = "{}" }
+        reply.text = ""
+        reply.toolCalls = [ToolCall(id: UUID().uuidString, name: name, arguments: args)]
+        return reply
+    }
+
+    private func localGGUF(provider p: Provider, system: String, messages: [ChatMessage], tools: [ToolSpec]) async throws -> LLMReply {
+        guard let id = p.localModelID,
+              let url = await MainActor.run(body: { LocalModelStore.shared.fileURL(for: id) }) else {
+            throw GGUFError.modelMissing("未选择已安装的 GGUF 模型")
+        }
+        let output = try await GGUFEngine.shared.generate(model: url,
+                                                            prompt: localPrompt(system: system, messages: messages, tools: tools)) { _ in }
+        return localReply(output, tools: tools)
+    }
+
     // MARK: 拉取可用模型
 
     func fetchModels(provider: Provider, key: String) async throws -> [String] {
+        if provider.kind == .localGGUF {
+            return await MainActor.run {
+                LocalModelStore.shared.entries.compactMap { entry in
+                    if case .installed = entry.status { return entry.title }
+                    return nil
+                }
+            }
+        }
         guard !key.isEmpty else { throw LLMError.noKey }
 
         switch provider.kind {
@@ -855,6 +908,13 @@ actor LLMService {
                 .replacingOccurrences(of: "models/", with: "") }
                 .filter { !$0.contains("embedding") }
                 .sorted()
+        case .localGGUF:
+            return await MainActor.run {
+                LocalModelStore.shared.entries.compactMap { entry in
+                    if case .installed = entry.status { return entry.title }
+                    return nil
+                }
+            }
         }
     }
 

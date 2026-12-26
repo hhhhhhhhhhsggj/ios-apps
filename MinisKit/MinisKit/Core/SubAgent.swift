@@ -283,7 +283,7 @@ final class SubAgentPool: ObservableObject {
             finish(id, .failed, "没有可用的 Provider")
             return
         }
-        let key = st.apiKey(for: p)
+        let key = p.kind == .localGGUF ? "" : st.apiKey(for: p)
 
         // 子 agent 的思考方式独立于主对话
         var sp = p

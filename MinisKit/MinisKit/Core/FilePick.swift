@@ -13,6 +13,16 @@ enum FilePick {
 
     static func pick(_ types: [UTType] = [.item],
                      onPick: @escaping (URL?) -> Void) {
+        present(types: types, asCopy: true, onPick: onPick)
+    }
+
+    /// 选择文件夹必须保留安全作用域，不能使用 SwiftUI .fileImporter 嵌在 sheet 中。
+    static func pickFolder(onPick: @escaping (URL?) -> Void) {
+        present(types: [.folder], asCopy: false, onPick: onPick)
+    }
+
+    private static func present(types: [UTType], asCopy: Bool,
+                                onPick: @escaping (URL?) -> Void) {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
         guard let win = scenes.flatMap({ $0.windows })
@@ -24,7 +34,7 @@ enum FilePick {
         while let p = top.presentedViewController { top = p }
 
         let vc = UIDocumentPickerViewController(
-            forOpeningContentTypes: types, asCopy: true)
+            forOpeningContentTypes: types, asCopy: asCopy)
         vc.allowsMultipleSelection = false
         vc.shouldShowFileExtensions = true
 

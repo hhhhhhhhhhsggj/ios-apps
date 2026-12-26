@@ -37,6 +37,10 @@ final class ChatEngine: ObservableObject {
     10. 中文优先，不假装执行没调用的工具。做完说清楚改了什么。
     """
 
+    private func requiresAPIKey(_ provider: Provider) -> Bool {
+        provider.kind != .localGGUF
+    }
+
     func send(_ st: AppState,
               image: Data? = nil,
               fileText: String? = nil,
@@ -57,7 +61,7 @@ final class ChatEngine: ObservableObject {
             st.append(.assistant("⚠️ 开发者选项：模拟请求失败"))
             return
         }
-        if st.apiKey(for: p).isEmpty {
+        if requiresAPIKey(p) && st.apiKey(for: p).isEmpty {
             st.append(.assistant("「\(p.name)」还没有 API Key。点左上角 ⚙️ → 模型与密钥 填入后重试。"))
             return
         }
@@ -93,7 +97,7 @@ final class ChatEngine: ObservableObject {
     /// 重新生成最后一条回复
     func regenerate(_ st: AppState) {
         guard !running else { return }
-        guard let p = st.current, !st.apiKey(for: p).isEmpty else {
+        guard let p = st.current, (!requiresAPIKey(p) || !st.apiKey(for: p).isEmpty) else {
             st.append(.assistant("还没有可用模型或 API Key"))
             return
         }
@@ -125,7 +129,7 @@ final class ChatEngine: ObservableObject {
         guard !running else { return }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        guard let p = st.current, !st.apiKey(for: p).isEmpty else {
+        guard let p = st.current, (!requiresAPIKey(p) || !st.apiKey(for: p).isEmpty) else {
             st.append(.assistant("还没有可用模型或 API Key"))
             return
         }
@@ -169,7 +173,7 @@ final class ChatEngine: ObservableObject {
         guard var point = st.checkpoint, point.isPaused else {
             st.append(.local("当前会话没有可恢复的检查点。", origin: "notice")); return
         }
-        guard let p = st.current, !st.apiKey(for: p).isEmpty else {
+        guard let p = st.current, (!requiresAPIKey(p) || !st.apiKey(for: p).isEmpty) else {
             st.append(.local("请先选择可用的模型和密钥，再继续。", origin: "error")); return
         }
         point.phase = "running"; point.started = Date()
@@ -360,6 +364,15 @@ final class ChatEngine: ObservableObject {
                 }
                 st.statusText = round == 0 ? "思考中…" : "工具轮次 \(round)…"
 
+                // token 回调只进入 80ms 合并器；Markdown、LazyVStack 和消息数组不会每 token 重排。
+                let coalescer = StreamCoalescer(intervalMilliseconds: 80) { text, reasoning in
+                    guard self.runID == token, st.currentID == destination,
+                          st.messages.indices.contains(idx), st.messages[idx].id == messageID else { return }
+                    var m = st.messages[idx]
+                    m.text += text
+                    if !reasoning.isEmpty { m.reasoning = (m.reasoning ?? "") + reasoning }
+                    st.messages[idx] = m
+                }
                 let started = Date()
                 let reply: LLMReply
                 do {
@@ -379,14 +392,10 @@ final class ChatEngine: ObservableObject {
                         messages: history,
                         tools: specs
                     ) { text, reasoning in
-                        guard self.runID == token, st.currentID == destination,
-                              st.messages.indices.contains(idx), st.messages[idx].id == messageID else { return }
-                        var m = st.messages[idx]
-                        m.text += text
-                        if !reasoning.isEmpty { m.reasoning = (m.reasoning ?? "") + reasoning }
-                        st.messages[idx] = m
+                        coalescer.append(text: text, reasoning: reasoning)
                     }
                     }
+                    coalescer.flush()
                 } catch {
                     // 失败时把空占位收掉，避免留个空气泡
                     if !bail(), idx < st.messages.count, st.messages[idx].id == messageID, st.messages[idx].text.isEmpty {
@@ -644,11 +653,6 @@ struct ChatView: View {
         .alert("记忆", isPresented: Binding(get: { !memoryNotice.isEmpty }, set: { if !$0 { memoryNotice = "" } })) {
             Button("完成", role: .cancel) { memoryNotice = "" }
         } message: { Text(memoryNotice) }
-        .onChange(of: browser.handoff) { _, v in
-            guard let v = v else { return }
-            engine.draft = v
-            browser.handoff = nil
-        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -1446,72 +1450,123 @@ struct ChatView: View {
         return tail.count > 11 ? String(tail.prefix(11)) : tail
     }
 
+    private func requiresAPIKey(_ provider: Provider) -> Bool {
+        provider.kind != .localGGUF
+    }
+
     private var hasKey: Bool {
         guard let p = st.current else { return false }
-        return !st.apiKey(for: p).isEmpty
+        return !requiresAPIKey(p) || !st.apiKey(for: p).isEmpty
     }
 
-    // MARK: 思考强度快捷切换
+    // MARK: 思考强度胶囊（候选目录见 Core/ReasoningEffort.swift）
 
     private var currentEffort: String {
-        st.current?.reasoningEffort ?? "default"
+        st.current?.reasoningEffort ?? ReasoningEffortCatalog.defaultWord
     }
 
-    private var effortLabel: String {
-        switch currentEffort {
-        case "low":    return "低"
-        case "medium": return "中"
-        case "high":   return "高"
-        case "none":   return "关"
-        default:       return "—"
+    /// 目录按「协议 + 主机 + 模型」缓存：探测 → 缓存 → 模型名推断 → 内置回退
+    private var effortMenu: (options: [ReasoningEffortOption],
+                             selected: ReasoningEffortOption,
+                             source: ReasoningEffortSource) {
+        let resolution: ReasoningEffortResolution
+        if let p = st.current {
+            resolution = ReasoningEffortMemo.shared.resolution(
+                providerKey: ReasoningEffortCatalog.providerKey(kind: p.kind.rawValue,
+                                                               baseURL: p.baseURL,
+                                                               model: p.model),
+                model: p.model)
+        } else {
+            resolution = ReasoningEffortResolver.fallback()
         }
+        let options = resolution.options(current: currentEffort)
+        return (options,
+                resolution.selected(current: currentEffort, in: options),
+                resolution.source)
     }
+
+    private var effortLabel: String { effortMenu.selected.shortTitle }
 
     private var effortTint: Color {
-        switch currentEffort {
-        case "low":    return .blue
-        case "medium": return .orange
-        case "high":   return .red
-        case "none":   return .secondary
-        default:       return Color(.tertiaryLabel)
+        let o = effortMenu.selected
+        if o.isDefault { return Color(.tertiaryLabel) }
+        if o.isCustom { return LumoTheme.violet }
+        switch o.intensity {
+        case 0:         return .secondary
+        case 1:         return .teal
+        case 2:         return .blue
+        case 3:         return .orange
+        case 4:         return .red
+        case 5:         return Color(red: 0.62, green: 0.30, blue: 0.90)
+        default:        return Color(.tertiaryLabel)
         }
     }
 
+    /// 档位图标：只用通用系统符号，不复制任何第三方品牌素材
+    private func effortIcon(_ option: ReasoningEffortOption) -> String {
+        if option.isDefault { return "slider.horizontal.3" }
+        if option.isCustom { return "textformat" }
+        switch option.intensity {
+        case 0: return "bolt.slash"
+        case 1: return "bolt"
+        case 2: return "bolt.fill"
+        case 3: return "flame"
+        case 4: return "flame.fill"
+        case 5: return "sparkles"
+        default: return "slider.horizontal.3"
+        }
+    }
+
+    /// 紧凑胶囊菜单：收起时只有「图标 + 当前档位」，展开后按档位列候选并标注来源
     private var effortButton: some View {
-        Menu {
-            ForEach([("不设置", "default"), ("低", "low"),
-                     ("中", "medium"), ("高", "high"), ("关闭", "none")],
-                    id: \.1) { item in
+        let menu = effortMenu
+        return Menu {
+            ForEach(menu.options) { option in
                 Button {
-                    setEffort(item.1)
+                    setEffort(option.id)
                 } label: {
-                    if currentEffort == item.1 {
-                        Label(item.0, systemImage: "checkmark")
+                    if option.id == menu.selected.id {
+                        Label("\(option.title) · \(option.detail)", systemImage: "checkmark")
                     } else {
-                        Text(item.0)
+                        Label(option.title, systemImage: effortIcon(option))
                     }
                 }
             }
             Divider()
-            Text("思考强度越高，模型想得越久、越贵")
+            Text("候选来源：\(menu.source.label) · \(menu.source.detail)")
+            Text("档位越高思考越久、越贵；自定义词原样发送")
         } label: {
-            Text(effortLabel)
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(effortTint)
-                .frame(width: 28, height: 28)
-                .background(effortTint.opacity(0.14), in: Circle())
-                .overlay {
-                    Circle().stroke(effortTint.opacity(0.28), lineWidth: 0.6)
-                }
+            HStack(spacing: 4) {
+                Image(systemName: effortIcon(menu.selected))
+                    .font(.system(size: 9, weight: .semibold))
+                Text(effortLabel)
+                    .font(.system(size: 11, weight: .bold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 7, weight: .heavy))
+                    .opacity(0.75)
+            }
+            .foregroundStyle(effortTint)
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background {
+                Capsule(style: .continuous).fill(effortTint.opacity(0.14))
+            }
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(effortTint.opacity(0.28), lineWidth: 0.6)
+            }
+            .contentShape(Capsule())
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .accessibilityLabel("思考强度：\(menu.selected.title)")
         .padding(.bottom, 4)
     }
 
     private func setEffort(_ v: String) {
         guard var p = st.current else { return }
-        p.reasoningEffort = (v == "default") ? nil : v
+        p.reasoningEffort = ReasoningEffortCatalog.wireValue(v)
         st.update(p)
         st.save()
     }
