@@ -56,9 +56,11 @@ actor LLMService {
               messages: [ChatMessage],
               tools: [ToolSpec]) async throws -> LLMReply {
 
+        #if canImport(UIKit)
         if provider.kind == .localGGUF {
             return try await localGGUF(provider: provider, system: system, messages: messages, tools: tools)
         }
+        #endif
         guard !key.isEmpty else { throw LLMError.noKey }
 
         let messages = Self.sanitize(messages.filter { $0.modelVisible })
@@ -172,6 +174,7 @@ actor LLMService {
         case .openAI:    return ["image/jpeg", "image/png", "image/webp", "image/gif"].contains(mime)
         case .anthropic: return ["image/jpeg", "image/png", "image/gif", "image/webp"].contains(mime)
         case .gemini:    return ["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"].contains(mime)
+        case .localGGUF: return false
         }
     }
 
@@ -833,6 +836,7 @@ actor LLMService {
         return reply
     }
 
+    #if canImport(UIKit)
     private func localGGUF(provider p: Provider, system: String, messages: [ChatMessage], tools: [ToolSpec]) async throws -> LLMReply {
         guard let id = p.localModelID,
               let url = await MainActor.run(body: { LocalModelStore.shared.fileURL(for: id) }) else {
@@ -842,10 +846,12 @@ actor LLMService {
                                                             prompt: localPrompt(system: system, messages: messages, tools: tools)) { _ in }
         return localReply(output, tools: tools)
     }
+    #endif
 
     // MARK: 拉取可用模型
 
     func fetchModels(provider: Provider, key: String) async throws -> [String] {
+        #if canImport(UIKit)
         if provider.kind == .localGGUF {
             return await MainActor.run {
                 LocalModelStore.shared.entries.compactMap { entry in
@@ -854,6 +860,7 @@ actor LLMService {
                 }
             }
         }
+        #endif
         guard !key.isEmpty else { throw LLMError.noKey }
 
         switch provider.kind {
@@ -908,6 +915,7 @@ actor LLMService {
                 .replacingOccurrences(of: "models/", with: "") }
                 .filter { !$0.contains("embedding") }
                 .sorted()
+        #if canImport(UIKit)
         case .localGGUF:
             return await MainActor.run {
                 LocalModelStore.shared.entries.compactMap { entry in
@@ -915,6 +923,10 @@ actor LLMService {
                     return nil
                 }
             }
+        #else
+        case .localGGUF:
+            return []
+        #endif
         }
     }
 
