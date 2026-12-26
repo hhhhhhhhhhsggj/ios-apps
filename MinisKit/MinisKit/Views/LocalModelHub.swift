@@ -13,14 +13,22 @@ private struct LocalChoice: Identifiable {
     var body: some View {
         LocalModelMarket(open: { url in model = LocalChoice(url:url) }, useInChat: { entry in
             guard case .installed = entry.status else { return }
-            var p = Provider(kind: .localGGUF,
-                             name: "本地 · \(entry.title)",
-                             baseURL: "local://gguf",
-                             model: entry.title)
-            p.localModelID = entry.id
             let st = AppState.shared
-            st.addProvider(p)
-            st.currentProviderID = p.id
+            let provider: Provider
+            if let existing = st.providers.first(where: { $0.kind == .localGGUF && $0.localModelID == entry.id }) {
+                provider = existing
+            } else {
+                var created = Provider(kind: .localGGUF,
+                                       name: "本地 · \(entry.title)",
+                                       baseURL: "local://gguf",
+                                       model: entry.title)
+                created.localModelID = entry.id
+                st.addProvider(created)
+                provider = created
+            }
+            st.currentProviderID = provider.id
+            // 同一份模型也作为子 Agent 的明确路由；随后可在「预算与路由」改回云模型。
+            UserDefaults.standard.set(provider.id.uuidString, forKey: "lumo.routeChild")
             st.save()
             dismiss()
         })

@@ -602,7 +602,7 @@ int32_t lumo_gguf_generate(lumo_gguf_session * s,
     s->pending_utf8.clear();
 
     // 1) 模板 → 提示词文本。
-    const std::string prompt = lumo_format_prompt_internal(s, user_text, user_length);
+    std::string prompt = lumo_format_prompt_internal(s, user_text, user_length);
     if (prompt.empty()) {
         lumo_set_error(error, error_size, "提示词构建失败");
         return LUMO_GGUF_ERR_INTERNAL;
@@ -610,14 +610,49 @@ int32_t lumo_gguf_generate(lumo_gguf_session * s,
 
     // 2) 分词。add_special = true 让模板开头需要的 BOS 由模型自己决定。
     std::vector<llama_token> tokens;
-    const int32_t n_prompt = lumo_tokenize(s, prompt, true, tokens);
+    int32_t n_prompt = lumo_tokenize(s, prompt, true, tokens);
     if (n_prompt <= 0 || tokens.empty()) {
         lumo_set_error(error, error_size, "提示分词失败（词表不受支持或提示超出范围）");
         return LUMO_GGUF_ERR_TOKENIZE;
     }
 
-    // 3) 预算：提示 + 新 token 必须装进 n_ctx；装不下就明确报错，绝不悄悄截断用户输入。
+    // 3) 预算：本地 Agent 的 system/tool/history 可能比小模型上下文更长。
+    // 保留尾部（当前用户问题和最近工具结果），按字符安全裁剪后重新分词，
+    // 只有仍无法容纳时才返回明确错误，不再让 6494 token 直接撞上 2048。
     const uint32_t n_ctx = s->n_ctx;
+    const uint32_t reserve = std::min<uint32_t>(static_cast<uint32_t>(std::max<uint32_t>(64u, s->cfg.max_tokens)), n_ctx / 3u);
+    const uint32_t prompt_limit = n_ctx > reserve + 32u ? n_ctx - reserve : n_ctx - 1u;
+    if (static_cast<uint32_t>(n_prompt) > prompt_limit) {
+        size_t keep = std::max<size_t>(256, prompt.size() * static_cast<size_t>(prompt_limit) / static_cast<size_t>(std::max(1, n_prompt)));
+        for (int attempt = 0; attempt < 5 && static_cast<uint32_t>(n_prompt) > prompt_limit; ++attempt) {
+            keep = std::max<size_t>(128, keep * 3 / 4);
+            size_t start = prompt.size() > keep ? prompt.size() - keep : 0;
+            // begin on a UTF-8 leading byte (never cut through a multibyte character).
+            while (start < prompt.size() &&
+                   (static_cast<unsigned char>(prompt[start]) & 0xC0) == 0x80) {
+                ++start;
+            }
+            const size_t end = lumo_utf8_complete_prefix(prompt.substr(start));
+            std::string candidate = prompt.substr(start, end);
+            std::vector<llama_token> retryTokens;
+            const int32_t retryCount = lumo_tokenize(s, candidate, true, retryTokens);
+            if (retryCount > 0 && !retryTokens.empty()) {
+                prompt = std::move(candidate);
+                tokens = std::move(retryTokens);
+                n_prompt = retryCount;
+            } else {
+                break;
+            }
+        }
+    }
+    if (static_cast<uint32_t>(n_prompt) > prompt_limit) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "输入过长：裁剪后提示约 %d token，仍超过上下文窗口 %u", n_prompt, n_ctx);
+        lumo_set_error(error, error_size, msg);
+        return LUMO_GGUF_ERR_PROMPT_TOO_LONG;
+    }
+
+    // 提示与新 token 必须共同装入 n_ctx。
     if (static_cast<uint32_t>(n_prompt) >= n_ctx) {
         char msg[128];
         snprintf(msg, sizeof(msg), "输入过长：提示约 %d token，超过上下文窗口 %u", n_prompt, n_ctx);

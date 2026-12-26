@@ -140,6 +140,174 @@ workflows:
     artifacts:
       - out/MinisKit-unsigned.ipa
 
+  ios-unsigned-guest:
+    name: Build MinisKit GuestKit (SwiptermKit linked)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        SCHEME: MinisKit
+        SPEC: project-guest.yml
+    cache:
+      cache_paths:
+        - ~/Library/Caches/Homebrew
+        - ~/Library/Caches/org.swift.swiftpm
+        - ~/.swiftpm
+    scripts:
+      - name: Show toolchain
+        script: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        script: |
+          brew install xcodegen || true
+          xcodegen --version
+
+      - name: Prepare iSH dependencies and Alpine
+        script: |
+          set -eu
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install meson ninja llvm lld
+          cd MinisKit
+          bash ISHBuild/prepare-kernel.sh prepare
+          bash ISHBuild/prepare-rootfs.sh --packer=python
+          cp .ishbuild/ish/LICENSE.md MinisKit/Resources/Alpine/iSH-License.md
+          cp .ishbuild/ish/LICENSE.IOS MinisKit/Resources/Alpine/iSH-iOS.txt
+      - name: Boot actual ARM64 guest and verify shell I/O, workspace, timeout and interruption
+        script: |
+          set -eu
+          cd MinisKit
+          bash ISHBuild/test-host.sh --jobs 6 --timeout 120
+      - name: Cross compile iSH for iphoneos
+        script: |
+          set -eu
+          cd MinisKit
+          bash ISHBuild/prepare-kernel.sh --profile iphoneos all --jobs 6
+      - name: Check tool conversation replay
+        script: |
+          set -e
+          cd MinisKit
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/Models.swift MinisKit/Core/RunCheckpoint.swift MinisKit/Core/LLM.swift Tests/Protocol/Replay.swift -o /tmp/lumo-replay
+          /tmp/lumo-replay
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/Models.swift MinisKit/Core/RunCheckpoint.swift MinisKit/Core/TerminalTrace.swift Tests/Terminal/TerminalCheck.swift -o /tmp/lumo-trace
+          /tmp/lumo-trace
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/ConsoleEngine.swift MinisKit/Core/ConsoleSelfTest.swift Tests/Console/NativeCheck.swift -o /tmp/lumo-console
+          /tmp/lumo-console
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/WorkspaceSnapshots.swift Tests/Snapshots/SnapshotCheck.swift -o /tmp/lumo-snap
+          /tmp/lumo-snap
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/AgentAudit.swift MinisKit/Core/MemoryEdit.swift Tests/Agents/AgentAuditCheck.swift -o /tmp/lumo-agent
+          /tmp/lumo-agent
+          xcrun --sdk macosx swiftc -parse-as-library MinisKit/Core/PluginRevision.swift MinisKit/Core/PluginHygiene.swift MinisKit/Core/PluginAudit.swift Tests/Plugins/PluginRevisionAuditCheck.swift -o /tmp/lumo-plugin
+          /tmp/lumo-plugin
+
+      - name: Fetch custom font
+        script: |
+          set -e
+          cd MinisKit
+          mkdir -p MinisKit/Resources/fonts
+          F=MinisKit/Resources/fonts/SourceHanSansSC-Regular.otf
+          if [ ! -f "$F" ]; then
+            curl -sL --retry 3 --max-time 300 -o "$F" \
+              https://cdn.jsdelivr.net/gh/adobe-fonts/source-han-sans@release/OTF/SimplifiedChinese/SourceHanSansSC-Regular.otf
+          fi
+          ls -lh "$F"
+          SZ=$(stat -f%z "$F")
+          echo "font size: $SZ"
+          test "$SZ" -gt 5000000
+
+      - name: Fetch NodeMobile framework
+        script: |
+          set -e
+          cd MinisKit
+          mkdir -p MinisKit/Resources/NodeMobile
+          if [ ! -d "MinisKit/Resources/NodeMobile/NodeMobile.xcframework" ]; then
+            curl -sL --retry 3 --max-time 400 -o /tmp/nm.zip \
+              https://github.com/nodejs-mobile/nodejs-mobile/releases/download/v18.20.4/nodejs-mobile-v18.20.4-ios.zip
+            rm -rf /tmp/nm && mkdir -p /tmp/nm && cd /tmp/nm
+            unzip -q /tmp/nm.zip
+            cd "$CM_BUILD_DIR/MinisKit"
+            cp -R /tmp/nm/NodeMobile.xcframework MinisKit/Resources/NodeMobile/
+          fi
+          du -sh MinisKit/Resources/NodeMobile/NodeMobile.xcframework
+          ls MinisKit/Resources/NodeMobile/NodeMobile.xcframework
+
+      - name: Prepare pinned local model runtime
+        script: |
+          set -eu
+          cd MinisKit
+          bash LLMBuild/prepare-llama.sh
+          bash LLMBuild/prepare-llama.sh --check
+      - name: Generate Xcode project
+        script: |
+          cd MinisKit
+          rm -rf MinisKit.xcodeproj
+          grep -q "exactVersion: 0.2.2026122101" "$SPEC"
+          grep -q "LUMO_GUESTKIT" "$SPEC"
+          xcodegen generate --spec "$SPEC"
+          grep -q "swipt-automation/SwiptermKit" MinisKit.xcodeproj/project.pbxproj
+          grep -q "LUMO_GUESTKIT" MinisKit.xcodeproj/project.pbxproj
+          ls -la
+
+      - name: Resolve SwiptermKit package
+        script: |
+          set -eu
+          cd MinisKit
+          xcodebuild -resolvePackageDependencies \
+            -project MinisKit.xcodeproj -scheme "$SCHEME" -sdk iphoneos \
+            -clonedSourcePackagesDirPath "$CM_BUILD_DIR/spm" \
+            -derivedDataPath "$CM_BUILD_DIR/dd"
+      - name: Build (unsigned)
+        script: |
+          set -o pipefail
+          cd MinisKit
+          xcodebuild \
+            -project MinisKit.xcodeproj \
+            -scheme "$SCHEME" \
+            -sdk iphoneos \
+            -configuration Release \
+            -clonedSourcePackagesDirPath "$CM_BUILD_DIR/spm" \
+            -derivedDataPath "$CM_BUILD_DIR/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build 2>&1 | tee "$CM_BUILD_DIR/xcodebuild-guest.log"
+
+      - name: Package IPA
+        script: |
+          set -e
+          APP=$(find "$CM_BUILD_DIR/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" | head -1)
+          echo "APP=$APP"
+          test -n "$APP"
+          # GuestKit 变体与普通 1.7.0(13) 区分，避免 iOS 将其识别为同构建。
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 1.7.0' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 14' "$APP/Info.plist"
+          BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          nm -gU "$BIN" > "$CM_BUILD_DIR/guest-symbols.txt" 2>/dev/null || nm -g "$BIN" > "$CM_BUILD_DIR/guest-symbols.txt"
+          if ! grep -q '_swipterm_boot' "$CM_BUILD_DIR/guest-symbols.txt"; then echo "真实 SwiptermKit 引擎未链接"; exit 1; fi
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist"
+          rm -rf "$CM_BUILD_DIR/out"
+          mkdir -p "$CM_BUILD_DIR/out/Payload"
+          cp -R "$APP" "$CM_BUILD_DIR/out/Payload/"
+          # 给 App 与内嵌 framework 打 ad-hoc 签名：否则安装后 dyld 会报
+          # "Library not loaded: @rpath/NodeMobile.framework/NodeMobile" 启动即崩
+          find "$CM_BUILD_DIR/out/Payload/MinisKit.app/Frameworks" -maxdepth 1 -name "*.framework" 2>/dev/null | while read fw; do
+            echo "Signing $fw"
+            codesign --force --sign - --timestamp=none "$fw" || true
+          done
+          codesign --force --sign - --timestamp=none "$CM_BUILD_DIR/out/Payload/MinisKit.app" || true
+          cd "$CM_BUILD_DIR/out"
+          zip -qry MinisKitGuest-unsigned.ipa Payload
+          ls -lh MinisKitGuest-unsigned.ipa
+
+    artifacts:
+      - out/MinisKitGuest-unsigned.ipa
+      - xcodebuild-guest.log
+      - guest-symbols.txt
+
   dsh-unsigned:
     name: Build DSH iOS (unsigned IPA)
     instance_type: mac_mini_m2

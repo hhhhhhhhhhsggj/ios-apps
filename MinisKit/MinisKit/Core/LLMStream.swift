@@ -32,7 +32,8 @@ extension LLMService {
                   let url = await MainActor.run(body: { LocalModelStore.shared.fileURL(for: id) }) else {
                 throw GGUFError.modelMissing("未选择已安装的 GGUF 模型")
             }
-            let prompt = localPrompt(system: system, messages: messages, tools: tools)
+            let contextLimit = await MainActor.run { GGUFEngine.shared.budget.maxContextTokens }
+            let prompt = localPrompt(system: system, messages: messages, tools: tools, contextLimit: contextLimit)
             if tools.isEmpty {
                 let output = try await GGUFEngine.shared.generate(model: url, prompt: prompt) { chunk in
                     onDelta(chunk, "")

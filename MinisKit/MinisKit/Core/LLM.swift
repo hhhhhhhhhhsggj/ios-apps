@@ -58,7 +58,9 @@ actor LLMService {
 
         #if canImport(UIKit)
         if provider.kind == .localGGUF {
-            return try await localGGUF(provider: provider, system: system, messages: messages, tools: tools)
+            let localMessages = Self.sanitize(messages.filter { $0.modelVisible })
+            try Self.ensureImagesDeliverable(localMessages, provider: provider)
+            return try await localGGUF(provider: provider, system: system, messages: localMessages, tools: tools)
         }
         #endif
         guard !key.isEmpty else { throw LLMError.noKey }
@@ -812,23 +814,56 @@ actor LLMService {
 
     // MARK: 本地 GGUF 统一路由
 
-    func localPrompt(system: String, messages: [ChatMessage], tools: [ToolSpec]) -> String {
-        var prompt = system.isEmpty ? "" : "[系统]\n\(system)\n\n"
-        for message in Self.sanitize(messages.filter { $0.modelVisible }) {
-            let role = message.role == .user ? "用户" : message.role == .assistant ? "助手" : message.role == .tool ? "工具" : "系统"
-            prompt += "[\(role)]\n\(message.text)\n\n"
+    func localPrompt(system: String, messages: [ChatMessage], tools: [ToolSpec], contextLimit: Int = 2048) -> String {
+        // GGUF 手机上下文小：system/tool definitions/历史都需从预算反推，不可拿云模型完整 prompt。
+        let cap = max(512, contextLimit)
+        let inputBudget = max(160, Int(Double(cap) * 0.30))
+        let sysBudget = max(72, min(140, inputBudget / 3))
+        let compactSystem = String(system.prefix(sysBudget))
+        let priority = ["fs_list", "fs_read", "fs_search", "fs_write", "console_exec", "python_exec", "js_eval", "web_search", "web_read", "browser_navigate", "browser_text"]
+        let byName = Dictionary(tools.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let maxTools = cap < 1800 ? 2 : 3
+        let selected = priority.compactMap { byName[$0] }.prefix(maxTools)
+        let toolText = selected.map { tool in
+            let keys = tool.parameters.keys.sorted().joined(separator: ",")
+            return "- \(tool.name)(\(keys)): \(String(tool.description.prefix(54)))"
+        }.joined(separator: "\n")
+        let header = "[系统]\n\(compactSystem)\n[工具]\n\(toolText)\n调用工具仅输出 JSON {\"tool\":\"名\",\"arguments\":{}}。\n\n"
+        var recent = Self.sanitize(messages.filter { $0.modelVisible }).suffix(6)
+        func render(_ history: ArraySlice<ChatMessage>) -> String {
+            header + history.map { message in
+                let role = message.role == .user ? "用户" : message.role == .assistant ? "助手" : message.role == .tool ? "工具" : "系统"
+                let bodyText = [message.text,
+                                Self.attachmentBlock(message) ?? "",
+                                message.role == .user && message.imageData != nil ? "[图片附件：此 GGUF 路由当前不支持图片输入。]" : ""]
+                    .filter { !$0.isEmpty }.joined(separator: "\n")
+                return "[\(role)]\n\(String(bodyText.suffix(500)))"
+            }.joined(separator: "\n")
         }
-        if !tools.isEmpty {
-            prompt += "[工具说明]\n" + tools.map { "- \($0.name): \($0.description) 参数：\($0.parameters)" }.joined(separator: "\n")
-            prompt += "\n如需调用工具，只输出严格 JSON {\\\"tool\\\":\\\"名称\\\",\\\"arguments\\\":{...}}；不要假装工具已执行。\n\n"
+        var prompt = render(recent)
+        // Estimate 按 CJK≈1、ASCII≈4；再留足真实 tokenizer 差异余量。
+        while TokenEstimate.of(prompt) > inputBudget && recent.count > 1 {
+            recent = recent.dropFirst()
+            prompt = render(recent)
+        }
+        if TokenEstimate.of(prompt) > inputBudget {
+            let charBudget = max(160, inputBudget * 2)
+            prompt = String(prompt.suffix(charBudget))
         }
         return prompt
     }
 
     func localReply(_ output: String, tools: [ToolSpec]) -> LLMReply {
         var reply = LLMReply(); reply.text = output
-        guard !tools.isEmpty, let data = output.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard !tools.isEmpty else { return reply }
+        let candidates = [output] + output.split(separator: "\n").map(String.init)
+        var obj: [String: Any]?
+        for candidate in candidates {
+            guard let data = candidate.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            obj = value; break
+        }
+        guard let obj,
               let name = (obj["tool"] as? String) ?? (obj["name"] as? String),
               tools.contains(where: { $0.name == name }) else { return reply }
         let args: String
@@ -846,8 +881,9 @@ actor LLMService {
               let url = await MainActor.run(body: { LocalModelStore.shared.fileURL(for: id) }) else {
             throw GGUFError.modelMissing("未选择已安装的 GGUF 模型")
         }
-        let output = try await GGUFEngine.shared.generate(model: url,
-                                                            prompt: localPrompt(system: system, messages: messages, tools: tools)) { _ in }
+        let contextLimit = await MainActor.run { GGUFEngine.shared.budget.maxContextTokens }
+        let prompt = localPrompt(system: system, messages: messages, tools: tools, contextLimit: contextLimit)
+        let output = try await GGUFEngine.shared.generate(model: url, prompt: prompt) { _ in }
         return localReply(output, tools: tools)
     }
     #endif

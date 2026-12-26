@@ -331,7 +331,13 @@ final class ChatEngine: ObservableObject {
                 break
             }
             let mayCall = !reminded && ToolRounds.canCall(round, limit: maxRounds)
-            let specs: [ToolSpec] = mayCall ? await Task.detached { ToolRunner.modelSpecs }.value : []
+            let specs: [ToolSpec] = mayCall ? await Task.detached {
+                if p.kind == .localGGUF {
+                    let names: Set<String> = ["fs_list", "fs_read", "fs_search", "fs_write", "fs_edit", "console_exec", "python_exec", "js_eval", "web_search", "web_read", "browser_navigate", "browser_text"]
+                    return ToolRunner.modelSpecs.filter { names.contains($0.name) }
+                }
+                return ToolRunner.modelSpecs
+            }.value : []
             let prompt = mayCall || round == 0 ? sysPrompt : sysPrompt + "\n本次工具额度已用完。根据现有结果总结，明确未完成项，不再调用工具。"
             if bail() { return }
             if #available(iOS 16.1, *) {
@@ -1389,7 +1395,23 @@ struct ChatView: View {
             }
             Divider()
             Button("模型参数…") { showParams = true }
-            Button("本地模型 / GGUF…") { showLocalModels = true }
+            Menu("本地 GGUF 模型") {
+                ForEach(LocalModelStore.shared.entries.filter { if case .installed = $0.status { return true }; return false }) { entry in
+                    Button {
+                        selectLocalModel(entry)
+                    } label: {
+                        if st.current?.localModelID == entry.id {
+                            Label(entry.title, systemImage: "checkmark")
+                        } else {
+                            Text(entry.title)
+                        }
+                    }
+                }
+                if LocalModelStore.shared.entries.allSatisfy({ if case .installed = $0.status { return false }; return true }) {
+                    Text("请先下载或导入一个 GGUF")
+                }
+                Button("管理/下载本地模型…") { showLocalModels = true }
+            }
             Button("从云端拉取…") { showModels = true }
             Button("管理配置…") { showModels = true }
         } label: {
@@ -1434,6 +1456,24 @@ struct ChatView: View {
         guard var p = st.current else { return }
         p.model = m
         st.update(p)
+        st.save()
+    }
+
+    /// 已安装 GGUF 作为正常 Provider 进入主聊天；重复选择同一模型时复用已有配置。
+    private func selectLocalModel(_ entry: LocalModelEntry) {
+        guard case .installed = entry.status, LocalModelStore.shared.fileURL(for: entry.id) != nil else { return }
+        if let existing = st.providers.first(where: { $0.kind == .localGGUF && $0.localModelID == entry.id }) {
+            st.currentProviderID = existing.id
+            st.save()
+            return
+        }
+        var provider = Provider(kind: .localGGUF,
+                                name: "本地 · \(entry.title)",
+                                baseURL: "local://gguf",
+                                model: entry.title)
+        provider.localModelID = entry.id
+        st.addProvider(provider)
+        st.currentProviderID = provider.id
         st.save()
     }
 

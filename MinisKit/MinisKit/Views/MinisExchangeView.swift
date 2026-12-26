@@ -12,6 +12,7 @@ import UIKit
     @State private var result = "尚未同步"
     @State private var date: Date?
     @State private var bookmark: Data?
+    @State private var showFolderPicker = false
     var body: some View {
         Form {
             Section("共享位置") {
@@ -51,6 +52,12 @@ import UIKit
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }.navigationTitle("Minis 文件交换")
+        .sheet(isPresented: $showFolderPicker) {
+            FolderDocumentPicker { url in
+                if let url { acceptFolder(url) }
+            }
+            .ignoresSafeArea()
+        }
         .onAppear { restoreBookmark() }
         .onDisappear {
             // 页面离开时结束当前访问，但保留书签；下次进入由系统重新解析授权。
@@ -71,27 +78,26 @@ import UIKit
     }
 
     private func chooseFolder() {
-        FilePick.pickFolder { url in
-            guard let url else { return }
-            guard !Self.isInsideExchange(url) else {
-                result = "不能选择 Minis 自己的工作目录 work/Exchange，请改用「文件」里的专用文件夹"
-                return
-            }
-            guard url.startAccessingSecurityScopedResource() else {
-                result = "系统未授予文件夹访问权，请在「文件」中重新选择并允许访问。"
-                return
-            }
-            do {
-                bookmark = try url.bookmarkData(options: .minimalBookmark,
-                                                includingResourceValuesForKeys: nil,
-                                                relativeTo: nil)
-                UserDefaults.standard.set(bookmark, forKey: "minis.exchange.folder.bookmark")
-                folder?.stopAccessingSecurityScopedResource()
-                folder = url; authorized = false; result = "已选文件夹，等待手动授权并确认同步"; date = nil
-            } catch {
-                url.stopAccessingSecurityScopedResource()
-                result = "无法保存文件夹授权：\(error.localizedDescription)"
-            }
+        showFolderPicker = true
+    }
+
+    private func acceptFolder(_ url: URL) {
+        guard !Self.isInsideExchange(url) else {
+            result = "不能选择 Minis 自己的工作目录 work/Exchange，请改用「文件」里的专用文件夹"
+            return
+        }
+        // App 沙盒内 URL 可能无需 security scope；外部 File Provider 则需持有授权。
+        _ = url.startAccessingSecurityScopedResource()
+        do {
+            bookmark = try url.bookmarkData(options: .minimalBookmark,
+                                            includingResourceValuesForKeys: nil,
+                                            relativeTo: nil)
+            UserDefaults.standard.set(bookmark, forKey: "minis.exchange.folder.bookmark")
+            folder?.stopAccessingSecurityScopedResource()
+            folder = url; authorized = false; result = "已选文件夹，等待手动授权并确认同步"; date = nil
+        } catch {
+            url.stopAccessingSecurityScopedResource()
+            result = "无法保存文件夹授权：\(error.localizedDescription)"
         }
     }
 
