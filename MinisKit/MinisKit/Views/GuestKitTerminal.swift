@@ -854,7 +854,7 @@ final class GuestKitTerminalSurface: UIView, UIKeyInput {
         case .keyboardTab:
             emit(Data([0x09]))
             return true
-        case .keyboardReturnOrEnter, .keyboardKeypadEnter:
+        case .keyboardReturnOrEnter:
             emit(Data([0x0D]))
             return true
         case .keyboardDeleteOrBackspace:
@@ -904,7 +904,8 @@ final class GuestKitTerminalSurface: UIView, UIKeyInput {
             emit(Data([0x1B]) + Data(plain.utf8))
             return true
         }
-        if let characters = key.characters, !characters.isEmpty {
+        let characters = key.characters
+        if !characters.isEmpty {
             // 普通硬件键（含 Shift 后的字符）直接发送，不再回传给系统，避免重复插入。
             scrollOffset = 0
             emit(Data(characters.utf8))
