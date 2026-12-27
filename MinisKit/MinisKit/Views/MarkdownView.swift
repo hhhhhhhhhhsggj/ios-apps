@@ -8,18 +8,33 @@ struct MarkdownView: View {
     /// 背景是深色时传浅色，保证可读
     var textColor: Color = .primary
 
+    @State private var cachedText = ""
+    @State private var cachedBlocks: [Block] = []
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, b in
+            ForEach(Array(cachedBlocks.enumerated()), id: \.offset) { _, b in
                 block(b)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: text) {
+            guard cachedText != text else { return }
+            let source = text
+            // 流式增量小于此间隔只替换 pending task，不启动全文解析，避免解析任务堆积。
+            do { try await Task.sleep(nanoseconds: 240_000_000) }
+            catch { return }
+            guard !Task.isCancelled, source == text else { return }
+            let parsed = await Task.detached(priority: .utility) { Self.parse(source) }.value
+            guard !Task.isCancelled, source == text else { return }
+            cachedText = source
+            cachedBlocks = parsed
+        }
     }
 
     // MARK: 分块
 
-    private enum Block {
+    private enum Block: Sendable {
         case code(String, String)     // 语言, 内容
         case heading(Int, String)
         case bullet([String])
@@ -30,7 +45,7 @@ struct MarkdownView: View {
         case paragraph(String)
     }
 
-    private var blocks: [Block] {
+    private static func parse(_ text: String) -> [Block] {
         var out: [Block] = []
         let lines = text.components(separatedBy: "\n")
         var i = 0

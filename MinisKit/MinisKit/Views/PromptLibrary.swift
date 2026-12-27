@@ -118,6 +118,22 @@ struct PromptLibraryView: View {
                     Text("内置")
                 }
 
+                let pluginPresets = PluginNativeUI.items(kind: .promptPreset)
+                if !pluginPresets.isEmpty {
+                    Section("插件") {
+                        ForEach(Array(pluginPresets.enumerated()), id: \.element.item.id) { _, entry in
+                            Button {
+                                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = entry.item.payload }
+                                else { draft += "\\n\\n" + entry.item.payload }
+                                dismiss()
+                            } label: {
+                                Label(entry.item.title, systemImage: entry.item.symbol)
+                            }
+                            Text("来自 \(entry.plugin) · \(entry.item.subtitle)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 Section {
                     if store.custom.isEmpty {
                         Text("还没有自定义提示词")

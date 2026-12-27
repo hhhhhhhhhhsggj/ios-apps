@@ -28,6 +28,21 @@ struct PluginTool: Codable, Identifiable {
     }
 }
 
+enum LumoPluginUIKind: String, Codable, CaseIterable {
+    case promptPreset
+    case shortcutAction
+    case informationCard
+}
+
+struct LumoPluginUIItem: Codable, Identifiable, Equatable {
+    var id: String
+    var kind: LumoPluginUIKind
+    var title: String
+    var subtitle: String = ""
+    var payload: String = ""
+    var symbol: String = "puzzlepiece.extension"
+}
+
 struct Plugin: Codable, Identifiable {
     var id = UUID()
     var name: String
@@ -36,11 +51,13 @@ struct Plugin: Codable, Identifiable {
     var summary: String = ""
     var enabled: Bool = true
     var tools: [PluginTool] = []
+    /// 声明式 Lumo 原生 UI；只允许 promptPreset / shortcutAction / informationCard 白名单。
+    var lumoUI: [LumoPluginUIItem] = []
     /// 来源文件名，便于删除
     var fileName: String = ""
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version, author, enabled, tools, fileName
+        case id, name, version, author, enabled, tools, fileName, lumoUI
         case summary = "description"
     }
 }
@@ -331,6 +348,7 @@ extension Plugin {
         summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         tools = try c.decodeIfPresent([PluginTool].self, forKey: .tools) ?? []
+        lumoUI = Array((try c.decodeIfPresent([LumoPluginUIItem].self, forKey: .lumoUI) ?? []).prefix(12))
         fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
     }
 
@@ -342,5 +360,6 @@ extension Plugin {
         try c.encode(summary, forKey: .summary)
         try c.encode(enabled, forKey: .enabled)
         try c.encode(tools, forKey: .tools)
+        try c.encode(lumoUI, forKey: .lumoUI)
     }
 }

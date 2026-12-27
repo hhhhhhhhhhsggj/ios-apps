@@ -116,6 +116,7 @@ import SwiptermKit
     @State private var showsInfo = false
     @State private var showsRootPicker = false
     @State private var importMessage = ""
+    @AppStorage(GuestKitConfiguration.autoStartKey) private var autoStart = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -141,10 +142,16 @@ import SwiptermKit
         .alert("根镜像导入", isPresented: Binding(get: { !importMessage.isEmpty }, set: { if !$0 { importMessage = "" } })) {
             Button("好", role: .cancel) { importMessage = "" }
         } message: { Text(importMessage) }
+        .onAppear {
+            if autoStart && session.phase == .idle { session.start() }
+        }
         .onChange(of: scenePhase) { _, newPhase in
             // 退到后台先 suspend 冻住 vCPU；超过后台阈值仍没人回来就自动关机释放内存；
             // 回前台立刻取消定时器并 resume（不丢会话）。
             session.setPaused(newPhase != .active)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            session.reclaimMemoryForPressure()
         }
         .onDisappear {
             session.detachOutput()
@@ -291,6 +298,9 @@ import SwiptermKit
                     .font(.callout)
                     .foregroundStyle(Color(uiColor: .secondaryLabel))
 
+                Toggle("打开应用后自动启动 Linux", isOn: $autoStart)
+                    .tint(LumoTheme.violet)
+                    .disabled(session.phase.isTransitioning)
                 infoCard("内置 Linux 镜像", "首次启动会从 App 资源自动安装 Alpine 3.21.3 根镜像并使用原生 ARM64 内核；你也可以通过下方按钮导入自己的完整镜像目录。")
                 infoCard("根镜像目录", GuestKitRootLocator.defaultRoot.path)
                 infoCard("引擎要求", "根目录包含 swipterm.json（version = 2）和可写 root.ext4。App 内置 Alpine 镜像使用随 GuestKit 引擎链接的原生 ARM64 内核，通常不需要镜像内再装内核；也可以导入自己的完整根目录。不能直接选择裸 ext4 文件或单独的 Image。")

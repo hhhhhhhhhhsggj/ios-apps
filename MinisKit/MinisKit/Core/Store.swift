@@ -71,6 +71,8 @@ final class AppState: ObservableObject {
     private let archiveQueue = DispatchQueue(label: "lumo.conversation.archive", qos: .utility)
     private var saveTask: Task<Void, Never>?
     private var runSaveTask: Task<Void, Never>?
+    private var archiveWritePending = false
+    private var archivedConversationRevision: UInt64 = 0
     private var autoSaveTail = -1
 
     var current: Provider? {
@@ -88,10 +90,17 @@ final class AppState: ObservableObject {
         conversations.first { $0.id == currentID }
     }
 
-    /// 当前会话实际种类："code" 或 "chat"（ChatEngine 可据此选工具）
-    var currentKind: String { currentConversation?.kind == "code" ? "code" : "chat" }
+    /// 当前会话实际种类：chat / code / group。
+    var currentKind: String {
+        switch currentConversation?.kind {
+        case "code": return "code"
+        case "group": return "group"
+        default: return "chat"
+        }
+    }
 
     var isCodeConversation: Bool { currentConversation?.kind == "code" }
+    var isGroupConversation: Bool { currentConversation?.kind == "group" }
 
     /// 有任务在跑：会话、模型、权限都锁定
     var isRunningContext: Bool { busy || runTargetID != nil || commandID != nil }
@@ -301,8 +310,24 @@ final class AppState: ObservableObject {
 
     // MARK: 编程会话（与普通对话分开）
 
-    var chatConversations: [Conversation] { conversations.filter { $0.kind != "code" } }
+    var chatConversations: [Conversation] { conversations.filter { $0.kind != "code" && $0.kind != "group" } }
+    var groupConversations: [Conversation] { conversations.filter { $0.kind == "group" } }
     var codeConversations: [Conversation] { conversations.filter { $0.kind == "code" } }
+
+    @discardableResult
+    func newGroupConversation(title: String = "AI 群聊") -> UUID? {
+        guard !isRunningContext else { return nil }
+        saveCurrentMessages()
+        var conversation = Conversation()
+        conversation.title = title
+        conversation.kind = "group"
+        conversations.insert(conversation, at: 0)
+        currentID = conversation.id
+        messages = []
+        syncCodeFlag()
+        saveConversations()
+        return conversation.id
+    }
 
     @discardableResult
     func newCodeConversation() -> UUID? {

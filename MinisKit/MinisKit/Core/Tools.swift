@@ -24,8 +24,6 @@ actor ToolRunner {
                               "stdin": ["type": "string", "description": "标准输入，按行传入"]]),
         ToolSpec(name:"linux_exec", description:"在应用内 iSH ARM64 运行 Alpine /bin/sh -c。共享目录 /work 对应原生 work/Alpine。仅限完全权限主任务。",
                  parameters:["command":["type":"string","description":"非交互 ash 命令"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
-        ToolSpec(name:"guestkit_exec", description:"在已启动的 GuestKit ARM64 Linux 实验引擎中运行一条非交互命令，返回 exit code 与有限长度输出；复用现有 Linux PTY，不新建虚拟机。仅完全权限主任务可用，不支持交互命令或后台守护进程。",
-                 parameters:["command":["type":"string","description":"Linux 命令，最多 4096 字节"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
         ToolSpec(name: "console_exec",
                  description: "在真实工作区 work/ 执行内置命令（不是系统 Bash）：\(ConsoleDocs.builtinCommands.joined(separator: " "))。支持简单管道与 >、>>；不支持 &&、分号、命令替换。每次一条，help 查用法，selftest 自检。",
                  parameters: ["command": ["type": "string", "description": "要执行的完整命令"]],
@@ -252,20 +250,25 @@ actor ToolRunner {
 
     // MARK: 带超时的执行
 
-    /// 包一层超时，避免某个工具（curl / 浏览器 / 子 agent）挂死导致整个对话卡住
+    /// 真正的超时 race：调用方先恢复，失控同步工具在 detached worker 内迟到时结果被丢弃。
     func runWithTimeout(name: String, arguments: String,
                         seconds: Double = 45) async -> String {
-        let result = await withTaskGroup(of: String?.self) { group -> String? in
-            group.addTask { await self.run(name: name, arguments: arguments) }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                return nil
+        let gate = ToolTimeoutGate()
+        return await withCheckedContinuation { continuation in
+            let gate = ToolTimeoutGate(continuation)
+            let work = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { _ = gate.finish("error: 工具执行器已释放"); return }
+                let result = await self.run(name: name, arguments: arguments)
+                _ = gate.finish(result)
             }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+            Task.detached(priority: .utility) {
+                do { try await Task.sleep(nanoseconds: UInt64(max(0.1, seconds) * 1_000_000_000)) }
+                catch { return }
+                if gate.finish("error: 工具 \(name) 超过 \(Int(seconds)) 秒；已请求取消，迟到结果会忽略") {
+                    work.cancel()
+                }
+            }
         }
-        return result ?? "error: 工具 \(name) 超过 \(Int(seconds)) 秒没有返回，已中断"
     }
 
     // MARK: 分发
@@ -407,7 +410,9 @@ actor ToolRunner {
             return await http(args)
 
         case "js_eval":
-            return jsEval(args["code"] as? String ?? "")
+            let code = args["code"] as? String ?? ""
+            guard !code.isEmpty, code.utf8.count <= 64 * 1024 else { return "error: JS 代码为空或超过 64 KiB。" }
+            return await Task.detached(priority: .userInitiated) { Self.jsEvalSync(code) }.value
 
         case "deepseek_balance":
             return await balance(args)
@@ -536,8 +541,15 @@ actor ToolRunner {
                 let isSite = local.path.contains("/work/Sites/")
                 if isSite {
                     do {
-                        let current = DevHTTPServer.shared.snapshot()
-                        let port = current.isRunning ? current.port : try DevHTTPServer.shared.start(port: 0, exposure: .loopbackOnly)
+                        let current = await MainActor.run { DevHTTPServer.shared.snapshot() }
+                        let port: UInt16
+                        if current.isRunning {
+                            port = current.port
+                        } else {
+                            port = try await Task.detached(priority: .userInitiated) {
+                                try DevHTTPServer.shared.start(port: 0, exposure: .loopbackOnly)
+                            }.value
+                        }
                         let rel = local.path.components(separatedBy: "/work/Sites/").last ?? "index.html"
                         let encoded = rel.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
                         await MainActor.run { BrowserBus.shared.open("http://127.0.0.1:\(port)/\(encoded)") }
@@ -927,23 +939,15 @@ actor ToolRunner {
 
     // MARK: JavaScriptCore
 
-    private func jsEval(_ code: String) -> String {
+    nonisolated private static func jsEvalSync(_ code: String) -> String {
         guard let ctx = JSContext() else { return "error: 无法创建 JS 上下文" }
         var errOut = ""
         ctx.exceptionHandler = { _, ex in errOut = ex?.toString() ?? "unknown" }
 
-        // 注入同步 httpGet
-        let httpGet: @convention(block) (String) -> String = { urlStr in
-            guard let u = URL(string: urlStr) else { return "" }
-            var out = ""
-            let sem = DispatchSemaphore(value: 0)
-            var req = URLRequest(url: u); req.timeoutInterval = 20
-            URLSession.shared.dataTask(with: req) { d, _, _ in
-                if let d = d { out = String(data: d, encoding: .utf8) ?? "" }
-                sem.signal()
-            }.resume()
-            _ = sem.wait(timeout: .now() + 25)
-            return out
+        // JSCore 脚本同步运行，不能在这里用 semaphore 等网络，否则会阻塞工具执行器。
+        // 联网请显式调用 async http_request 工具；保留 httpGet 名称仅为兼容旧脚本并明确报错。
+        let httpGet: @convention(block) (String) -> String = { _ in
+            "error: 同步 httpGet 已禁用，请改用 Lumo http_request 工具；JSCore 中禁止阻塞等待网络。"
         }
         ctx.setObject(httpGet, forKeyedSubscript: "httpGet" as NSString)
 

@@ -97,6 +97,9 @@ struct SettingsHubView: View {
                         navRow("cpu.fill", [.teal, LumoTheme.blue],
                                "本机引擎", "bash · Node · Python") { EngineView() }
                         rowDivider
+                        navRow("pawprint.fill", [LumoTheme.violet, LumoTheme.blue],
+                               "桌宠", "角色 · 语音 · 画中画") { DesktopPetSettingsView() }
+                        rowDivider
                         navRow("chevron.left.forwardslash.chevron.right", [.green, LumoTheme.cyan],
                                "Python 终端", "逐行交互") { PythonREPLView() }
                         rowDivider

@@ -34,9 +34,10 @@ enum LocalModelScope: String, Sendable { case loopback, lan }
     }
 
     private static func privateIPv4Addresses() -> [String] {
-        var result: [String] = []
+        var wifi: [String] = []
+        var other: [String] = []
         var ptr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ptr) == 0 else { return result }
+        guard getifaddrs(&ptr) == 0 else { return [] }
         defer { freeifaddrs(ptr) }
         var node = ptr
         while let current = node {
@@ -48,9 +49,9 @@ enum LocalModelScope: String, Sendable { case loopback, lan }
             let ip = String(cString: host)
             let parts = ip.split(separator: ".").compactMap { Int($0) }
             guard parts.count == 4, (parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1]))) else { continue }
-            result.append(ip)
+            if String(cString: current.pointee.ifa_name) == "en0" { wifi.append(ip) } else { other.append(ip) }
         }
-        return Array(NSOrderedSet(array: result)) as? [String] ?? result
+        return Array(NSOrderedSet(array: wifi + other)) as? [String] ?? wifi + other
     }
 
     func start(model: URL, requestedPort: UInt16 = 0, scope: LocalModelScope = .loopback) async throws -> UInt16 {
@@ -61,7 +62,8 @@ enum LocalModelScope: String, Sendable { case loopback, lan }
         guard requestedPort == 0 || (1024...65535).contains(requestedPort) else { throw LocalModelAPIError.invalidPort }
         stop()
         selectedModel = model
-        modelName = "lumo-local"
+        let requestedName = model.deletingPathExtension().lastPathComponent
+        modelName = requestedName.isEmpty ? "lumo-local" : requestedName
         self.scope = scope
         self.token = scope == .lan ? (Self.makeToken() ?? "") : ""
         guard scope == .loopback || !token.isEmpty else { throw LocalModelAPIError.tokenUnavailable }
@@ -148,13 +150,21 @@ enum LocalModelScope: String, Sendable { case loopback, lan }
         }
         if method == "OPTIONS" { send(405, ["error": "method_not_allowed"], connection, extra: ["Allow": "GET, POST"]); return }
         if method == "GET" && path == "/v1/models" {
-            send(200,["object":"list","data":[["id":"lumo-local","object":"model","owned_by":"local"]]],connection); return
+            let id = modelName.isEmpty ? "lumo-local" : modelName
+            let aliases = id == "lumo-local" ? ["lumo-local"] : [id, "lumo-local"]
+            let models: [[String: String]] = aliases.map { ["id": $0, "object": "model", "owned_by": "local"] }
+            send(200,["object":"list","data":models],connection); return
         }
         guard method == "POST", path == "/v1/chat/completions" else { send(404,["error":"not_found","message":"Use /v1/models or /v1/chat/completions"],connection); return }
-        guard !busy, let model = selectedModel else { send(503,["error":"model_unavailable","message":"Local model server is stopped or busy"],connection); return }
         let bodyStart = split.upperBound
-        guard let body = String(data: Data(raw[bodyStart...].utf8), encoding: .utf8), let json = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String:Any],
+        guard let body = String(data: Data(raw[bodyStart...].utf8), encoding: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String:Any],
               let messages = json["messages"] as? [[String:Any]] else { send(400,["error":"invalid_messages"],connection); return }
+        if let requested = json["model"] as? String,
+           requested != "lumo-local", requested != modelName {
+            send(404, ["error":"model_not_found", "message":"请求模型 \(requested) 不在当前本地服务中；可用模型：\(modelName)"], connection); return
+        }
+        guard !busy, let model = selectedModel else { send(503,["error":"model_unavailable","message":"Local model server is stopped or busy"],connection); return }
         // Only user/system/developer text is accepted. Tool calls are deliberately not executed.
         let prompt = messages.compactMap { m -> String? in
             guard let role = m["role"] as? String, ["system","developer","user"].contains(role), let text = m["content"] as? String else { return nil }
@@ -166,7 +176,7 @@ enum LocalModelScope: String, Sendable { case loopback, lan }
             let text = try await GGUFEngine.shared.generate(model:model,prompt:prompt) { _ in }
             if id != requestID { return }
             busy = false
-            let result: [String:Any] = ["id":"chatcmpl-local-\(id)","object":"chat.completion","model":"lumo-local","choices":[["index":0,"message":["role":"assistant","content":text],"finish_reason":"stop"]],"usage":["prompt_tokens":0,"completion_tokens":0,"total_tokens":0],"x_lumo_local":true]
+            let result: [String:Any] = ["id":"chatcmpl-local-\(id)","object":"chat.completion","model":modelName,"choices":[["index":0,"message":["role":"assistant","content":text],"finish_reason":"stop"]],"usage":["prompt_tokens":0,"completion_tokens":0,"total_tokens":0],"x_lumo_local":true]
             send(200,result,connection)
         } catch {
             busy = false; lastError = error.localizedDescription

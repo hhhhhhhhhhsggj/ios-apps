@@ -164,6 +164,17 @@ struct PluginsView: View {
                     .foregroundStyle(.tertiary)
                     .lineLimit(2)
             }
+            if p.enabled && !p.lumoUI.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(Array(p.lumoUI.prefix(3))) { item in
+                        LumoPill(text: item.title,
+                                 icon: item.kind == .promptPreset ? "text.bubble" : item.kind == .shortcutAction ? "bolt" : "info.circle",
+                                 tint: LumoTheme.violet)
+                    }
+                }
+                Text("插件可声明 Lumo 原生快捷项/配置卡片；不能注入任意 SwiftUI、网页视图或请求参数。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
 
             HStack(spacing: 10) {
                 Button {

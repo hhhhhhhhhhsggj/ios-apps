@@ -113,7 +113,8 @@ test('ChatView 使用紧凑思考按钮和上浮离散滑杆弹窗', () => {
   assert.match(chat, /\.sensoryFeedback\(\.selection/);
   assert.match(chat, /ReasoningMeteorField\(active: menu\.selected\.intensity == 5\)/);
   assert.match(chat, /frame\(width: 300, height: 116\)/);
-  assert.match(chat, /DSHInputChipBar\(\)/);
+  assert.match(chat, /DSHInputChipStore\.shared\.active/);
+  assert.doesNotMatch(chat, /DSHInputChipBar\(\)/);
 });
 
 test('SettingsView 与 ModelParamsSheet 的固定列表改用统一目录', () => {

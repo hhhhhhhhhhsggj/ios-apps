@@ -98,6 +98,8 @@ struct ChatMessage: Identifiable, Equatable, Codable {
     /// 用户附带的文本文件内容
     var fileText: String? = nil
     var fileName: String? = nil
+    /// 群聊成员名称（普通对话留空，旧归档兼容）。
+    var speaker: String? = nil
 
     static func local(_ text: String, origin: String) -> ChatMessage {
         var note = ChatMessage.assistant(text)

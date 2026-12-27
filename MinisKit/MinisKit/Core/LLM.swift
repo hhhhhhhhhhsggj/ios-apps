@@ -44,8 +44,8 @@ actor LLMService {
 
     let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 120
-        c.timeoutIntervalForResource = 300
+        c.timeoutIntervalForRequest = 180
+        c.timeoutIntervalForResource = 1800
         return URLSession(configuration: c)
     }()
 

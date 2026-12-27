@@ -170,6 +170,7 @@ struct RootTabView: View {
     @StateObject private var share = ShareBus.shared
     @StateObject private var wallpaper = Wallpaper.shared
     @StateObject private var theme = ThemeStore.shared
+    @StateObject private var petStore = DesktopPetStore.shared
 
     enum ActiveSheet: Identifiable {
         case ask(AskBus.Question)
@@ -223,6 +224,14 @@ struct RootTabView: View {
                 phoneTabs
                     .transition(.opacity)
             }
+        }
+        .overlay { DesktopPetView() }
+        .onChange(of: petStore.enabled) { _, enabled in
+            if !enabled { petStore.stopProactiveSpeech() }
+            else { petStore.startProactiveSpeech() }
+        }
+        .onChange(of: petStore.proactiveSpeechEnabled) { _, enabled in
+            if enabled { petStore.startProactiveSpeech() } else { petStore.stopProactiveSpeech() }
         }
         // 桌面 ↔ 手机原生界面、主题之间的切换只做交叉淡化；减弱动态时更短
         .animation(DesktopMotion.fade(reduceMotion), value: showsDesktop)

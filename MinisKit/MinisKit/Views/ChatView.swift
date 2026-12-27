@@ -48,6 +48,14 @@ final class ChatEngine: ObservableObject {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasAttachment = image != nil || fileText != nil
         guard !text.isEmpty || hasAttachment, !running else { return }
+        if st.isGroupConversation {
+            guard image == nil, fileText == nil else {
+                st.append(.local("群聊输入暂不支持图片/附件。", origin: "notice")); return
+            }
+            draft = ""
+            GroupEngine.shared.interject(st, text: text)
+            return
+        }
         if !hasAttachment, text == "/resume" || text == "从上次接着说" {
             draft = ""; resume(st); return
         }
@@ -83,7 +91,7 @@ final class ChatEngine: ObservableObject {
         runID = token
         task = Task {
             guard !Task.isCancelled, self.runID == token else { return }
-            await loop(st, provider: p)
+            await runReviewAware(st, provider: p)
             guard self.runID == token else { return }
             st.statusText = ""
             st.busy = false
@@ -115,7 +123,7 @@ final class ChatEngine: ObservableObject {
         runID = token
         task = Task {
             guard !Task.isCancelled, self.runID == token else { return }
-            await loop(st, provider: p)
+            await runReviewAware(st, provider: p)
             guard self.runID == token else { return }
             st.statusText = ""
             st.busy = false
@@ -148,7 +156,7 @@ final class ChatEngine: ObservableObject {
         runID = token
         task = Task {
             guard !Task.isCancelled, self.runID == token else { return }
-            await loop(st, provider: p)
+            await runReviewAware(st, provider: p)
             guard self.runID == token else { return }
             st.statusText = ""
             st.busy = false
@@ -164,7 +172,7 @@ final class ChatEngine: ObservableObject {
         let token = UUID()
         runID = token
         st.savePoint(RunCheckpoint())
-        await loop(st, provider: p)
+        await runReviewAware(st, provider: p)
         if token == runID { running = false; st.statusText = "" }
     }
 
@@ -288,6 +296,62 @@ final class ChatEngine: ObservableObject {
 
 
 
+    /// 执行模型完成后由独立模型做最多 3 轮纯文本审阅；审阅者没有工具权限。
+    private func runReviewAware(_ st: AppState, provider worker: Provider) async {
+        let checkpointKey = st.checkpoint?.runKey ?? runID
+        let config = ReviewStore.shared.config(for: st.currentID)
+        await loop(st, provider: worker)
+        guard !cancelled, !Task.isCancelled else { return }
+        guard config.enabled, let reviewerID = config.reviewerID(distinctFrom: worker.id),
+              let reviewer = st.providers.first(where: { $0.id == reviewerID }) else { return }
+        let request = st.messages.last(where: { $0.role == .user })?.text ?? ""
+        var reviewRound = 0
+        while reviewRound < config.rounds && !cancelled && !Task.isCancelled {
+            guard let answer = st.messages.last(where: { $0.role == .assistant && $0.localOrigin == nil })?.text, !answer.isEmpty else { return }
+            guard reviewer.kind == .localGGUF || !st.apiKey(for: reviewer).isEmpty else {
+                st.append(.local("双模型审阅跳过：审阅模型没有可用 API Key。", origin: "notice")); return
+            }
+            let paths = st.messages.suffix(40).flatMap { message in
+                message.toolCalls.compactMap { call -> String? in
+                    guard let data = call.arguments.data(using: .utf8),
+                          let args = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+                    return args["path"] as? String
+                }
+            }
+            let messages = ReviewKit.messages(request: request, answer: answer, paths: paths, round: reviewRound + 1, maxRounds: config.rounds)
+                .map { $0.role == .system ? ChatMessage.system($0.text) : ChatMessage.user($0.text) }
+            st.statusText = "交叉审阅 · \(reviewer.name) · 第 \(reviewRound + 1) 轮"
+            let started = Date()
+            let result: LLMReply
+            do {
+                result = try await LLMService.shared.chat(provider: reviewer, key: st.apiKey(for: reviewer),
+                                                          system: messages.first?.text ?? ReviewKit.systemPrompt,
+                                                          messages: Array(messages.dropFirst()), tools: [])
+            } catch {
+                guard !cancelled, !Task.isCancelled else { return }
+                st.append(.local("双模型审阅失败：\(error.localizedDescription)", origin: "error")); return
+            }
+            guard !cancelled, !Task.isCancelled else { return }
+            RunLedger.shared.record(checkpointKey, reviewer, result.usage, from: started, task: "双模型审阅 · 第 \(reviewRound + 1) 轮")
+            let step = ReviewKit.step(raw: result.text, round: reviewRound + 1, config: config)
+            switch step.action {
+            case .accept:
+                st.append(.local("✅ \(reviewer.name) 审阅通过：\(step.result.summary)", origin: "review")); return
+            case .stop:
+                st.append(.local("🗒 \(reviewer.name) 未通过或未能给出有效审阅，已停止复核：\(step.result.failure ?? step.result.summary)", origin: "review")); return
+            case .revise:
+                guard let note = ReviewKit.revisionNote(for: step.result, round: reviewRound + 1) else { return }
+                st.append(.local("🔎 \(reviewer.name) 建议修订：\(step.result.summary)", origin: "review"))
+                st.append(.user("【独立模型审阅修改要求】\\n\(note)\\n请只基于这些审阅意见改进上一份结果；有工具时先核实，不能声称未执行的修改已经完成。"))
+                var checkpoint = RunCheckpoint()
+                checkpoint.runKey = checkpointKey
+                st.savePoint(checkpoint)
+                reviewRound += 1
+                await loop(st, provider: worker)
+            }
+        }
+    }
+
     private func loop(_ st: AppState, provider p: Provider, resuming: Bool = false) async {
         let key = st.apiKey(for: p)
 
@@ -403,9 +467,14 @@ final class ChatEngine: ObservableObject {
                     }
                     coalescer.flush()
                 } catch {
-                    // 失败时把空占位收掉，避免留个空气泡
-                    if !bail(), idx < st.messages.count, st.messages[idx].id == messageID, st.messages[idx].text.isEmpty {
-                        st.messages.remove(at: idx)
+                    coalescer.flush()
+                    if !bail(), idx < st.messages.count, st.messages[idx].id == messageID {
+                        if st.messages[idx].text.isEmpty {
+                            st.messages.remove(at: idx)
+                        } else {
+                            st.messages[idx].localOrigin = "partial"
+                            st.messages[idx].text += "\n\n⚠️ 流式连接中断；以上是已收到的部分回复。可以重试继续。"
+                        }
                     }
                     throw error
                 }
@@ -485,6 +554,16 @@ final class ChatEngine: ObservableObject {
     }
 }
 
+private struct ChatBottomYKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+private struct ChatViewportHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 @MainActor
 struct ChatView: View {
     @AppStorage("pref.crisp") private var crisp = true
@@ -513,6 +592,8 @@ struct ChatView: View {
     @State private var quoted: ChatMessage?
     @State private var showModels = false
     @State private var showLocalModels = false
+    @State private var showReviewSettings = false
+    @State private var showGroupSettings = false
     @State private var pendingImage: Data?
     @State private var pendingFileText: String?
     @State private var pendingFileName: String?
@@ -533,6 +614,9 @@ struct ChatView: View {
     @State private var effortDragIndex: Int?
     @State private var showEffortPopover = false
     @State private var effortThumbIndex = 0.0
+    @State private var scrollBottomY: CGFloat = 0
+    @State private var scrollViewportHeight: CGFloat = 0
+    @State private var showJumpToBottom = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -545,6 +629,7 @@ struct ChatView: View {
                     ForEach(st.messages) { m in
                         MessageRow(
                             msg: m,
+                            isStreaming: engine.running && m.role == .assistant && m.id == st.messages.last?.id,
                             onRetry: { _ in engine.regenerate(st) },
                             onQuote: { q in quoted = q },
                             rowTextColor: primaryText,
@@ -606,7 +691,12 @@ struct ChatView: View {
                                 }
                             }
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    GeometryReader { geo in
+                        Color.clear.preference(key: ChatBottomYKey.self,
+                                               value: geo.frame(in: .named("chat-scroll")).maxY)
+                    }
+                    .frame(height: 1)
+                    .id("bottom")
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
@@ -615,6 +705,38 @@ struct ChatView: View {
                 .padding(.bottom, 4)
             }
             .scrollDismissesKeyboard(.interactively)
+            .coordinateSpace(name: "chat-scroll")
+            .background {
+                GeometryReader { geo in
+                    Color.clear.preference(key: ChatViewportHeightKey.self, value: geo.size.height)
+                }
+            }
+            .onPreferenceChange(ChatBottomYKey.self) { y in
+                scrollBottomY = y
+                updateJumpButton()
+            }
+            .onPreferenceChange(ChatViewportHeightKey.self) { height in
+                scrollViewportHeight = height
+                updateJumpButton()
+            }
+            .overlay(alignment: .bottom) {
+                if showJumpToBottom {
+                    Button {
+                        withAnimation(.snappy(duration: 0.28)) { proxy.scrollTo("bottom", anchor: .bottom) }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(Color.primary)
+                            .frame(width: 38, height: 38)
+                            .background(.regularMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("回到底部")
+                    .padding(.bottom, 12)
+                    .transition(.scale.combined(with: .opacity))
+                }
+            }
             .background {
                 if wallpaper.image == nil && wallpaper.style == "none" && (crisp || UserDefaults.standard.bool(forKey: "dev.noAnim")) {
                     Color(uiColor: .systemBackground).ignoresSafeArea()
@@ -644,7 +766,10 @@ struct ChatView: View {
             }
             .onTapGesture { focused = false }
             .onChange(of: st.messages.count) { _, _ in
-                proxy.scrollTo("bottom", anchor: .bottom)
+                // 用户正在翻看旧内容时不抢滚动位置；回到底部箭头由几何偏移控制。
+                if !showJumpToBottom {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -730,6 +855,24 @@ struct ChatView: View {
                               systemImage: "person.crop.circle")
                     }
                     Button {
+                        showReviewSettings = true
+                    } label: {
+                        Label("双模型交叉审阅…", systemImage: "checkmark.bubble")
+                    }
+                    Button {
+                        showGroupSettings = true
+                    } label: {
+                        Label("多模型群聊…", systemImage: "person.3.sequence")
+                    }
+                    Button {
+                        if let id = st.newGroupConversation() {
+                            GroupSessionStore.shared.save(GroupConfig(enabled: true), for: id)
+                            showGroupSettings = true
+                        }
+                    } label: {
+                        Label("新建 AI 群聊", systemImage: "person.3.sequence")
+                    }
+                    Button {
                         st.newConversation()
                     } label: {
                         Label("新建对话", systemImage: "square.and.pencil")
@@ -778,6 +921,14 @@ struct ChatView: View {
                 }
             }
 
+        }
+        .sheet(isPresented: $showReviewSettings) {
+            ReviewSettingsSheet(conversationID: st.currentID, worker: st.current, providers: st.providers)
+        }
+        .sheet(isPresented: $showGroupSettings) {
+            GroupChatSetupSheet(conversationID: st.currentID, providers: st.providers) { topic in
+                GroupEngine.shared.start(st, topic: topic)
+            }
         }
         .sheet(isPresented: $manualMessage) { NavigationStack { LocalSayView() } }
         .sheet(isPresented: $showToolCatalog) {
@@ -849,6 +1000,13 @@ struct ChatView: View {
             st.incomingFileText = nil; st.incomingFileName = nil
         }
         if let data = st.incomingImage { pendingImage = data; st.incomingImage = nil }
+    }
+
+    private func updateJumpButton() {
+        let shouldShow = scrollBottomY > scrollViewportHeight + 80
+        if shouldShow != showJumpToBottom {
+            withAnimation(.easeOut(duration: 0.18)) { showJumpToBottom = shouldShow }
+        }
     }
 
     // MARK: 空状态
@@ -1067,6 +1225,17 @@ struct ChatView: View {
                     } label: {
                         Label("工作区文件", systemImage: "internaldrive")
                     }
+                    let nativeItems = PluginNativeUI.items(kind: .shortcutAction)
+                    if !nativeItems.isEmpty {
+                        Divider()
+                        ForEach(Array(nativeItems.enumerated()), id: \.element.item.id) { _, entry in
+                            Button {
+                                engine.draft = entry.item.payload
+                            } label: {
+                                Label(entry.item.title, systemImage: entry.item.symbol)
+                            }
+                        }
+                    }
                 } label: {
                     if activeTheme == .standard {
                         Image(systemName: "plus")
@@ -1159,12 +1328,11 @@ struct ChatView: View {
             }
             .buttonStyle(.plain)
 
-            DSHInputChipBar()
-
             effortButton
 
             Button {
                 if st.busy {
+                    GroupEngine.shared.stop(st)
                     engine.stop(st)
                     return
                 }
@@ -1721,6 +1889,7 @@ struct MessageRow: View {
     }
     @AppStorage("pref.chatFont") private var font: Double = 16
     let msg: ChatMessage
+    var isStreaming: Bool = false
     var onRetry: ((ChatMessage) -> Void)? = nil
     var onQuote: ((ChatMessage) -> Void)? = nil
     /// 外层根据壁纸决定的文字颜色
@@ -1809,6 +1978,11 @@ struct MessageRow: View {
                     .padding(.vertical, 2)
 
                 VStack(alignment: .leading, spacing: 6) {
+                if let speaker = msg.speaker, !speaker.isEmpty {
+                    Label(speaker, systemImage: "person.crop.circle")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(LumoTheme.violet)
+                }
                 if let origin = msg.localOrigin {
                     Label(origin == "manual" ? "手动插入 · 仅本地" : (origin == "ai_say" ? "AI 进度" : (origin == "partial" ? "暂停时的回复" : (origin == "notice" ? "提示" : "请求失败"))),
                           systemImage: origin == "manual" ? "pencil.line" : (origin == "ai_say" ? "waveform.path" : "exclamationmark.triangle"))
@@ -1826,6 +2000,14 @@ struct MessageRow: View {
                         : msg.text
 
                     if UserDefaults.standard.bool(forKey: "dev.noMarkdown") {
+                        Text(shown)
+                            .font(.system(size: font))
+                            .foregroundStyle(rowTextColor)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if isStreaming {
+                        // 外部 SSE 每批仅追加增量。生成中按纯文本轻量绘制，
+                        // 完成后再进行一次 Markdown 结构解析，避免 O(n²) 全文重算拖住主线程。
                         Text(shown)
                             .font(.system(size: font))
                             .foregroundStyle(rowTextColor)
