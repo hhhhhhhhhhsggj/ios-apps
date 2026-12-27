@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   guestkit:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - name: Checkout latest source
