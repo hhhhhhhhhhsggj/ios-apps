@@ -23,23 +23,11 @@ struct SettingsHubView: View {
         ScrollView {
             VStack(spacing: 16) {
                 hero
-                // 清晰流畅模式：默认开启，放在最上面做显眼入口，随时可切回原画质
+                // 保留原版卡片式私有引擎入口，下面仍使用渐变图标大卡片。
                 PrivateRuntimeLinks()
                 LumoCrispCard()
                 quickGrid
 
-                if ThemeStore.shared.theme == .standard {
-                    Button { ThemeStore.shared.theme = .workbench } label: {
-                        HStack(spacing:12) {
-                            Image(systemName:"rectangle.split.2x1").font(.title3)
-                            VStack(alignment:.leading,spacing:3) {
-                                Text("电脑工作台").font(.headline).foregroundStyle(.primary)
-                                Text("横屏分栏 · 文件预览 · 快速切换").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer(); Image(systemName:"arrow.up.right")
-                        }.padding(15).lumoCard(radius:16)
-                    }.buttonStyle(.plain)
-                }
                 group("通用") {
                     navRow("paintpalette.fill", [.pink, LumoTheme.violet],
                            "外观与壁纸", nil) { PreferencesView() }
@@ -58,8 +46,6 @@ struct SettingsHubView: View {
                 }
 
                 group("工具") {
-                    navRow("terminal.fill", [.teal, .indigo], "iSH · Alpine Linux", "真机启动自检 · 独立共享目录") { AlpineTerminalView() }
-                    rowDivider
                     // ViewBuilder 单块上限 10 个，分两组写
                     Group {
                         navRow("terminal.fill", [Color(white: 0.22), Color(white: 0.08)],
