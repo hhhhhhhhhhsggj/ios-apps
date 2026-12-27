@@ -4,6 +4,13 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      variant:
+        description: Build variant
+        required: true
+        type: choice
+        options: [guestkit, standard]
+        default: guestkit
 
 jobs:
   build:
