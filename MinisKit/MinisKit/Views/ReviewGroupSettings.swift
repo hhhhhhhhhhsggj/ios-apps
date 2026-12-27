@@ -20,7 +20,7 @@ struct ReviewSettingsSheet: View {
             Form {
                 Section("双模型交叉审阅") {
                     Toggle("执行后让另一个模型审阅", isOn: $config.enabled)
-                    Text("作者模型先完成任务；审阅模型只看请求、答复和文件相对路径，不获得工具权限。发现明确问题时最多回送修改要求 3 轮。作用于下一次任务。")
+                    Text("作者模型先完成任务；只有成功产出的答复才会被审阅（出错、被打断、达到预算上限或群聊都不审阅）。审阅模型只看请求、答复和文件相对路径，不获得工具权限，不能修改会话。发现明确问题时最多回送修改要求 3 轮。作用于下一次任务。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("审阅模型") {
@@ -66,6 +66,30 @@ struct GroupChatSetupSheet: View {
     @State private var topic = ""
     @State private var selected: [UUID] = []
 
+    /// 按当前选择组装配置：同名 provider 自动区分开，保证每个选中的模型都能进群（上限 4 个）
+    private func composed() -> GroupConfig {
+        var out = config
+        out.enabled = true
+        out.brief = topic
+        var used = Set<String>()
+        var list: [GroupMember] = []
+        for provider in providers where selected.contains(provider.id) {
+            var name = GroupMember.cleanLine(provider.name, limit: GroupMember.nameLimit)
+            if name.isEmpty { name = String(provider.model.prefix(GroupMember.nameLimit)) }
+            var candidate = name
+            var n = 2
+            while used.contains(candidate.lowercased()) {
+                candidate = GroupMember.cleanLine(name + " \(n)", limit: GroupMember.nameLimit)
+                n += 1
+            }
+            used.insert(candidate.lowercased())
+            list.append(GroupMember(name: candidate, role: "成员", providerID: provider.id))
+            if list.count >= GroupConfig.maxMembers { break }
+        }
+        out.members = list
+        return out
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -90,22 +114,13 @@ struct GroupChatSetupSheet: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Button("保存群聊配置") {
-                    config.enabled = true
-                    config.brief = topic
-                    config.members = providers.filter { selected.contains($0.id) }.map {
-                        GroupMember(name: $0.name, role: "成员", providerID: $0.id)
-                    }
-                    GroupSessionStore.shared.save(config, for: conversationID)
+                    GroupSessionStore.shared.save(composed(), for: conversationID)
                     dismiss()
                 }.disabled(selected.isEmpty)
                 Button("新建群聊并开始") {
-                    config.enabled = true
-                    config.brief = topic
-                    config.members = providers.filter { selected.contains($0.id) }.map {
-                        GroupMember(name: $0.name, role: "成员", providerID: $0.id)
-                    }
-                    GroupSessionStore.shared.save(config, for: conversationID)
-                    start(topic)
+                    let ready = composed()
+                    GroupSessionStore.shared.save(ready, for: conversationID)
+                    start(ready.brief)
                     dismiss()
                 }.buttonStyle(.borderedProminent).disabled(selected.isEmpty || topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

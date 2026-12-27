@@ -124,7 +124,7 @@ import SwiptermKit
             Divider()
             content
         }
-        .background(Color(red: 0.055, green: 0.063, blue: 0.078))
+        .background(Color(.systemBackground))
         .navigationTitle("GuestKit 终端")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showsInfo) {
@@ -142,17 +142,6 @@ import SwiptermKit
         .alert("根镜像导入", isPresented: Binding(get: { !importMessage.isEmpty }, set: { if !$0 { importMessage = "" } })) {
             Button("好", role: .cancel) { importMessage = "" }
         } message: { Text(importMessage) }
-        .onAppear {
-            if autoStart && session.phase == .idle { session.start() }
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            // 退到后台先 suspend 冻住 vCPU；超过后台阈值仍没人回来就自动关机释放内存；
-            // 回前台立刻取消定时器并 resume（不丢会话）。
-            session.setPaused(newPhase != .active)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            session.reclaimMemoryForPressure()
-        }
         .onDisappear {
             session.detachOutput()
         }
@@ -294,10 +283,11 @@ import SwiptermKit
                 Label("GuestKit 增强终端", systemImage: "cpu")
                     .font(.headline)
                     .foregroundStyle(Color(uiColor: .label))
-                Text("用真实 ARM64 Linux 引擎启动你自己导入的根镜像，走公开接口、解释执行（非 JIT），只在这台设备内运行。")
+                Text("内置 ARM64 Linux · 默认解释执行，支持可选 JIT。")
                     .font(.callout)
                     .foregroundStyle(Color(uiColor: .secondaryLabel))
 
+                GuestJITOptions(session: session)
                 Toggle("打开应用后自动启动 Linux", isOn: $autoStart)
                     .tint(LumoTheme.violet)
                     .disabled(session.phase.isTransitioning)
@@ -410,6 +400,25 @@ private extension Optional where Wrapped == String {
     var orEmpty: String { self ?? "" }
 }
 
+@MainActor private struct GuestJITOptions: View {
+    @ObservedObject var session: GuestKitSession
+    @AppStorage("guestkit.preferJIT") private var preferred = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Toggle("使用 JIT 加速", isOn: Binding(get: { preferred }, set: { value in
+                preferred = value
+                session.requestJIT(value)
+            }))
+            Text(session.jitStatus).font(.callout.bold()).textSelection(.enabled)
+            if preferred {
+                Text("开关只记录偏好。请先用兼容的外部应用为本次 Lumo 进程开启 JIT，再点下方按钮。重开 Lumo 可能需要重新授权。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("检查并启用 JIT") { session.requestJIT(true) }.buttonStyle(.bordered)
+            }
+        }.disabled(session.preparingJIT || session.phase.isTransitioning || session.commandRunning)
+    }
+}
+
 // MARK: - 信息面板
 
 @MainActor private struct GuestKitInfoSheet: View {
@@ -433,7 +442,8 @@ private extension Optional where Wrapped == String {
                     row("本 App 自己的上限", "回看 \(GuestKitVT.scrollbackLimit) 行、启动日志 32 KiB、未接管输出 64 KiB、就绪等待 \(session.configuration.readyTimeoutSeconds) 秒")
                     row("初始化方式", session.configuration.initMode == .system ? "运行镜像 /sbin/init" : "不运行镜像 init（直接登录）")
                     row("后台策略", "退到后台：suspend 冻住 vCPU；超过 \(session.configuration.backgroundStopSeconds) 秒仍在后台：自动关机释放内存。回前台恢复。")
-                    row("JIT", "未使用：从不调用 JIT 准备接口，启动前把全局开关置为关闭，全程解释执行。")
+                    GuestJITOptions(session: session)
+                    Toggle("打开应用后自动启动 Linux", isOn: Binding(get: { UserDefaults.standard.bool(forKey: GuestKitConfiguration.autoStartKey) }, set: { UserDefaults.standard.set($0, forKey: GuestKitConfiguration.autoStartKey) }))
                     row("许可", "上游包为 GPL-3.0-or-later 并带附加命名约束；本界面只做事实性引用。")
 
                     if !session.searchedRoots.isEmpty {

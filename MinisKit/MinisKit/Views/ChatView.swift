@@ -47,15 +47,17 @@ final class ChatEngine: ObservableObject {
               fileName: String? = nil) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasAttachment = image != nil || fileText != nil
-        guard !text.isEmpty || hasAttachment, !running else { return }
+        // 群聊：纯文本插话。没在跑时由 GroupEngine 用现有目标接着聊（续话），在跑时等下一轮回应。
         if st.isGroupConversation {
             guard image == nil, fileText == nil else {
                 st.append(.local("群聊输入暂不支持图片/附件。", origin: "notice")); return
             }
+            guard !text.isEmpty, !running else { return }
             draft = ""
             GroupEngine.shared.interject(st, text: text)
             return
         }
+        guard !text.isEmpty || hasAttachment, !running else { return }
         if !hasAttachment, text == "/resume" || text == "从上次接着说" {
             draft = ""; resume(st); return
         }
@@ -178,6 +180,11 @@ final class ChatEngine: ObservableObject {
 
     func resume(_ st: AppState) {
         guard !running, !st.isRunningContext else { return }
+        // 群聊会话没有工具检查点，续话交给 GroupEngine（按群聊记录接着轮流发言）
+        if st.isGroupConversation {
+            GroupEngine.shared.resume(st)
+            return
+        }
         guard var point = st.checkpoint, point.isPaused else {
             st.append(.local("当前会话没有可恢复的检查点。", origin: "notice")); return
         }
@@ -199,6 +206,8 @@ final class ChatEngine: ObservableObject {
 
     /// 打断当前任务
     func stop(_ st: AppState) {
+        // 群聊运行时不走 ChatEngine.running，先让 GroupEngine 停
+        if GroupEngine.shared.running || st.isGroupConversation { GroupEngine.shared.stop(st) }
         guard running else { return }
         cancelled = true
         runID = UUID()
@@ -296,21 +305,56 @@ final class ChatEngine: ObservableObject {
 
 
 
-    /// 执行模型完成后由独立模型做最多 3 轮纯文本审阅；审阅者没有工具权限。
+    /// 用户真正提出的请求：跳过运行时注入的审阅修改要求，避免把审阅意见当成用户请求再送去审阅。
+    private static func originalRequest(_ msgs: [ChatMessage]) -> String {
+        for m in msgs.reversed() where m.role == .user {
+            let t = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            if t.hasPrefix("【独立模型审阅修改要求】") { continue }
+            return t
+        }
+        return ""
+    }
+
+    /// 只认本轮「成功的答复」：最后一条用户消息之后的助手正文，且不是本地提示、报错占位或流式中断的半截。
+    private static func reviewableAnswer(_ msgs: [ChatMessage]) -> String? {
+        guard let lastUser = msgs.lastIndex(where: { $0.role == .user }) else { return nil }
+        guard let lastAssistant = msgs.lastIndex(where: { $0.role == .assistant }) else { return nil }
+        guard lastAssistant > lastUser else { return nil }
+        let m = msgs[lastAssistant]
+        guard m.localOrigin == nil, m.toolCalls.isEmpty else { return nil }
+        let text = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        guard !text.hasPrefix("⚠️"), !text.hasPrefix("出错了") else { return nil }
+        guard !text.contains("⚠️ 流式连接中断") else { return nil }
+        return m.text
+    }
+
+    /// 执行模型成功后由独立模型做最多 3 轮纯文本审阅。
+    /// 越权防线：审阅者拿不到工具（tools 恒为空）、拿不到主会话提示词与推理过程，
+    /// 也拿不到绝对路径；审阅结论只写成一条本地提示，不能改对话、不能执行任何操作。
     private func runReviewAware(_ st: AppState, provider worker: Provider) async {
         let checkpointKey = st.checkpoint?.runKey ?? runID
-        let config = ReviewStore.shared.config(for: st.currentID)
+        let token = runID
+        let conversation = st.currentID
+        let request = Self.originalRequest(st.messages)
         await loop(st, provider: worker)
-        guard !cancelled, !Task.isCancelled else { return }
+
+        // 运行被打断 / 会话已切换 / 出错 / 达到预算上限（检查点没被清掉）：都不是成功答案，不审阅
+        guard !cancelled, !Task.isCancelled, runID == token, st.currentID == conversation else { return }
+        guard !st.isGroupConversation, st.checkpoint == nil else { return }
+        let config = ReviewStore.shared.config(for: st.currentID)
         guard config.enabled, let reviewerID = config.reviewerID(distinctFrom: worker.id),
               let reviewer = st.providers.first(where: { $0.id == reviewerID }) else { return }
-        let request = st.messages.last(where: { $0.role == .user })?.text ?? ""
+        guard !request.isEmpty else { return }
         var reviewRound = 0
         while reviewRound < config.rounds && !cancelled && !Task.isCancelled {
-            guard let answer = st.messages.last(where: { $0.role == .assistant && $0.localOrigin == nil })?.text, !answer.isEmpty else { return }
+            guard runID == token, st.currentID == conversation, st.checkpoint == nil else { return }
+            guard let answer = Self.reviewableAnswer(st.messages), !answer.isEmpty else { return }
             guard reviewer.kind == .localGGUF || !st.apiKey(for: reviewer).isEmpty else {
                 st.append(.local("双模型审阅跳过：审阅模型没有可用 API Key。", origin: "notice")); return
             }
+            // 路径只从工具参数里取，并统一交给 ReviewKit 归一化成相对路径
             let paths = st.messages.suffix(40).flatMap { message in
                 message.toolCalls.compactMap { call -> String? in
                     guard let data = call.arguments.data(using: .utf8),
@@ -318,36 +362,44 @@ final class ChatEngine: ObservableObject {
                     return args["path"] as? String
                 }
             }
-            let messages = ReviewKit.messages(request: request, answer: answer, paths: paths, round: reviewRound + 1, maxRounds: config.rounds)
-                .map { $0.role == .system ? ChatMessage.system($0.text) : ChatMessage.user($0.text) }
+            let prompt = ReviewKit.messages(request: request, answer: answer, paths: paths,
+                                            round: reviewRound + 1, maxRounds: config.rounds)
+            let reviewMessages = prompt.filter { $0.role == .user }.map { ChatMessage.user($0.text) }
+            guard !reviewMessages.isEmpty else { return }
             st.statusText = "交叉审阅 · \(reviewer.name) · 第 \(reviewRound + 1) 轮"
             let started = Date()
             let result: LLMReply
             do {
                 result = try await LLMService.shared.chat(provider: reviewer, key: st.apiKey(for: reviewer),
-                                                          system: messages.first?.text ?? ReviewKit.systemPrompt,
-                                                          messages: Array(messages.dropFirst()), tools: [])
+                                                          system: ReviewKit.systemPrompt,
+                                                          messages: reviewMessages, tools: [])
             } catch {
                 guard !cancelled, !Task.isCancelled else { return }
                 st.append(.local("双模型审阅失败：\(error.localizedDescription)", origin: "error")); return
             }
-            guard !cancelled, !Task.isCancelled else { return }
-            RunLedger.shared.record(checkpointKey, reviewer, result.usage, from: started, task: "双模型审阅 · 第 \(reviewRound + 1) 轮")
+            guard !cancelled, !Task.isCancelled, runID == token, st.currentID == conversation else { return }
+            RunLedger.shared.record(checkpointKey, reviewer, result.usage, from: started,
+                                    task: "双模型审阅 · 第 \(reviewRound + 1) 轮")
             let step = ReviewKit.step(raw: result.text, round: reviewRound + 1, config: config)
+            let reviewerName = GroupMember.cleanLine(reviewer.name, limit: GroupMember.nameLimit)
             switch step.action {
             case .accept:
-                st.append(.local("✅ \(reviewer.name) 审阅通过：\(step.result.summary)", origin: "review")); return
+                st.append(.local("✅ \(reviewerName) 审阅通过：\(step.result.summary)", origin: "review")); return
             case .stop:
-                st.append(.local("🗒 \(reviewer.name) 未通过或未能给出有效审阅，已停止复核：\(step.result.failure ?? step.result.summary)", origin: "review")); return
+                st.append(.local("🗒 \(reviewerName) 未通过或未能给出有效审阅，已停止复核：\(step.result.failure ?? step.result.summary)",
+                                 origin: "review")); return
             case .revise:
                 guard let note = ReviewKit.revisionNote(for: step.result, round: reviewRound + 1) else { return }
-                st.append(.local("🔎 \(reviewer.name) 建议修订：\(step.result.summary)", origin: "review"))
-                st.append(.user("【独立模型审阅修改要求】\\n\(note)\\n请只基于这些审阅意见改进上一份结果；有工具时先核实，不能声称未执行的修改已经完成。"))
+                st.append(.local("🔎 \(reviewerName) 建议修订：\(step.result.summary)", origin: "review"))
+                // 回灌给作者模型的只有审阅意见：不扩大权限、不追加工具、不把审阅意见当成已执行
+                st.append(.user("【独立模型审阅修改要求】\n\(note)\n请只针对这些意见修正上一份答复，不要提及审阅过程，也不能声称未执行的修改已经完成。"))
                 var checkpoint = RunCheckpoint()
                 checkpoint.runKey = checkpointKey
                 st.savePoint(checkpoint)
                 reviewRound += 1
                 await loop(st, provider: worker)
+                guard !cancelled, !Task.isCancelled, runID == token, st.currentID == conversation else { return }
+                guard st.checkpoint == nil else { return }
             }
         }
     }
@@ -926,7 +978,12 @@ struct ChatView: View {
             ReviewSettingsSheet(conversationID: st.currentID, worker: st.current, providers: st.providers)
         }
         .sheet(isPresented: $showGroupSettings) {
-            GroupChatSetupSheet(conversationID: st.currentID, providers: st.providers) { topic in
+            let opening = st.currentID
+            GroupChatSetupSheet(conversationID: opening, providers: st.providers) { topic in
+                // 从普通对话点进来时先建一个群聊会话，并把刚保存的配置搬过去，再开始
+                if !st.isGroupConversation, let id = st.newGroupConversation() {
+                    GroupSessionStore.shared.save(GroupSessionStore.shared.config(for: opening), for: id)
+                }
                 GroupEngine.shared.start(st, topic: topic)
             }
         }

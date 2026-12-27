@@ -24,6 +24,8 @@ actor ToolRunner {
                               "stdin": ["type": "string", "description": "标准输入，按行传入"]]),
         ToolSpec(name:"linux_exec", description:"在应用内 iSH ARM64 运行 Alpine /bin/sh -c。共享目录 /work 对应原生 work/Alpine。仅限完全权限主任务。",
                  parameters:["command":["type":"string","description":"非交互 ash 命令"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
+        ToolSpec(name:"guestkit_exec", description:"在 GuestKit 实验 Linux 内执行非交互命令，按需启动。仅完全权限主任务。",
+                 parameters:["command":["type":"string","description":"Linux shell 命令"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
         ToolSpec(name: "console_exec",
                  description: "在真实工作区 work/ 执行内置命令（不是系统 Bash）：\(ConsoleDocs.builtinCommands.joined(separator: " "))。支持简单管道与 >、>>；不支持 &&、分号、命令替换。每次一条，help 查用法，selftest 自检。",
                  parameters: ["command": ["type": "string", "description": "要执行的完整命令"]],
@@ -69,7 +71,7 @@ actor ToolRunner {
                               "body": ["type": "string", "description": "可选，请求体"]],
                  required: ["url"]),
         ToolSpec(name: "js_eval",
-                 description: "用 JavaScriptCore 执行 JS 代码并返回结果。内置 httpGet(url) 同步函数。",
+                 description: "用 JavaScriptCore 执行 JS 代码并返回结果。联网请另用 http_request。",
                  parameters: ["code": ["type": "string"]],
                  required: ["code"]),
         ToolSpec(name: "deepseek_balance",
@@ -253,10 +255,12 @@ actor ToolRunner {
     /// 真正的超时 race：调用方先恢复，失控同步工具在 detached worker 内迟到时结果被丢弃。
     func runWithTimeout(name: String, arguments: String,
                         seconds: Double = 45) async -> String {
-        let gate = ToolTimeoutGate()
+        if name == "guestkit_exec" || name == "linux_exec" {
+            return await run(name: name, arguments: arguments)
+        }
         return await withCheckedContinuation { continuation in
             let gate = ToolTimeoutGate(continuation)
-            let work = Task.detached(priority: .userInitiated) { [weak self] in
+            let work = Task(priority: .userInitiated) { [weak self] in
                 guard let self else { _ = gate.finish("error: 工具执行器已释放"); return }
                 let result = await self.run(name: name, arguments: arguments)
                 _ = gate.finish(result)

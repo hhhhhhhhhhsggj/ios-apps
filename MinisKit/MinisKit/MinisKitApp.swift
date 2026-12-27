@@ -24,7 +24,15 @@ struct MinisKitApp: App {
                 .environmentObject(sideload)
                 .environmentObject(ThemeStore.shared)
                 .tint(.accentColor)
-                .onChange(of: phase) { _, p in
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    GuestKitSession.shared.reclaimMemoryForPressure()
+                }
+                .onChange(of: phase, initial: true) { _, p in
+                    let vm = GuestKitSession.shared
+                    if p == .active {
+                        vm.setPaused(false)
+                        if vm.phase == .idle && UserDefaults.standard.bool(forKey: GuestKitConfiguration.autoStartKey) && ToolAccess.level == 2 { vm.start() }
+                    } else if p == .background { vm.setPaused(true) }
                     if p == .active {
                         BackgroundProtection.shared.activate(true)
                         Task { await RenewalScheduler.checkOnForeground() }

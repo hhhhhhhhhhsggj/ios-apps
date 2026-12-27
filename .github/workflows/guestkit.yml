@@ -2,26 +2,20 @@ name: Build Lumo GuestKit Linux IPA
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ feature/private-dev-16 ]
-    paths:
-      - 'MinisKit/**'
-      - 'codemagic.yaml'
-      - '.github/workflows/guestkit.yml'
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
   guestkit:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - name: Checkout latest source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
-          ref: feature/private-dev-16
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Select latest Xcode
@@ -109,7 +103,7 @@ jobs:
           cd MinisKit
           xcodebuild -project MinisKit.xcodeproj -scheme MinisKit -sdk iphoneos -configuration Release \
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY='' CODE_SIGN_ENTITLEMENTS='' build 2>&1 | tee "$RUNNER_TEMP/xcodebuild-guest.log" | tail -100
+            CODE_SIGN_IDENTITY='' CODE_SIGN_ENTITLEMENTS='' build 2>&1 | tee "$RUNNER_TEMP/xcodebuild-guest.log"
 
       - name: Package and verify GuestKit IPA
         run: |
@@ -119,37 +113,24 @@ jobs:
           BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
           nm -gU "$BIN" > "$RUNNER_TEMP/symbols.txt" 2>/dev/null || nm -g "$BIN" > "$RUNNER_TEMP/symbols.txt"
           grep -q '_swipterm_boot' "$RUNNER_TEMP/symbols.txt"
-          strings "$BIN" | grep -q 'SwiptermKernel'
+          strings "$BIN" > "$RUNNER_TEMP/names.txt"
+          grep -q SwiptermKernel "$RUNNER_TEMP/names.txt"
           test -f "$APP/GuestKit/root/swipterm.json"
           test -f "$APP/GuestKit/root/root.ext4"
           test -f "$APP/pets/lilac.png"
-          test -f "$APP/pets/maple.png"
+          for pet in azure lilac maple mist cobalt noir frost; do test -s "$APP/pets/$pet.png"; done
           mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           find out/Payload/MinisKit.app/Frameworks -maxdepth 1 -name '*.framework' -exec codesign --force --sign - --timestamp=none {} \; || true
           codesign --force --sign - --timestamp=none out/Payload/MinisKit.app || true
-          cd out && zip -qry Lumo-1.7.0-GuestKit.ipa Payload
-          shasum -a 256 Lumo-1.7.0-GuestKit.ipa
+          cd out && zip -qry Lumo-1.7.1-GuestKit.ipa Payload
+          shasum -a 256 Lumo-1.7.1-GuestKit.ipa
 
       - name: Upload IPA and logs as build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Lumo-1.7.0-GuestKit
+          name: Lumo-1.7.1-GuestKit
           path: |
-            out/Lumo-1.7.0-GuestKit.ipa
+            out/Lumo-1.7.1-GuestKit.ipa
             ${{ runner.temp }}/xcodebuild-guest.log
           retention-days: 30
-
-      - name: Publish IPA and complete source snapshot to GitHub Release
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          TAG=lumo-1.7.0-guestkit-final
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
-            --title "Lumo 1.7.0 GuestKit Linux (experimental)" \
-            --notes "GuestKit Linux experimental IPA with bundled Alpine root image, DSH native UI declarations, desktop pet/PiP, model review and group chat. GPL-3.0-or-later SwiptermKit linked; see source repository license notices."
-          gh release upload "$TAG" out/Lumo-1.7.0-GuestKit.ipa --clobber
-          git archive --format=zip --output out/Lumo-1.7.0-source.zip HEAD
-          gh release upload "$TAG" out/Lumo-1.7.0-source.zip --clobber

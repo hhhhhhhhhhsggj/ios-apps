@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 轻量 Markdown 渲染：代码块、标题、列表、粗体、行内代码。
 /// 不引第三方，按行切块自己画。

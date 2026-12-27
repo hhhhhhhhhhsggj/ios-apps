@@ -1,13 +1,14 @@
 import Foundation
 
 /// 插件不能注入 SwiftUI/HTML；只从已启用的 JSON 声明中生成经过类型白名单的原生功能。
+@MainActor
 enum PluginNativeUI {
     static let maxItems = 12
     static let maxPayload = 1200
 
     static func items(kind: LumoPluginUIKind? = nil,
-                      plugins: [Plugin] = PluginStore.shared.plugins) -> [(plugin: String, item: LumoPluginUIItem)] {
-        plugins.filter(\.enabled).flatMap { plugin in
+                      plugins: [Plugin]? = nil) -> [(plugin: String, item: LumoPluginUIItem)] {
+        (plugins ?? PluginStore.shared.plugins).filter(\.enabled).flatMap { plugin in
             Array(plugin.lumoUI.prefix(maxItems)).compactMap { item in
                 guard kind == nil || item.kind == kind,
                       valid(item) else { return nil }

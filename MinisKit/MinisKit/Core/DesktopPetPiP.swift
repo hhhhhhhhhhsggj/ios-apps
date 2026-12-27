@@ -12,7 +12,7 @@ final class DesktopPetPiP: NSObject, ObservableObject, AVPictureInPictureControl
     @Published private(set) var active = false
     @Published private(set) var errorText = ""
 
-    private let layer = AVSampleBufferDisplayLayer()
+    let layer = AVSampleBufferDisplayLayer()
     private var controller: AVPictureInPictureController?
     private var timer: Timer?
     private var frameIndex: Int64 = 0
@@ -24,8 +24,9 @@ final class DesktopPetPiP: NSObject, ObservableObject, AVPictureInPictureControl
         guard supported else { return }
         layer.videoGravity = .resizeAspect
         layer.controlTimebase = makeTimebase()
-        if let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer, playbackDelegate: self) {
-            let pip = AVPictureInPictureController(contentSource: source)
+        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer, playbackDelegate: self)
+        let candidate: AVPictureInPictureController? = AVPictureInPictureController(contentSource: source)
+        if let pip = candidate {
             pip.delegate = self
             pip.canStartPictureInPictureAutomaticallyFromInline = false
             controller = pip
@@ -34,7 +35,11 @@ final class DesktopPetPiP: NSObject, ObservableObject, AVPictureInPictureControl
 
     func start(character: PetCharacter) {
         guard supported, let controller else { errorText = "此设备不支持画中画。"; return }
-        guard controller.isPictureInPicturePossible else { errorText = "系统暂时不能启动画中画，请稍后重试。"; return }
+        guard !VoiceInput.shared.recording else { errorText = "请先结束录音"; return }
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: .mixWithOthers)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch { errorText = error.localizedDescription; return }
         guard let image = UIImage(named: character.imageName)?.cgImage else { errorText = "角色图片未打包。"; return }
         currentImage = image
         errorText = ""
@@ -44,7 +49,14 @@ final class DesktopPetPiP: NSObject, ObservableObject, AVPictureInPictureControl
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.enqueueFrame() }
         }
-        controller.startPictureInPicture()
+        Task { @MainActor in
+            for _ in 0..<20 {
+                guard timer != nil else { return }
+                if controller.isPictureInPicturePossible { controller.startPictureInPicture(); return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            errorText = "系统暂时不能启动画中画，请稍后重试。"; stop()
+        }
     }
 
     func stop() {
@@ -67,7 +79,7 @@ final class DesktopPetPiP: NSObject, ObservableObject, AVPictureInPictureControl
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixel,
                                                             formatDescriptionOut: &description) == noErr,
               let description else { return }
-        let pts = CMTime(value: frameIndex, timescale: 1); frameIndex += 1
+        let pts = CMClockGetTime(CMClockGetHostTimeClock())
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 1), presentationTimeStamp: pts, decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixel,
@@ -106,7 +118,7 @@ final class DesktopPetPiP: NSObject, ObservableObject, AVPictureInPictureControl
     }
     func pictureInPictureControllerIsPlaybackPaused(_ controller: AVPictureInPictureController) -> Bool { false }
     func pictureInPictureController(_ controller: AVPictureInPictureController, didTransitionToRenderSize size: CMVideoDimensions) { enqueueFrame() }
-    func pictureInPictureController(_ controller: AVPictureInPictureController, skipByInterval interval: CMTime, completionHandler: @escaping () -> Void) { completionHandler() }
+    func pictureInPictureController(_ controller: AVPictureInPictureController, skipByInterval interval: CMTime, completion: @escaping () -> Void) { completion() }
     func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(_ controller: AVPictureInPictureController) -> Bool { false }
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) { active = true }
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) { active = false; timer?.invalidate(); timer = nil }

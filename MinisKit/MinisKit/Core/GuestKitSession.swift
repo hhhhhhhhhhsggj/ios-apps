@@ -37,7 +37,7 @@
 //  （内存与 vCPU 由上游按设备决定），不再声称能钳制它们。
 //
 //  边界（与任务约定一致）：
-//    · 只用公开接口（清单见上）；非 JIT：从不调用 prepareJIT，启动前把全局开关按到 false。
+//    · 只用公开接口（清单见上）；默认解释执行，用户可手动请求运行时准备 JIT。
 //    · 不调试、不配对、不注入、不管其它 App 或系统进程，不触碰现有 iSH 相关代码。
 //    · 只启动「用户自己已导入本 App 沙盒的根目录」；不下载镜像、不写客户机文件系统。
 //
@@ -90,7 +90,7 @@ enum GuestKitEngineInfo {
     static var requirementSummary: String {
         switch availability {
         case .engineLinked:
-            return "已接入真实引擎（公开接口、非 JIT）。"
+            return "已接入真实引擎（公开接口）。"
         case .flagMissing:
             return "已找到 SwiptermKit 包，但未定义 LUMO_GUESTKIT 编译旗标，真实引擎代码不参与编译。"
         case .packageMissing:
@@ -1213,6 +1213,35 @@ private enum GuestKitSignal {
     /// 终端输出回调（主线程调用），由界面接管。
     var onOutput: ((Data) -> Void)?
 
+    @Published private(set) var jitStatus = "解释执行"
+    @Published private(set) var preparingJIT = false
+    private let controlQueue = DispatchQueue(label: "lumo.guest.control", qos: .userInitiated)
+
+    // 准备工作只由用户明确触发，不在自动启动或模型调用中触发外部授权。
+    func requestJIT(_ enable: Bool) {
+        guard !preparingJIT, !phase.isTransitioning, !isStopping, commandMarker == nil else { return }
+        if !enable {
+            LinuxRuntime.isJITEnabled = false
+            jitStatus = "解释执行"
+            return
+        }
+        preparingJIT = true
+        jitStatus = "正在检查本次进程的 JIT 授权…"
+        Task {
+            let reason = await Task.detached(priority: .userInitiated) { () -> String? in
+                do {
+                    if !LinuxRuntime.isJITPrepared { try LinuxRuntime.prepareJIT() }
+                    return nil
+                } catch { return error.localizedDescription }
+            }.value
+            let ready = reason == nil && LinuxRuntime.isJITPrepared
+            LinuxRuntime.isJITEnabled = ready
+            self.jitStatus = ready && LinuxRuntime.isJITEnabled ? "JIT 已就绪并启用" : "仍为解释执行 · \(reason ?? "未获得当前进程授权")"
+            self.preparingJIT = false
+            self.appendLog("\n\(self.jitStatus)\n")
+        }
+    }
+
     private var runtime: LinuxRuntime?
     private var terminal: LinuxTerminal?
     private var process: LinuxProcess?
@@ -1220,15 +1249,9 @@ private enum GuestKitSignal {
     private var pumpTask: Task<Void, Never>?
     private var exitTask: Task<Void, Never>?
     private var backgroundStopTask: Task<Void, Never>?
-    private var memoryReclaimTask: Task<Void, Never>?
-    private var pauseTask: Task<Void, Never>?
-    private var pauseGeneration = UUID()
     private var pendingOutput = Data()
-    /// AI 命令复用现有 PTY 的输出捕获状态；不另开第二个 terminal.read() 竞争泵任务。
-    private var commandMarker: String?
-    private var commandBuffer = Data()
-    private var commandWaiter: CheckedContinuation<String, Never>?
-    private var commandTimeoutTask: Task<Void, Never>?
+    var commandRunning: Bool { commandMarker != nil }
+    @Published private var commandMarker: String?
     private var commandTimedOutMarker: String?
     private var terminalSize = (columns: UInt16(80), rows: UInt16(24))
     private var isPaused = false
@@ -1278,7 +1301,7 @@ private enum GuestKitSignal {
 
     /// 启动（或重新启动）引擎。已经就绪且 shell 在跑时什么也不做。
     func start() {
-        if phase.isTransitioning { return }
+        if phase.isTransitioning || preparingJIT || isStopping { return }
         if runtime != nil, phase.isReady {
             if shell != .running { reopenShell() }
             return
@@ -1293,8 +1316,9 @@ private enum GuestKitSignal {
     func executeCommand(_ command: String, timeout: TimeInterval = 60) async -> String {
         // 由 AI 明确调用 guestkit_exec 时只做一次有界启动等待；不对整份 ChatEngine 做自动启动。
         if !phase.isReady {
+            if preparingJIT { return "error: JIT 正在准备，请稍后重试。" }
             if !phase.isTransitioning { start() }
-            let deadline = Date().addingTimeInterval(GuestKitConfiguration.readyTimeoutRange.upperBound)
+            let deadline = Date().addingTimeInterval(configuration.readyTimeoutSeconds)
             while !phase.isReady && phase.isTransitioning && Date() < deadline && !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
@@ -1303,6 +1327,7 @@ private enum GuestKitSignal {
             }
         }
         guard let runtime else { return "error: GuestKit Linux 引擎状态异常" }
+        guard !preparingJIT, !isPaused, !Task.isCancelled else { return "error: 引擎正在切换状态或操作已取消" }
         guard commandMarker == nil else { return "error: 已有一个 GuestKit 命令正在执行" }
         let clean = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.utf8.count <= 4096, !clean.utf8.contains(0) else {
@@ -1319,9 +1344,8 @@ private enum GuestKitSignal {
         catch { return "error: 无法创建 GuestKit 命令 PTY：\(Self.describe(error))" }
         defer { commandTerminal.close() }
         // sh -lc 使用镜像自己的 profile/PATH；shell quoting 防止命令破坏包裹语法。
-        let script = "set +e; \(clean); __lumo_rc=$?; printf '\\n\(marker)%s\\n' \"$__lumo_rc\""
-        let encoded = Data(script.utf8).base64EncodedString()
-        let shellCommand = "/bin/sh -lc 'printf %s \(encoded) | base64 -d | /bin/sh'"
+        let script = "set +e; (\n\(clean)\n); __lumo_rc=$?; printf '\\n\(marker)%s\\n' \"$__lumo_rc\""
+        let shellCommand = script
         let process: LinuxProcess
         do {
             process = try await runtime.login(user: configuration.userName,
@@ -1336,7 +1360,7 @@ private enum GuestKitSignal {
             self.commandTimedOutMarker = marker
             try? process.send(GuestKitSignal.interrupt)
             try? await Task.sleep(nanoseconds: 500_000_000)
-            try? process.send(GuestKitSignal.kill)
+            try? process.send(LinuxSignal.kill)
             commandTerminal.close()
         }
         defer { timeoutTask.cancel() }
@@ -1345,17 +1369,20 @@ private enum GuestKitSignal {
             guard let chunk = await commandTerminal.read() else { break }
             output.append(chunk)
             if output.count > 128 * 1024 { output = Data(output.suffix(64 * 1024)) }
-            let text = String(decoding: output, as: UTF8.self)
-            if let range = text.range(of: marker) {
-                let body = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let tail = text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                let code = tail.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first ?? "0"
+            guard output.last == 10 || output.last == 13 else { continue }
+            let text = String(decoding: output.suffix(128), as: UTF8.self)
+            guard text.contains(marker) else { continue }
+            let snapshot = String(decoding: output, as: UTF8.self)
+            if let range = snapshot.range(of: marker, options: .backwards) {
+                let body = String(snapshot[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = snapshot[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let code = Int(tail) else { continue }
                 return "exit_code=\(code)\n\(body)"
             }
         }
         if Task.isCancelled {
             try? process.send(GuestKitSignal.interrupt)
-            try? process.send(GuestKitSignal.kill)
+            try? process.send(LinuxSignal.kill)
             return "error: GuestKit 命令已取消并已发送中断"
         }
         if commandTimedOutMarker == marker {
@@ -1417,35 +1444,18 @@ private enum GuestKitSignal {
     /// 系统内存压力时主动回收 GuestKit 可回收页；不中止客户机，失败/异常稍后自动恢复。
     func reclaimMemoryForPressure() {
         guard let runtime, phase.isReady else { return }
-        memoryReclaimTask?.cancel()
-        memoryReclaimTask = Task.detached(priority: .utility) {
-            runtime.reclaimMemory()
-        }
+        controlQueue.async { runtime.reclaimMemory() }
     }
 
     func setPaused(_ paused: Bool) {
         guard isPaused != paused else { return }
         isPaused = paused
-        pauseGeneration = UUID()
-        let generation = pauseGeneration
-        pauseTask?.cancel()
         cancelBackgroundStop()
         guard let runtime else { return }
-        if paused {
-            // App 进入 inactive/background 时不要在 MainActor 同步 suspend；上游会等待 vCPU park，
-            // 设备上可能阻塞数秒。先启动关机回收计时，再在 utility 队列执行 suspend。
-            isSuspendedInBackground = true
-            scheduleBackgroundStop()
-            pauseTask = Task.detached(priority: .utility) { [weak self] in
-                runtime.suspend()
-                await MainActor.run {
-                    guard let self, self.pauseGeneration == generation, self.isPaused else { return }
-                    self.appendLog("GuestKit 已在后台挂起。\\n")
-                }
-            }
-        } else {
-            isSuspendedInBackground = false
-            Task.detached(priority: .userInitiated) { runtime.resume() }
+        isSuspendedInBackground = paused
+        if paused { scheduleBackgroundStop() }
+        controlQueue.async {
+            if paused { runtime.suspend() } else { runtime.resume() }
         }
     }
 
@@ -1563,7 +1573,7 @@ private enum GuestKitSignal {
         == GuestKit 启动诊断 ==
         引擎：\(GuestKitEngineInfo.requirementSummary)
         上游包：\(GuestKitEngineInfo.packageURL) @ \(GuestKitEngineInfo.pinnedVersion)（\(GuestKitEngineInfo.pinnedRevision)）
-        JIT：不使用（启动前把全局开关置为 false，全程解释执行）
+        执行模式：\(jitStatus)
         资源：\(GuestKitConfiguration.resourcePolicyNote)
         本 App 自己的上限：回看 \(GuestKitVT.scrollbackLimit) 行、启动日志 32 KiB、挂起输出 64 KiB、就绪等待 \(configuration.readyTimeoutSeconds) 秒
         后台策略：退到后台先 suspend，超过 \(configuration.backgroundStopSeconds) 秒自动关机
@@ -1588,9 +1598,9 @@ private enum GuestKitSignal {
         rootPath = root.path
         appendLog("根镜像：\(root.path)（\(GuestKitRootLocator.diagnose(root))）\n")
 
-        // 非 JIT：本 App 从不调用 prepareJIT；这里再把全局开关按到 false，确保只走解释器。
-        LinuxRuntime.isJITEnabled = false
-
+        if !LinuxRuntime.isJITPrepared || !UserDefaults.standard.bool(forKey: "guestkit.preferJIT") {
+            LinuxRuntime.isJITEnabled = false
+        }
         let config = configuration
         let kernel: LinuxRuntime.Configuration.Kernel
         if config.useNativeKernel {
@@ -1640,7 +1650,7 @@ private enum GuestKitSignal {
             phase = .booting("等待客户机就绪")
             if isPaused {
                 // 启动期间 App 已经退到后台：照样冻住 vCPU，并补上后台自动关机定时器。
-                booted.suspend()
+                controlQueue.async { booted.suspend() }
                 isSuspendedInBackground = true
                 scheduleBackgroundStop()
             }
@@ -1726,18 +1736,6 @@ private enum GuestKitSignal {
 
     private func deliver(_ data: Data) {
         guard !data.isEmpty else { return }
-        if let marker = commandMarker {
-            commandBuffer.append(data)
-            let text = String(decoding: commandBuffer, as: UTF8.self)
-            if let range = text.range(of: marker) {
-                let output = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let tail = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let code = tail.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first ?? "0"
-                finishCommand("exit_code=\(code)\n\(output)")
-                return
-            }
-            if commandBuffer.count > 256 * 1024 { commandBuffer = Data(commandBuffer.suffix(128 * 1024)) }
-        }
         if let sink = onOutput {
             sink(data)
         } else {
@@ -1758,7 +1756,6 @@ private enum GuestKitSignal {
     }
 
     private func finishShell(_ description: String) {
-        if commandMarker != nil { finishCommand("error: Linux 登录会话已结束：\(description)") }
         pumpTask?.cancel()
         pumpTask = nil
         exitTask?.cancel()
@@ -1809,7 +1806,9 @@ private enum GuestKitSignal {
         if let running {
             phase = .booting("正在关机…")
             // 上游 shutdown() 会阻塞等到虚拟机真的停下来，所以放到后台线程。
-            await Task.detached(priority: .utility) { running.shutdown() }.value
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                controlQueue.async { running.shutdown(); done.resume() }
+            }
         }
         phase = finalPhase
         if !reason.isEmpty { appendLog("\n\(reason)\n") }
@@ -1905,6 +1904,7 @@ private enum GuestKitSignal {
     /// 没有引擎时永远不占虚拟机。
     var isEngineRunning: Bool { false }
 
+    func requestJIT(_ enable: Bool) {}
     func start() {}
     func shutdown() async {}
     func executeCommand(_ command: String, timeout: TimeInterval = 60) async -> String {

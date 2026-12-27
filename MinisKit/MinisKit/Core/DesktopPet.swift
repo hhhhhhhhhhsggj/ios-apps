@@ -9,13 +9,13 @@ struct PetCharacter: Identifiable, Equatable {
     let voice: String
 
     static let all: [PetCharacter] = [
-        .init(id: "lilac", title: "星月紫", imageName: "lilac", voice: "少女"),
-        .init(id: "frost", title: "白霜", imageName: "frost", voice: "少女"),
-        .init(id: "maple", title: "枫糖", imageName: "maple", voice: "少女"),
-        .init(id: "azure", title: "天青", imageName: "azure", voice: "少女"),
-        .init(id: "noir", title: "夜猫", imageName: "noir", voice: "少女"),
-        .init(id: "cobalt", title: "钴蓝", imageName: "cobalt", voice: "少女"),
-        .init(id: "mist", title: "薄雾", imageName: "mist", voice: "少女")
+        .init(id: "lilac", title: "星月紫", imageName: "pets/lilac", voice: "少女"),
+        .init(id: "frost", title: "白霜", imageName: "pets/frost", voice: "少女"),
+        .init(id: "maple", title: "枫糖", imageName: "pets/maple", voice: "少女"),
+        .init(id: "azure", title: "天青", imageName: "pets/azure", voice: "少女"),
+        .init(id: "noir", title: "夜猫", imageName: "pets/noir", voice: "少女"),
+        .init(id: "cobalt", title: "钴蓝", imageName: "pets/cobalt", voice: "少女"),
+        .init(id: "mist", title: "薄雾", imageName: "pets/mist", voice: "少女")
     ]
 }
 

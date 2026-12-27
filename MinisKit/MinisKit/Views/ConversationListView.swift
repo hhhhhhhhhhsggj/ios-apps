@@ -23,9 +23,14 @@ struct ConversationListView: View {
         )
     }
 
+    /// 列表里要显示的会话：普通对话 + AI 群聊（编程会话单独在编程页，不混进来）
+    private var listed: [Conversation] {
+        st.conversations.filter { $0.kind != "code" }
+    }
+
     private var filtered: [Conversation] {
         let k = query.trimmingCharacters(in: .whitespaces).lowercased()
-        var list = st.chatConversations
+        var list = listed
         if !k.isEmpty {
             list = list.filter { c in
                 c.title.lowercased().contains(k)
@@ -83,7 +88,7 @@ struct ConversationListView: View {
                     }
                 } header: {
                     HStack {
-                        Text("\(st.chatConversations.count) 个对话")
+                        Text("\(listed.count) 个对话")
                         if !toast.isEmpty {
                             Spacer()
                             Text(toast).foregroundStyle(.tint)
@@ -101,11 +106,11 @@ struct ConversationListView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if selecting {
-                        Button(picked.count == st.chatConversations.count ? "取消全选" : "全选") {
-                            if picked.count == st.chatConversations.count {
+                        Button(picked.count == listed.count ? "取消全选" : "全选") {
+                            if picked.count == listed.count {
                                 picked.removeAll()
                             } else {
-                                picked = Set(st.chatConversations.map(\.id))
+                                picked = Set(listed.map(\.id))
                             }
                         }
                         .font(.footnote)
@@ -271,7 +276,7 @@ struct ConversationListView: View {
     // MARK: 批量复制
 
     private func copyPicked() {
-        let text = st.chatConversations
+        let text = listed
             .filter { picked.contains($0.id) }
             .map { c in
                 "# \(c.title)\n" + c.messages.map { m in

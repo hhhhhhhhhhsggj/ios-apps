@@ -95,6 +95,13 @@ struct GroupConfig: Codable, Equatable {
 
     var enabled: Bool
     var members: [GroupMember]
+    /// 群聊目标（用户填写，可留空；只做单行清洗与字符预算）
+    var brief: String = "" {
+        didSet {
+            let cleaned = GroupConfig.cleanBrief(brief)
+            if brief != cleaned { brief = cleaned }
+        }
+    }
     /// 总轮数；无论从初始化、赋值还是解码进来，都 clamp 到 2...10
     var maxTurns: Int {
         didSet { maxTurns = GroupConfig.clampTurns(maxTurns) }
@@ -103,12 +110,35 @@ struct GroupConfig: Codable, Equatable {
     init(enabled: Bool = false, members: [GroupMember] = [], maxTurns: Int = GroupConfig.defaultTurns) {
         self.enabled = enabled
         self.members = GroupConfig.cleanMembers(members)
+        self.brief = ""
         self.maxTurns = GroupConfig.clampTurns(maxTurns)
     }
 
     /// 归一化轮数：任何来源的值都落到 2...10
     static func clampTurns(_ raw: Int) -> Int {
         min(max(raw, minTurns), maxTurnsLimit)
+    }
+
+    /// 清洗群聊目标：单行、去控制字符、按字符预算截断（不构造 GroupConfig，避免初始化递归）
+    static func cleanBrief(_ raw: String) -> String {
+        let flat = GroupMember.cleanLine(raw, limit: 4000)
+        return GroupKit.truncate(flat, limit: GroupKit.topicLimit)
+    }
+
+    /// 静态清洗成员：空名字丢掉、同名去重（保留首次出现）、最多 4 个。
+    /// 单独实现，不回调 init，因此 init / init(from:) 调用它都不会递归。
+    static func cleanMembers(_ raw: [GroupMember]) -> [GroupMember] {
+        var seen = Set<String>()
+        var out: [GroupMember] = []
+        for member in raw {
+            guard member.isValid else { continue }
+            let key = member.name.lowercased()
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            out.append(member)
+            if out.count >= maxMembers { break }
+        }
+        return out
     }
 
     /// 已归一化的轮数上限
@@ -138,12 +168,14 @@ struct GroupConfig: Codable, Equatable {
         case enabled
         case members
         case maxTurns
+        case brief
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-        members = GroupConfig().normalizedMembers(try c.decodeIfPresent([GroupMember].self, forKey: .members) ?? [])
+        members = GroupConfig.cleanMembers(try c.decodeIfPresent([GroupMember].self, forKey: .members) ?? [])
+        brief = GroupConfig.cleanBrief(try c.decodeIfPresent(String.self, forKey: .brief) ?? "")
         let raw = try c.decodeIfPresent(Int.self, forKey: .maxTurns) ?? GroupConfig.defaultTurns
         maxTurns = GroupConfig.clampTurns(raw)
     }
@@ -153,6 +185,7 @@ struct GroupConfig: Codable, Equatable {
         try c.encode(enabled, forKey: .enabled)
         try c.encode(members, forKey: .members)
         try c.encode(turns, forKey: .maxTurns)
+        try c.encode(GroupConfig.cleanBrief(brief), forKey: .brief)
     }
 }
 

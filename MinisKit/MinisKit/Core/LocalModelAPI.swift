@@ -51,7 +51,7 @@ enum LocalModelScope: String, Sendable { case loopback, lan }
             guard parts.count == 4, (parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && (16...31).contains(parts[1]))) else { continue }
             if String(cString: current.pointee.ifa_name) == "en0" { wifi.append(ip) } else { other.append(ip) }
         }
-        return Array(NSOrderedSet(array: wifi + other)) as? [String] ?? wifi + other
+        return wifi + other
     }
 
     func start(model: URL, requestedPort: UInt16 = 0, scope: LocalModelScope = .loopback) async throws -> UInt16 {
@@ -100,13 +100,14 @@ enum LocalModelScope: String, Sendable { case loopback, lan }
     }
 
     func stop() {
+        if busy { GGUFEngine.shared.stop() }
         requestID &+= 1
         listener?.stateUpdateHandler = nil
         listener?.newConnectionHandler = nil
         listener?.cancel(); listener = nil
         port = nil; selectedModel = nil; modelName = ""; busy = false
         token = ""; scope = .loopback; lanAddresses = []
-        GGUFEngine.shared.stop()
+
     }
 
     nonisolated private func accept(_ c: NWConnection) {
@@ -127,24 +128,29 @@ enum LocalModelScope: String, Sendable { case loopback, lan }
     nonisolated private static func bodyLength(_ data: Data) -> Int? {
         guard let s = String(data: data, encoding: .utf8), let r = s.range(of: "\r\n\r\n") else { return nil }
         let header = String(s[..<r.upperBound])
-        let n = header.split(separator: "\n").first(where: { $0.lowercased().hasPrefix("content-length:") }).flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
+        let n = header.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("content-length:") }).flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
         return header.lengthOfBytes(using: .utf8) + max(0, n)
     }
 
     private func handle(_ data: Data, connection: NWConnection) async {
         guard let raw = String(data: data, encoding: .utf8), let split = raw.range(of: "\r\n\r\n") else { send(400,["error":"bad_request"],connection); return }
-        let head = raw[..<split.lowerBound].split(separator: "\n").map(String.init)
+        let head = String(raw[..<split.lowerBound]).components(separatedBy: "\r\n")
         let parts = (head.first ?? "").split(separator: " ")
         guard parts.count >= 2 else { send(400,["error":"bad_request"],connection); return }
         let method = String(parts[0]), path = String(parts[1])
-        let headers = Dictionary(uniqueKeysWithValues: head.dropFirst().compactMap { line -> (String, String)? in
+        let fields = head.dropFirst().compactMap { line -> (String, String)? in
             let pieces = line.split(separator: ":", maxSplits: 1).map(String.init)
             guard pieces.count == 2 else { return nil }
             return (pieces[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), pieces[1].trimmingCharacters(in: .whitespacesAndNewlines))
-        })
+        }
+        var headers = [String:String]()
+        for (k,v) in fields {
+            guard headers[k] == nil else { send(400,["error":"duplicate_header"],connection); return }
+            headers[k] = v
+        }
         if scope == .lan {
-            guard let raw = headers["authorization"], raw.lowercased().hasPrefix("bearer "),
-                  raw.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines) == token else {
+            guard let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer "),
+                  auth.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines) == token else {
                 send(401, ["error": "unauthorized"], connection, extra: ["WWW-Authenticate": "Bearer realm=\"Lumo Local\""]); return
             }
         }

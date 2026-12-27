@@ -32,7 +32,7 @@ struct DesktopPetView: View {
                         Button("说句话", systemImage: "speaker.wave.2") { speak("你好，我在这儿。") }
                         Button(pet.enabled ? "关闭桌宠" : "开启桌宠", systemImage: "power") { pet.enabled.toggle(); pet.save() }
                     }
-                    .accessibilityLabel("\(pet.character.title) 桌宠，拖动可移动，点击可聊天")
+                    .accessibilityLabel("\(pet.character.title) 桌宠，拖动可移动，点击会语音回应")
                     .accessibilityAddTraits(.isButton)
                     .transition(.scale.combined(with: .opacity))
             }
@@ -46,13 +46,13 @@ struct DesktopPetView: View {
         }
     }
 
+    /// 点击只做本地语音反应：不写草稿、不自动发送、不把余额或聊天内容交给云端。
     private func tapReply() {
         guard pet.speechEnabled else { return }
-        let state = AppState.shared
-        guard !state.busy else { Speech.shared.say("我正在等你之前的问题回答完。") ; return }
-        state.statusText = "桌宠正在听…"
-        ChatEngine.shared.draft = "请以桌宠「\(pet.character.title)」的身份，用一句温暖简短的话回应我。"
-        ChatEngine.shared.send(state)
+        speak(["我在呢，摸摸头。",
+               "有什么想聊的？我一直都在。",
+               "今天也要记得喝水和休息。",
+               "要不要给我换一套打扮？"].randomElement() ?? "我在呢。")
     }
 
     private func speak(_ text: String) {

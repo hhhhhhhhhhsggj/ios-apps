@@ -8,7 +8,7 @@
 2. 我们有没有用到那一版**根本没有**的接口（memorySize / cpuCount / panicHandler /
    hostCommandsDirectory / extraKernelArguments / bootedKernel / Readiness / toProcessGroup …）？
    —— 有就是硬失败：那等于回到「照着不可下载的 commit 写代码」的老问题。
-3. 有没有越过公开 API（私有符号、@_spi、C 接口直调、JIT 准备接口）？
+3. 有没有越过公开 API，或未经用户操作尝试准备 JIT？
 4. project-guest.yml 里的包坐标、编译旗标与代码里的坐标是否一致；普通 project.yml 是否仍然不依赖上游。
 
 用法：
@@ -100,7 +100,6 @@ EXPECTED_ERRNO = {
 EXPECTED_SIGNALS = {"interrupt": 2}
 
 FORBIDDEN = [
-    (r"\bprepareJIT\s*\(", "不得调用 JIT 准备接口"),
     (r"@_spi", "不得使用 @_spi"),
     (r"\bimport\s+CSwiptermKit\b", "不得直调 C 接口模块"),
     (r"\bimport\s+LibSwipterm\b", "不得直调上游二进制模块"),
@@ -221,7 +220,7 @@ def check_reference(r: Result, ref: str) -> None:
     r.check("case reboot" in runtime and "case powerOff" in runtime and "case exited(LinuxProcess.Termination?)" in runtime,
             "HaltReason 仍是 reboot / powerOff / exited")
     r.check("public static var isJITPrepared" in runtime and "public static func prepareJIT" in runtime,
-            "JIT 接口存在（我们只用 isJITEnabled = false，从不调 prepareJIT）")
+            "JIT 公开准备和状态接口存在")
     r.check("bootedKernel" not in runtime, "这一版没有 bootedKernel（我们改用 installedKernels(at:)）")
     r.check("Readiness" not in runtime, "这一版没有 Readiness（waitReady 只接 timeout:）")
 
@@ -340,13 +339,17 @@ def check_our_code(r: Result, ref: str) -> None:
     r.check("consoleOutput: { data in" in engine_session, "consoleOutput 闭包按 (Data) 使用")
     r.check("haltHandler: { reason in" in engine_session, "haltHandler 闭包按 (HaltReason) 使用")
 
-    print("\n== 2. 禁用词（不得越过公开 API / 不得启用 JIT）")
+    print("\n== 2. 禁用词（不得越过公开 API / 不得无条件启用 JIT）")
     for label, text in [("GuestKitSession.swift", session), ("GuestKitTerminal.swift", terminal)]:
         code = strip_comments(text)
         for pattern, why in FORBIDDEN:
             found = re.search(pattern, code)
             r.check(found is None, f"{label} {why}", found.group(0) if found else "")
 
+    prepare = session.split("func requestJIT(_ enable: Bool)",1)[1].split("private var runtime:",1)[0]
+    r.check(session.count("LinuxRuntime.prepareJIT()") == 1 and "if !enable" in prepare and "try LinuxRuntime.prepareJIT()" in prepare, "只在显式请求 JIT 时准备")
+    r.check("reason == nil && LinuxRuntime.isJITPrepared" in prepare and "LinuxRuntime.isJITEnabled = ready" in prepare, "准备成功才能启用")
+    r.check("requestJIT(true)" in terminal and "guestkit.preferJIT" in terminal, "用户可手动重试 JIT")
     print("\n== 3. 条件编译门禁")
     for label, engine, plain in [
         ("GuestKitSession.swift", engine_session, plain_session),

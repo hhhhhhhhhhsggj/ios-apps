@@ -40,6 +40,19 @@ final class GroupSessionStore: ObservableObject {
         persist()
     }
 
+    /// 会话被删除时清掉它的群聊配置与记录，避免残留在磁盘上
+    func drop(_ id: UUID) {
+        turns.removeValue(forKey: id.uuidString)
+        configs.removeValue(forKey: id.uuidString)
+        persist()
+    }
+
+    /// 当前会话是否已经配好可开始的群聊（至少一个成员 + 有目标）
+    func canStart(_ id: UUID) -> Bool {
+        let c = config(for: id)
+        return !GroupConfig.cleanMembers(c.members).isEmpty && !c.brief.isEmpty
+    }
+
     private func persist() {
         guard let data = try? JSONEncoder().encode(Archive(configs: configs, turns: turns)) else { return }
         try? data.write(to: url, options: .atomic)

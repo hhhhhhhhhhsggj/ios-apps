@@ -18,6 +18,13 @@ final class ReviewStore: ObservableObject {
         configs[conversationID.uuidString] ?? ReviewConfig()
     }
 
+    /// 会话被删除时清掉它的审阅配置
+    func drop(_ conversationID: UUID) {
+        guard configs.removeValue(forKey: conversationID.uuidString) != nil else { return }
+        guard let data = try? JSONEncoder().encode(configs) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
     func set(_ config: ReviewConfig, for conversationID: UUID) {
         configs[conversationID.uuidString] = config
         guard let data = try? JSONEncoder().encode(configs) else { return }

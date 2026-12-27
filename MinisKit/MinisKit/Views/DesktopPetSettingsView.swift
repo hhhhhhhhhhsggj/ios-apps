@@ -16,6 +16,9 @@ struct DesktopPetSettingsView: View {
                 Toggle("偶尔主动说话", isOn: bind(\.proactiveSpeechEnabled)).disabled(!pet.enabled || !pet.speechEnabled)
                 Toggle("余额按钮先播报余额", isOn: bind(\.balanceSpeechEnabled)).disabled(!pet.enabled || !pet.speechEnabled)
                 Toggle("系统画中画", isOn: bind(\.pipEnabled)).disabled(!pet.enabled)
+                if pet.enabled && pet.pipEnabled {
+                    PetVideoAnchor().frame(height: 120)
+                }
                 Button(pip.active ? "关闭画中画" : "启动画中画（离开应用后显示）") {
                     if pip.active { pip.stop() } else { pip.start(character: pet.character) }
                 }
@@ -51,8 +54,8 @@ struct DesktopPetSettingsView: View {
             }
             Section("互动") {
                 Button("测试桌宠语音") { Speech.shared.say("你好呀，我在这儿。") }.disabled(!pet.speechEnabled)
-                Button(balanceBusy ? "正在查询余额…" : "播报余额后再回答") { Task { await checkBalanceThenReply() } }
-                    .disabled(balanceBusy || !pet.balanceSpeechEnabled)
+                Button(balanceBusy ? "正在查询余额…" : "查询并在本机播报余额") { Task { await checkBalanceThenReply() } }
+                    .disabled(balanceBusy || !pet.enabled)
                 if !balanceText.isEmpty { Text(balanceText).font(.footnote).textSelection(.enabled) }
             }
         }
@@ -64,13 +67,9 @@ struct DesktopPetSettingsView: View {
         Binding(get: { pet[keyPath: keyPath] }, set: { pet[keyPath: keyPath] = $0; pet.save() })
     }
 
+    /// 只在本地查询并语音播报余额：不写入聊天草稿、不自动发送，也不把余额或会话内容交给云端模型。
     private func checkBalanceThenReply() async {
         await checkBalance()
-        guard !balanceText.isEmpty else { return }
-        let state = AppState.shared
-        guard !state.busy else { return }
-        ChatEngine.shared.draft = "桌宠已查询到余额：\(balanceText)。先用语音简短播报余额，再回答用户接下来的问题；如果没有新问题，只播报余额。"
-        ChatEngine.shared.send(state)
     }
 
     private func checkBalance() async {
@@ -88,5 +87,18 @@ struct DesktopPetSettingsView: View {
         } catch {
             balanceText = "余额查询失败：\(error.localizedDescription)"
         }
+    }
+}
+
+private struct PetVideoAnchor: UIViewRepresentable {
+    func makeUIView(context: Context) -> PetInlineView { PetInlineView() }
+    func updateUIView(_ uiView: PetInlineView, context: Context) { uiView.setNeedsLayout() }
+}
+private final class PetInlineView: UIView {
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let video = DesktopPetPiP.shared.layer
+        if video.superlayer !== layer { layer.addSublayer(video) }
+        video.frame = bounds
     }
 }

@@ -441,6 +441,8 @@ final class AppState: ObservableObject {
         let set = Set(ids)
         conversations.removeAll { set.contains($0.id) }
         ids.forEach { CodeSessionStore.shared.drop(id: $0) }
+        ids.forEach { GroupSessionStore.shared.drop($0) }
+        ids.forEach { ReviewStore.shared.drop($0) }
         if conversations.isEmpty {
             var c = Conversation()
             c.title = "新对话"
@@ -462,6 +464,8 @@ final class AppState: ObservableObject {
         guard !isRunningContext else { return }
         conversations.removeAll { $0.id == id }
         CodeSessionStore.shared.drop(id: id)
+        GroupSessionStore.shared.drop(id)
+        ReviewStore.shared.drop(id)
         if conversations.isEmpty {
             var c = Conversation()
             c.title = "新对话"
