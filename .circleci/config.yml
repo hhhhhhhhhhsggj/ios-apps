@@ -1,0 +1,31 @@
+version: 2.1
+jobs:
+  studio-ipa:
+    macos:
+      xcode: "27.2"
+    resource_class: m4pro.medium
+    steps:
+      - checkout
+      - run:
+          name: Build Lumo Studio and check nested code signatures
+          command: bash .circleci/build-studio.sh
+          no_output_timeout: 20m
+      - store_artifacts:
+          path: out/Lumo-Studio.ipa
+          destination: Lumo-Studio.ipa
+      - store_artifacts:
+          path: out/SHA256SUMS.txt
+          destination: SHA256SUMS.txt
+workflows:
+  studio-manual:
+    jobs:
+      - approve-studio:
+          type: approval
+          filters:
+            branches:
+              only: feature/private-dev-16
+      - studio-ipa:
+          requires: [approve-studio]
+          filters:
+            branches:
+              only: feature/private-dev-16
