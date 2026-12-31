@@ -9,7 +9,50 @@ permissions:
   actions: read
 
 jobs:
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare iSH and Alpine userland
+        run: |
+          set -eu
+          cd MinisKit
+          bash ISHBuild/prepare-kernel.sh prepare
+          bash ISHBuild/prepare-rootfs.sh --packer=python
+          cp .ishbuild/ish/LICENSE.md MinisKit/Resources/Alpine/iSH-License.md
+          cp .ishbuild/ish/LICENSE.IOS MinisKit/Resources/Alpine/iSH-iOS.txt
+
+      - name: Build built-in GuestKit root image
+        run: |
+          set -eu
+          cd MinisKit
+          ROOTFS="$PWD/.ishbuild/work/alpine-rootfs/plain"
+          DEST="$PWD/MinisKit/Resources/GuestKit/root"
+          E2FS=/usr/sbin
+          test -d "$ROOTFS"
+          mkdir -p "$DEST"
+          truncate -s 256M "$DEST/root.ext4"
+          "$E2FS/mke2fs" -q -F -t ext4 -b 4096 -I 256 -m 1 -L guestkit \
+            -E lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0 \
+            -d "$ROOTFS" "$DEST/root.ext4" 256M
+          printf '{"version":2,"disk":"root.ext4"}\n' > "$DEST/swipterm.json"
+          printf 'alpine=3.21.3\nkernel=swipterm-native\n' > "$DEST/.revision"
+          "$E2FS/e2fsck" -fn "$DEST/root.ext4" >/tmp/e2fsck.log 2>&1 || { cat /tmp/e2fsck.log; exit 1; }
+          "$E2FS/dumpe2fs" -h "$DEST/root.ext4" 2>/dev/null | grep -E 'Block size: *4096|Inode size: *256'
+          ls -lh "$DEST"
+          tar -C MinisKit/Resources -czf ../linux-roots.tgz Alpine GuestKit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-roots
+          path: linux-roots.tgz
+          retention-days: 1
+          if-no-files-found: error
+
   guestkit:
+    needs: images
     # Explicit opt-in. Never run on push or PR.
     # Cross-compile for arm64 iPhone on a standard public Intel runner.
     runs-on: macos-26-intel
@@ -34,9 +77,29 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install xcodegen meson ninja llvm lld e2fsprogs zstd
-          python3 --version
-          go version || brew install go
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip' | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          chmod +x xcodegen/bin/xcodegen
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          python3 -m venv tools
+          tools/bin/pip install --disable-pip-version-check meson==1.12.1
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          command -v ninja
+          command -v zstd
+          # These are host-side ELF tools; iPhone code is still built with Apple Clang.
+          LLVM="$(brew --prefix llvm@20)/bin"
+          test -x "$LLVM/clang"
+          mkdir -p vdso
+          ln -s "$LLVM/clang" vdso/clang
+          LLD="$(rustc --print sysroot)/lib/rustlib/x86_64-apple-darwin/bin/rust-lld"
+          test -x "$LLD"
+          ln -s "$LLD" vdso/ld.lld
+          echo "VDSO_CLANG=$RUNNER_TEMP/vdso/clang" >> "$GITHUB_ENV"
+          vdso/clang --version
+          vdso/ld.lld --version
 
       - name: Verify on-device Swift frontend, linker and SDK file index
         run: |
@@ -45,33 +108,11 @@ jobs:
           python3 DeviceBuild/prepare.py
           sh Tests/Studio/check.sh
 
-      - name: Prepare iSH and Alpine userland
-        run: |
-          set -eu
-          cd MinisKit
-          bash ISHBuild/prepare-kernel.sh prepare
-          bash ISHBuild/prepare-rootfs.sh --packer=python
-          cp .ishbuild/ish/LICENSE.md MinisKit/Resources/Alpine/iSH-License.md
-          cp .ishbuild/ish/LICENSE.IOS MinisKit/Resources/Alpine/iSH-iOS.txt
-
-      - name: Build built-in GuestKit root image
-        run: |
-          set -eu
-          cd MinisKit
-          ROOTFS="$PWD/.ishbuild/work/alpine-rootfs/plain"
-          DEST="$PWD/MinisKit/Resources/GuestKit/root"
-          E2FS="$(brew --prefix e2fsprogs)/sbin"
-          test -d "$ROOTFS"
-          mkdir -p "$DEST"
-          mkfile -n 256m "$DEST/root.ext4"
-          "$E2FS/mke2fs" -q -F -t ext4 -b 4096 -I 256 -m 1 -L guestkit \
-            -E lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0 \
-            -d "$ROOTFS" "$DEST/root.ext4" 256M
-          printf '{"version":2,"disk":"root.ext4"}\n' > "$DEST/swipterm.json"
-          printf 'alpine=3.21.3\nkernel=swipterm-native\n' > "$DEST/.revision"
-          "$E2FS/e2fsck" -fn "$DEST/root.ext4" >/tmp/e2fsck.log 2>&1 || { cat /tmp/e2fsck.log; exit 1; }
-          "$E2FS/dumpe2fs" -h "$DEST/root.ext4" 2>/dev/null | grep -E 'Block size: *4096|Inode size: *256'
-          ls -lh "$DEST"
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-roots
+      - name: Restore verified guest images
+        run: tar -C MinisKit/MinisKit/Resources -xzf linux-roots.tgz
 
       - name: Audit pinned Swipterm API
         run: |
@@ -97,7 +138,7 @@ jobs:
         run: |
           set -eu
           cd MinisKit
-          bash ISHBuild/prepare-kernel.sh --profile iphoneos all --jobs 6
+          bash ISHBuild/prepare-kernel.sh --profile iphoneos all --jobs 4
 
       - name: Generate GuestKit project and resolve SwiftPM
         run: |
@@ -111,7 +152,7 @@ jobs:
         run: |
           set -o pipefail
           cd MinisKit
-          xcodebuild -project MinisKit.xcodeproj -scheme MinisKit -sdk iphoneos -configuration Release \
+          xcodebuild -jobs 4 -project MinisKit.xcodeproj -scheme MinisKit -sdk iphoneos -configuration Release \
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY='' CODE_SIGN_ENTITLEMENTS='' build 2>&1 | tee "$RUNNER_TEMP/xcodebuild-guest.log"
 
