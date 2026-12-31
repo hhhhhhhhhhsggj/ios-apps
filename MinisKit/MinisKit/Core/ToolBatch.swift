@@ -103,7 +103,7 @@ enum ToolBatch {
             return ToolFailure.decorate(err, kind: .arguments, tool: call.name, retries: 0, retrySafe: safe)
         }
 
-        let interactive = ["linux_exec", "guestkit_exec", "ask_user", "install_app", "subagent_wait", "spawn_subagent", "python_exec", "script_run"]
+        let interactive = ["linux_exec", "guestkit_exec", "ios_project", "ask_user", "install_app", "subagent_wait", "spawn_subagent", "python_exec", "script_run"]
         var retries = 0
         var out = ""
         while true {
@@ -135,10 +135,17 @@ enum ToolBatch {
         return ToolFailure.decorate(out, kind: kind, tool: call.name, retries: retries, retrySafe: safe)
     }
 
-    /// 不删本地消息。只压缩发给模型的旧长结果，最新一批保留原文。
+    /// 保留本地回执。最新一轮超长的 Linux 日志只给模型首尾；保留退出码和尾部诊断。
     static func context(_ messages: [ChatMessage]) -> [ChatMessage] {
-        guard let last = messages.lastIndex(where: { !$0.toolCalls.isEmpty }), last > 0 else { return messages }
+        guard let last = messages.lastIndex(where: { !$0.toolCalls.isEmpty }) else { return messages }
         var output = messages
+        for i in last..<messages.count where messages[i].role == .tool {
+            let m = messages[i]
+            guard m.toolName == "linux_exec" || m.toolName == "guestkit_exec", m.text.utf8.count > 24_000 else { continue }
+            let start = String(decoding:m.text.utf8.prefix(8192),as:UTF8.self)
+            let end = String(decoding:m.text.utf8.suffix(12288),as:UTF8.self)
+            output[i].text = start + "\n…[Linux 回执共 \(m.text.utf8.count) 字节，发给模型时略去中段。优先按行读取已有日志；不能重放写操作。]…\n" + end
+        }
         for i in 0..<last where messages[i].role == .tool {
             let text = messages[i].text
             guard text.utf8.count > 24000 else { continue }

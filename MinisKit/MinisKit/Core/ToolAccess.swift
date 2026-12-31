@@ -10,6 +10,7 @@ enum ToolAccess {
     static let mutations: Set<String> = ["fs_write", "fs_edit", "fs_mkdir", "fs_move", "fs_copy", "fs_delete", "download_file"]
     static func minimum(_ name: String, _ args: [String: Any] = [:]) -> Int {
         if name == "linux_exec" || name == "guestkit_exec" || name == "install_app" || name == "script_run" { return 2 }
+        if name == "ios_project" { return 2 }
         if mutations.contains(name) {
             let paths = ["path", "from", "to"].compactMap { args[$0] as? String }.map { ToolPath($0) }
             if paths.contains(where: { $0.area == "scripts" }) { return 2 }
@@ -22,7 +23,7 @@ enum ToolAccess {
         if name == "clipboard" { return args["action"] as? String == "write" ? 1 : 0 }
         if name == "http_request" { return ["GET", "HEAD"].contains((args["method"] as? String ?? "GET").uppercased()) ? 0 : 1 }
         switch name {
-        case "github_search", "github_file", "github_project", "dsh_web_list", "dsh_web_status", "fs_list", "fs_read", "fs_search", "fs_tree", "fs_stat", "fs_read_many", "url_inspect", "text_find_replace", "tool_list", "browser_text", "device_info", "web_search", "web_read", "web_to_markdown", "weather", "location", "ocr", "image_info", "csv_preview", "subagent_list", "subagent_wait", "plugin_list", "skill_read", "skill_list", "memory_get", "memo_find", "todo_list", "calendar_list", "reminder_list", "deepseek_balance", "date_calc", "currency", "password_gen", "unit_convert", "split_bill", "text_stats", "json_tool", "hash_text", "base64_tool", "regex_find", "diff_text", "timestamp_tool", "random_pick", "text_transform", "ask_user": return 0
+        case "linux_status", "github_search", "github_file", "github_project", "dsh_web_list", "dsh_web_status", "fs_list", "fs_read", "fs_search", "fs_tree", "fs_stat", "fs_read_many", "url_inspect", "text_find_replace", "tool_list", "browser_text", "device_info", "web_search", "web_read", "web_to_markdown", "weather", "location", "ocr", "image_info", "csv_preview", "subagent_list", "subagent_wait", "plugin_list", "skill_read", "skill_list", "memory_get", "memo_find", "todo_list", "calendar_list", "reminder_list", "deepseek_balance", "date_calc", "currency", "password_gen", "unit_convert", "split_bill", "text_stats", "json_tool", "hash_text", "base64_tool", "regex_find", "diff_text", "timestamp_tool", "random_pick", "text_transform", "ask_user": return 0
         default: return 1 // 插件和新工具默认不可在只读模式下执行
         }
     }

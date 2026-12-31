@@ -7,7 +7,7 @@ struct ModelParamsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var effort = ReasoningEffortCatalog.defaultWord
-    /// 候选来自 Core/ReasoningEffort.swift 的统一目录（内置七档 + 服务商自定义词）
+    /// 候选来自 Core/ReasoningEffort.swift 的统一目录（内置八档 + 服务商自定义词）
     @State private var effortOptions: [ReasoningEffortOption] = ReasoningEffortCatalog.options()
     @State private var temp = ""
     @State private var topP = ""
@@ -29,12 +29,18 @@ struct ModelParamsSheet: View {
 
                     ImageInputSection(provider: p, apiKey: st.apiKey(for: p)).id(LLMService.visionKey(p) + p.baseURL)
                     Section {
-                        Picker("思考强度", selection: $effort) {
-                            ForEach(effortOptions) { option in
-                                Text(option.title).tag(option.id)
+                        if p.kind == .openAI {
+                            Picker("思考强度", selection: $effort) {
+                                ForEach(effortOptions) { option in
+                                    Text(option.title).tag(option.id)
+                                }
                             }
+                            EffortProbeButton(provider:p,apiKey:st.apiKey(for:p),selection:$effort)
+                        } else if p.kind == .anthropic || p.kind == .gemini {
+                            numField("思考预算", $budget, "≥1024")
+                        } else {
+                            Text("本地 GGUF 不发送思考强度字段。")
                         }
-                        numField("思考预算", $budget, "≥1024")
                     } header: {
                         Text("推理")
                     } footer: {
@@ -67,6 +73,11 @@ struct ModelParamsSheet: View {
                 }
             }
             .onAppear(perform: load)
+            .onChange(of:effort) { _, word in
+                if !effortOptions.contains(where: { $0.id == word }) {
+                    effortOptions.append(ReasoningEffortCatalog.option(for:word,source:.probed))
+                }
+            }
         }
     }
 
@@ -111,7 +122,7 @@ struct ModelParamsSheet: View {
     }
 
     private func save() {
-        guard var p = provider else { dismiss(); return }
+        guard let current = provider, var p = st.providers.first(where:{ $0.id == current.id }) else { dismiss(); return }
         p.reasoningEffort = ReasoningEffortCatalog.wireValue(effort)
         p.temperature = Double(temp)
         p.topP = Double(topP)

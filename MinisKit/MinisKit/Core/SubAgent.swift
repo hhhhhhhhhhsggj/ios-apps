@@ -92,7 +92,7 @@ extension SubTask {
         var t = SubTask(title: title, prompt: prompt)
         t.allowedTools = requested
         t.maxRounds = maxRounds
-        if let r = reasoning, !r.isEmpty { t.reasoningEffort = r }
+        if let r = ReasoningEffortCatalog.sanitizeWord(reasoning) { t.reasoningEffort = r }
         if let b = thinkingBudget, b > 0 { t.thinkingBudget = b }
         if useTemplate {
             let preview = requested.isEmpty
@@ -287,7 +287,7 @@ final class SubAgentPool: ObservableObject {
 
         // 子 agent 的思考方式独立于主对话
         var sp = p
-        if let re = task.reasoningEffort { sp.reasoningEffort = re }
+        if let re = task.reasoningEffort, sp.kind == .openAI { sp.reasoningEffort = ReasoningEffortCatalog.wireValue(re) }
         if let tb = task.thinkingBudget { sp.thinkingBudget = tb }
 
         // 最小授权：请求 ∩ 用户当前权限 ∩ 非禁用。执行前重算一次，权限变化立刻生效
@@ -528,7 +528,7 @@ extension ToolRunner {
             "tools": ["type": "string", "description": "逗号分隔申请的工具名，留空 = 最小只读白名单"],
             "max_rounds": ["type": "integer", "description": "最大循环轮数，默认 6"],
             "reasoning": ["type": "string",
-                          "description": "子 agent 的思考强度：none/low/medium/high，留空沿用当前模型设置。简单任务用 low 更快更省"],
+                          "description": "子 agent 的思考强度：default/none/minimal/low/medium/high/xhigh/ultra。留空沿用，扩展档位只在当前模型已探测接受时选用"],
             "thinking_budget": ["type": "integer",
                                 "description": "子 agent 的思考预算 tokens（Claude/Gemini 用），留空沿用"]
         ],

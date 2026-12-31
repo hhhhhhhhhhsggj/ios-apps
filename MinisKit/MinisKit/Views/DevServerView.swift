@@ -43,6 +43,11 @@ struct DevServerView: View {
 
     var body: some View {
         List {
+            Section {
+                NavigationLink { MCPServerView() } label: {
+                    Label("外部 Agent · MCP 服务", systemImage:"point.3.connected.trianglepath.dotted")
+                }
+            }
             statusSection
             configSection
             if model.snapshot.isRunning {

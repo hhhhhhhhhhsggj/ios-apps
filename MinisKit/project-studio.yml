@@ -1,0 +1,31 @@
+# Local, opt-in developer target. Do not publish an IPA without reviewing DeviceBuild/README.md.
+include:
+  - project-guest.yml
+targets:
+  MinisKit:
+    sources:
+      - path: DeviceBuild/Sources
+      - path: DeviceBuild/Notices
+        type: folder
+        buildPhase: resources
+      - path: DeviceBuild/iphoneos-27.2.json
+        buildPhase: resources
+    dependencies:
+      - framework: DeviceBuild/.local/ToolchainKit.xcframework
+        embed: false
+      - sdk: libcompression.tbd
+      - sdk: libxml2.tbd
+    settings:
+      base:
+        SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/DeviceBuild/.local/headers"'
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG LUMO_GUESTKIT LUMO_DEVICE_BUILD"
+        Release:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) LUMO_GUESTKIT LUMO_DEVICE_BUILD"
+    postCompileScripts:
+      - name: Install Studio compiler resources
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          sh "$SRCROOT/DeviceBuild/resources.sh"

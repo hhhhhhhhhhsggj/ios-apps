@@ -1,0 +1,152 @@
+name: Lumo Studio (manual, Xcode 27.2)
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  guestkit:
+    # Explicit opt-in. Never run on push or PR.
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Checkout latest source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select Xcode 27.2 (27B52)
+        run: |
+          set -eu
+          XCODE=/Applications/Xcode_27.2.app
+          test -d "$XCODE"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build tools
+        run: |
+          brew install xcodegen meson ninja llvm lld e2fsprogs zstd
+          python3 --version
+          go version || brew install go
+
+      - name: Verify on-device Swift frontend, linker and SDK file index
+        run: |
+          set -eu
+          cd MinisKit
+          python3 DeviceBuild/prepare.py
+          sh Tests/Studio/check.sh
+
+      - name: Prepare iSH and Alpine userland
+        run: |
+          set -eu
+          cd MinisKit
+          bash ISHBuild/prepare-kernel.sh prepare
+          bash ISHBuild/prepare-rootfs.sh --packer=python
+          cp .ishbuild/ish/LICENSE.md MinisKit/Resources/Alpine/iSH-License.md
+          cp .ishbuild/ish/LICENSE.IOS MinisKit/Resources/Alpine/iSH-iOS.txt
+
+      - name: Build built-in GuestKit root image
+        run: |
+          set -eu
+          cd MinisKit
+          ROOTFS="$PWD/.ishbuild/work/alpine-rootfs/plain"
+          DEST="$PWD/MinisKit/Resources/GuestKit/root"
+          E2FS="$(brew --prefix e2fsprogs)/sbin"
+          test -d "$ROOTFS"
+          mkdir -p "$DEST"
+          mkfile -n 256m "$DEST/root.ext4"
+          "$E2FS/mke2fs" -q -F -t ext4 -b 4096 -I 256 -m 1 -L guestkit \
+            -E lazy_itable_init=0,lazy_journal_init=0,nodiscard,root_owner=0:0 \
+            -d "$ROOTFS" "$DEST/root.ext4" 256M
+          printf '{"version":2,"disk":"root.ext4"}\n' > "$DEST/swipterm.json"
+          printf 'alpine=3.21.3\nkernel=swipterm-native\n' > "$DEST/.revision"
+          "$E2FS/e2fsck" -fn "$DEST/root.ext4" >/tmp/e2fsck.log 2>&1 || { cat /tmp/e2fsck.log; exit 1; }
+          "$E2FS/dumpe2fs" -h "$DEST/root.ext4" 2>/dev/null | grep -E 'Block size: *4096|Inode size: *256'
+          ls -lh "$DEST"
+
+      - name: Audit pinned Swipterm API
+        run: |
+          set -eu
+          cd MinisKit
+          curl -fsSL --retry 3 --max-time 300 -o /tmp/swipterm.tar.gz \
+            https://codeload.github.com/swipt-automation/SwiptermKit/tar.gz/refs/tags/0.2.2026122101
+          mkdir -p /tmp/swipterm && tar xzf /tmp/swipterm.tar.gz -C /tmp/swipterm --strip-components=1
+          python3 Tests/GuestKit/audit.py --ref /tmp/swipterm --offline
+
+      - name: Prepare frameworks and assets
+        run: |
+          set -eu
+          cd MinisKit
+          bash LLMBuild/prepare-llama.sh
+          bash LLMBuild/prepare-llama.sh --check
+          mkdir -p MinisKit/Resources/fonts MinisKit/Resources/NodeMobile
+          curl -fsSL --retry 3 --max-time 300 -o MinisKit/Resources/fonts/SourceHanSansSC-Regular.otf \
+            https://cdn.jsdelivr.net/gh/adobe-fonts/source-han-sans@release/OTF/SimplifiedChinese/SourceHanSansSC-Regular.otf
+          curl -fsSL --retry 3 --max-time 400 -o /tmp/nodemobile.zip \
+            https://github.com/nodejs-mobile/nodejs-mobile/releases/download/v18.20.4/nodejs-mobile-v18.20.4-ios.zip
+          mkdir -p /tmp/nodemobile && unzip -q /tmp/nodemobile.zip -d /tmp/nodemobile
+          cp -R /tmp/nodemobile/NodeMobile.xcframework MinisKit/Resources/NodeMobile/
+
+      - name: Build iSH guest support
+        run: |
+          set -eu
+          cd MinisKit
+          bash ISHBuild/prepare-kernel.sh --profile iphoneos all --jobs 6
+
+      - name: Generate GuestKit project and resolve SwiftPM
+        run: |
+          set -eu
+          cd MinisKit
+          rm -rf MinisKit.xcodeproj
+          xcodegen generate --spec project-studio.yml
+          xcodebuild -resolvePackageDependencies -project MinisKit.xcodeproj -scheme MinisKit -sdk iphoneos
+
+      - name: Build actual GuestKit Linux engine
+        run: |
+          set -o pipefail
+          cd MinisKit
+          xcodebuild -project MinisKit.xcodeproj -scheme MinisKit -sdk iphoneos -configuration Release \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' CODE_SIGN_ENTITLEMENTS='' build 2>&1 | tee "$RUNNER_TEMP/xcodebuild-guest.log"
+
+      - name: Package and verify Studio IPA
+        run: |
+          set -eu
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -1)
+          test -n "$APP"
+          BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          nm -g "$BIN" > "$RUNNER_TEMP/symbols.txt"
+          grep -q '_swipterm_boot' "$RUNNER_TEMP/symbols.txt"
+          strings "$BIN" > "$RUNNER_TEMP/names.txt"
+          grep -q SwiptermKernel "$RUNNER_TEMP/names.txt"
+          test -f "$APP/GuestKit/root/swipterm.json"
+          test -f "$APP/GuestKit/root/root.ext4"
+          test -s "$APP/StudioResourceDir/runtime.deflate"
+          test -s "$APP/StudioResourceDir/clang/include/stddef.h"
+          test -s "$APP/iphoneos-27.2.json"
+          test -s "$APP/Notices/Appwright-LICENSE.txt"
+          test ! -e "$APP/SDK/iphoneos"
+          test -f "$APP/pets/lilac.png"
+          for pet in azure lilac maple mist cobalt noir frost; do test -s "$APP/pets/$pet.png"; done
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          python3 MinisKit/DeviceBuild/sign_bundle.py out/Payload/MinisKit.app
+          codesign --verify --deep --strict --verbose=2 out/Payload/MinisKit.app
+          cd out && zip -qry Lumo-Studio.ipa Payload
+          shasum -a 256 Lumo-Studio.ipa
+
+      - name: Upload only Studio IPA to the manually selected workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lumo-Studio
+          path: |
+            out/Lumo-Studio.ipa
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Blackpaw Studio. Appwright, host/EditRunKit/Sources/EditRunKit/SDK/Index/SDKCatalog.swift
+// Lumo adaptation 2026-12-31: AW namespace; local checksum, bundle and CRC adapters. See DeviceBuild/Notices.
+import Foundation
+
+/// The SDK each toolchain build expects, and the sha256 of its index.
+public enum AWSDKCatalog {
+    public struct Pin: Equatable, Sendable {
+        public let sdkName: String
+        public let sdkVersion: String
+        public let indexSHA256: String
+        /// Bundled resource name (without ".json").
+        public let resourceName: String
+
+        public init(sdkName: String, sdkVersion: String, indexSHA256: String, resourceName: String) {
+            self.sdkName = sdkName; self.sdkVersion = sdkVersion; self.indexSHA256 = indexSHA256; self.resourceName = resourceName
+        }
+    }
+
+    /// The device SDKs this toolchain can read, newest first. One literal per version; the index
+    /// automation adds entries (scripts/sdk-index/pins.py add), so keep each in this exact shape.
+    public static let iphoneos: [Pin] = [
+        Pin(sdkName: "iphoneos", sdkVersion: "27.3",
+            indexSHA256: "11e16481cca783c8f4aee114dc3d6cd9714cc0bf6f3b5f6f0b356e5a868ce8d3",
+            resourceName: "iphoneos-27.3"),
+        Pin(sdkName: "iphoneos", sdkVersion: "27.2",
+            indexSHA256: "b59938632a31dd720f5e37b6eac6d8ebb7f46bb93c9f677e45baff52ba51b40d",
+            resourceName: "iphoneos-27.2"),
+    ]
+
+    /// The Swift Testing component and the one SDK version it belongs to; projects on any other SDK can't run tests.
+    /// The index automation rewrites its literals (scripts/sdk-index/pins.py update testing), so keep this exact shape.
+    /// `testing` when it belongs to `pin`'s SDK version, else nil.
+    public static func testing(for pin: Pin, in testing: Pin? = Self.testing) -> Pin? {
+        testing.flatMap { $0.sdkName == pin.sdkName && $0.sdkVersion == pin.sdkVersion ? $0 : nil }
+    }
+
+    public static let testing = Pin(sdkName: "iphoneos", sdkVersion: "27.3", indexSHA256: "2138f354e77dc324b01397188652eb8c144033996c6670097ed1bc58909a695a", resourceName: "iphoneos-27.3-testing")
+
+    /// A set of pins. Constructed once by the app and injected, so DEBUG builds and tests can add entries.
+    public struct Catalog: Sendable, Equatable {
+        public let pins: [Pin]
+
+        public init(pins: [Pin]) { self.pins = pins }
+
+        public static let bundled = Catalog(pins: AWSDKCatalog.iphoneos)
+
+        /// The pins of one SDK, newest version first.
+        public func pins(sdkName: String) -> [Pin] {
+            pins.filter { $0.sdkName == sdkName }
+                .sorted { $0.sdkVersion.compare($1.sdkVersion, options: .numeric) == .orderedDescending }
+        }
+
+        public func pin(sdkName: String, version: String) -> Pin? {
+            pins.first { $0.sdkName == sdkName && $0.sdkVersion == version }
+        }
+
+        public func newest(sdkName: String) -> Pin? { pins(sdkName: sdkName).first }
+    }
+
+    /// Lookups in the bundled catalog.
+    public static func pin(sdkName: String, version: String) -> Pin? { Catalog.bundled.pin(sdkName: sdkName, version: version) }
+    public static func newest(sdkName: String) -> Pin? { Catalog.bundled.newest(sdkName: sdkName) }
+
+    /// Where a published copy of the index lives. Nil until public hosting is decided; the
+    /// bundled copy is enough to ship.
+    public static let remoteIndexURL: URL? = nil
+}

@@ -19,6 +19,10 @@ import UIKit
             NavigationLink { MinisExchangeView() } label: { runtimeRow("Minis 文件交换", "arrow.left.arrow.right", "手动同步") }
             Divider().padding(.leading,44)
             NavigationLink { GuestKitTerminal() } label: { runtimeRow("虚拟机终端", "terminal", "实验功能") }
+            #if LUMO_DEVICE_BUILD
+            Divider().padding(.leading,44)
+            NavigationLink { StudioView() } label: { runtimeRow("本机打包台", "shippingbox", "Swift → IPA") }
+            #endif
         }.padding(.horizontal,14).background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:14))
         .sheet(isPresented:$market) { LocalModelHub() }
     }

@@ -27,7 +27,11 @@ struct MinisKitApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                     GuestKitSession.shared.reclaimMemoryForPressure()
                 }
+                .onReceive(MCPServer.shared.$pending) { item in
+                    MCPApprovalPanel.shared.update(item)
+                }
                 .onChange(of: phase, initial: true) { _, p in
+                    MCPApprovalPanel.shared.update(p == .active ? MCPServer.shared.pending : nil)
                     let vm = GuestKitSession.shared
                     if p == .active {
                         vm.setPaused(false)

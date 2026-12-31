@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.7.1</string>
+    <string>1.8.0</string>
     <key>CFBundleVersion</key>
-    <string>15</string>
+    <string>16</string>
     <key>CFBundleSupportedPlatforms</key>
     <array>
         <string>iPhoneOS</string>
@@ -75,7 +75,7 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>语音转文字</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>用于你主动启动的局域网开发服务、AltServer，以及手动开启的局域网本地模型 API。局域网模型服务默认关闭，开启后使用一次性令牌和明文 HTTP，请只在可信 Wi‑Fi 使用。</string>
+    <string>用于你主动启动的局域网开发服务、AltServer，以及手动开启的局域网本地模型 API 和 MCP 外部工具服务。后两项默认关闭，开启后使用一次性令牌和明文 HTTP，请只在可信 Wi‑Fi 使用。</string>
 
     <key>NSBonjourServices</key>
     <array>

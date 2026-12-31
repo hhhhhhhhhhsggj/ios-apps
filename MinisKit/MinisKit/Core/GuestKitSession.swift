@@ -1165,6 +1165,356 @@ final class GuestKitVT {
     }
 }
 
+// MARK: - 一次性命令：输出缓冲 / 退出码扫描 / 脚本构造（纯 Swift，两种构建都编译）
+
+/// `Tests/GuestKit/CommandCheck.swift` 单独覆盖这里的全部逻辑；不依赖 SwiptermKit / UIKit。
+
+/// 命令工作目录的校验与 shell 引用。
+///
+/// 只接受绝对路径：既避免 `cd` 把 `-foo` 这样的名字当成选项，也避免 AI 传 `~` 或相对路径时
+/// 落到意料之外的目录（例如登录 shell 的默认目录）。目录本身原样交给
+/// `runtime.login(user:on:workingDirectory:command:environment:)`；脚本里只用单引号引用，
+/// **绝不拼进用户命令字符串**，所以目录名里有空格、引号、`$`、`;` 都不会改变执行语义。
+enum GuestKitCommandDirectory {
+    static let fallback = "/root"
+    static let maxBytes = 1024
+
+    enum Resolution: Equatable {
+        case ok(String)
+        case invalid(String)
+    }
+
+    /// 规范化：去首尾空白、折叠重复斜杠、去掉 `.` 组件、去掉末尾斜杠；空字符串回到 `/root`。
+    static func resolve(_ raw: String) -> Resolution {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .ok(fallback) }
+        let bytes = Array(trimmed.utf8)
+        if bytes.count > maxBytes {
+            return .invalid("工作目录过长（\(bytes.count) 字节，上限 \(maxBytes) 字节）")
+        }
+        if bytes.contains(0) { return .invalid("工作目录含 NUL 字符，无法使用") }
+        for value in bytes where value < 0x20 || value == 0x7F {
+            return .invalid("工作目录含控制字符（换行、制表符等），无法使用")
+        }
+        guard bytes.first == UInt8(ascii: "/") else {
+            return .invalid("工作目录必须是绝对路径（以 / 开头，不支持 ~ 或相对路径）：\(trimmed)")
+        }
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        if components.contains("..") {
+            return .invalid("工作目录不能含 .. 组件：\(trimmed)")
+        }
+        let cleaned = components.filter { $0 != "." }
+        if cleaned.isEmpty { return .ok("/") }
+        return .ok("/" + cleaned.joined(separator: "/"))
+    }
+
+    /// POSIX 单引号引用：`'` 写成 `'\''`；其余字符（含 `$`、反斜杠、空格、通配符、`;`）在单引号里都是字面量。
+    static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+/// 交给 `runtime.login(user:on:workingDirectory:command:environment:)` 的一次性脚本。
+///
+/// 结构（与旧实现一致，只在最前面多了工作目录守卫）：
+/// ```
+/// set +e; cd '<dir>' 2>/dev/null || { printf '\n%sDIRFAIL\n' '<marker>'; exit 126; }; (
+/// <用户命令>
+/// ); __lumo_rc=$?; printf '\n%s%s\n' '<marker>' "$__lumo_rc"
+/// ```
+/// · 用户命令放在子 shell 里：它自己 `exit` 只结束子 shell，退出码照样能被打印出来。
+/// · `set +e` 保证命令失败不会让脚本提前结束。
+/// · 工作目录进不去时打印 `<marker>DIRFAIL`，由调用方翻译成统一的 `error:` 提示。
+enum GuestKitCommandScript {
+    static let directoryFailureToken = "DIRFAIL"
+    static let directoryFailureExitCode = 126
+
+    static func build(command: String, workingDirectory: String, marker: String) -> String {
+        let quotedDirectory = GuestKitCommandDirectory.shellQuote(workingDirectory)
+        let quotedMarker = GuestKitCommandDirectory.shellQuote(marker)
+        let directoryGuard = "printf '\\n%s\(directoryFailureToken)\\n' \(quotedMarker)"
+        return "set +e; cd \(quotedDirectory) 2>/dev/null || { \(directoryGuard); exit \(directoryFailureExitCode); }; (\n\(command)\n); __lumo_rc=$?; printf '\\n%s%s\\n' \(quotedMarker) \"$__lumo_rc\""
+    }
+}
+
+/// 一次性命令的输出缓冲：上限固定（开头 32 KiB + 结尾 64 KiB 环形缓冲）。
+///
+/// 旧实现的字节循环每收到一块就 `output.append`，超过 128 KiB 时再 `Data(suffix: 64 KiB)` 重新分配拷贝一次，
+/// 每次换行还要把窗口转成 `String`；而且它要求整块输出**刚好以 marker + 退出码结尾**（后面再有任何输出，
+/// `Int(...)` 就解析失败 → 读不到退出码）。这里：
+/// · 追加是纯 memcpy：开头只收满 32 KiB，其余进 64 KiB 环形缓冲，满了覆盖写入，不再搬移整块、不再反复分配；
+/// · 总字节数单独记账，`omittedBytes` 直接用减法，截断提示不需要重新扫描输出。
+struct GuestKitCommandOutputBuffer {
+    static let defaultHeadLimit = 32 * 1024
+    static let defaultTailCapacity = 64 * 1024
+
+    let headLimit: Int
+    let tailCapacity: Int
+    private(set) var totalBytes = 0
+    private(set) var head = Data()
+    private var ring: [UInt8] = []
+    private var ringStart = 0
+    private var ringCount = 0
+
+    init(headLimit: Int = GuestKitCommandOutputBuffer.defaultHeadLimit,
+         tailCapacity: Int = GuestKitCommandOutputBuffer.defaultTailCapacity) {
+        self.headLimit = max(0, headLimit)
+        self.tailCapacity = max(0, tailCapacity)
+    }
+
+    /// 保留上限（字节）。
+    var limit: Int { headLimit + tailCapacity }
+    /// 实际保留的字节数。
+    var keptBytes: Int { head.count + ringCount }
+    /// 被省略的中间字节数（> 0 表示真的截断了）。
+    var omittedBytes: Int { max(0, totalBytes - keptBytes) }
+    var isTruncated: Bool { totalBytes > keptBytes }
+
+    /// 结尾缓冲的快照（最多 `tailCapacity` 字节，按时间顺序）。
+    var tail: Data {
+        guard ringCount > 0, ring.count == tailCapacity, tailCapacity > 0 else { return Data() }
+        var data = Data()
+        data.reserveCapacity(ringCount)
+        let firstPart = min(ringCount, tailCapacity - ringStart)
+        data.append(contentsOf: ring[ringStart..<(ringStart + firstPart)])
+        if ringCount > firstPart {
+            data.append(contentsOf: ring[0..<(ringCount - firstPart)])
+        }
+        return data
+    }
+
+    mutating func append(_ chunk: Data) {
+        let count = chunk.count
+        guard count > 0 else { return }
+        totalBytes += count
+        chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            var offset = 0
+            if head.count < headLimit {
+                let take = min(headLimit - head.count, count)
+                head.append(base, count: take)
+                offset = take
+            }
+            if tailCapacity > 0, count > offset {
+                appendTail(base.advanced(by: offset), count: count - offset)
+            }
+        }
+    }
+
+    private mutating func appendTail(_ pointer: UnsafePointer<UInt8>, count: Int) {
+        guard tailCapacity > 0, count > 0 else { return }
+        if ring.count != tailCapacity {
+            ring = [UInt8](repeating: 0, count: tailCapacity)
+            ringStart = 0
+            ringCount = 0
+        }
+        var source = pointer
+        var remaining = count
+        if remaining >= tailCapacity {
+            // 单块就超过结尾上限：只有最后 tailCapacity 字节有意义。
+            source = source.advanced(by: remaining - tailCapacity)
+            remaining = tailCapacity
+            ringStart = 0
+            ringCount = 0
+        }
+        var writeIndex = (ringStart + ringCount) % tailCapacity
+        if ringCount + remaining > tailCapacity {
+            let drop = ringCount + remaining - tailCapacity
+            ringStart = (ringStart + drop) % tailCapacity
+            ringCount -= drop
+            writeIndex = (ringStart + ringCount) % tailCapacity
+        }
+        let firstPart = min(remaining, tailCapacity - writeIndex)
+        ring.withUnsafeMutableBufferPointer { buffer in
+            guard let destination = buffer.baseAddress else { return }
+            if firstPart > 0 {
+                _ = memcpy(destination.advanced(by: writeIndex), source, firstPart)
+            }
+            if remaining > firstPart {
+                _ = memcpy(destination, source.advanced(by: firstPart), remaining - firstPart)
+            }
+        }
+        ringCount += remaining
+    }
+}
+
+/// 退出码标记扫描器。
+///
+/// 只看流末尾最多 `scanLimit` 字节：`<marker><退出码>\n` 只有几十字节，所以**不管前面输出了多少、
+/// 有没有被截断**，退出码都能读到；每块的扫描代价也是常数（与总输出无关）。
+struct GuestKitCommandScanner {
+    struct Hit: Equatable {
+        enum Payload: Equatable {
+            case exitCode(Int)
+            case directoryFailure
+        }
+
+        let payload: Payload
+    }
+
+    static let scanLimit = 2048
+    private let marker: [UInt8]
+    private(set) var scanned = 0
+    private var tail: [UInt8] = []
+
+    init(marker: String) {
+        self.marker = Array(marker.utf8)
+    }
+
+    /// 喂一块新输出；marker 行完整（含行尾）时返回解析结果，否则返回 nil 继续等下一块。
+    mutating func feed(_ chunk: Data) -> Hit? {
+        guard !chunk.isEmpty else { return nil }
+        scanned += chunk.count
+        // Only bytes near this chunk boundary can complete an unfinished marker.
+        // A long-lived tiny-output stream should not rescan the last 2 KiB on every byte.
+        let overlap = min(Self.scanLimit, marker.count + 20)
+        let limit = min(Self.scanLimit, chunk.count + overlap)
+        if chunk.count >= limit {
+            tail = Array(chunk.suffix(limit))
+        } else {
+            chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                tail.append(contentsOf: UnsafeBufferPointer(start: base, count: chunk.count))
+            }
+            if tail.count > limit { tail.removeFirst(tail.count - limit) }
+        }
+        return detect()
+    }
+
+    private func detect() -> Hit? {
+        guard !marker.isEmpty, tail.count >= marker.count + 2 else { return nil }
+        // 没有行尾就不可能已经收到完整的 marker 行，先做一次常数级的快速排除。
+        guard tail.contains(0x0A) || tail.contains(0x0D) else { return nil }
+        var index = tail.count - marker.count - 1
+        while index >= 0 {
+            if (index == 0 || tail[index - 1] == 10 || tail[index - 1] == 13),
+               tail[index] == marker[0], matches(at: index), let hit = payload(at: index + marker.count) {
+                return hit
+            }
+            index -= 1
+        }
+        return nil
+    }
+
+    private func matches(at index: Int) -> Bool {
+        for offset in 0..<marker.count where tail[index + offset] != marker[offset] {
+            return false
+        }
+        return true
+    }
+
+    private func payload(at start: Int) -> Hit? {
+        guard start < tail.count else { return nil }
+        var end = start
+        while end < tail.count, tail[end] != 0x0A, tail[end] != 0x0D, end - start <= 16 { end += 1 }
+        guard end < tail.count, end > start, end - start <= 16 else { return nil }
+        let text = String(decoding: tail[start..<end], as: UTF8.self)
+        if text == GuestKitCommandScript.directoryFailureToken { return Hit(payload: .directoryFailure) }
+        guard text.utf8.allSatisfy({ (48...57).contains($0) }), let code = Int(text), code >= 0, code <= 255 else { return nil }
+        return Hit(payload: .exitCode(code))
+    }
+}
+
+/// 截断 / 拼接输出时的 UTF-8 边界处理：只丢掉不完整的多字节序列边界字节，
+/// 正文里的非法字节仍交给 `String(decoding:as:)` 做 U+FFFD 替换（不会抛错）。
+enum GuestKitUTF8 {
+    private static func isContinuation(_ byte: UInt8) -> Bool { byte & 0xC0 == 0x80 }
+
+    /// 去掉末尾不完整的多字节序列（最多 3 字节）。
+    static func droppingIncompleteTail(_ data: Data) -> Data {
+        let bytes = [UInt8](data)
+        guard !bytes.isEmpty else { return data }
+        var index = bytes.count - 1
+        var continuation = 0
+        while index >= 0, continuation < 3, isContinuation(bytes[index]) {
+            index -= 1
+            continuation += 1
+        }
+        guard index >= 0 else { return Data() }
+        let lead = bytes[index]
+        let expected: Int
+        if lead < 0x80 {
+            expected = 1
+        } else if lead >= 0xC2, lead <= 0xDF {
+            expected = 2
+        } else if lead >= 0xE0, lead <= 0xEF {
+            expected = 3
+        } else if lead >= 0xF0, lead <= 0xF4 {
+            expected = 4
+        } else {
+            return data
+        }
+        if bytes.count - index >= expected { return data }
+        return Data(bytes[0..<index])
+    }
+
+    /// 去掉开头不完整的多字节序列（最多 3 个续字节）：接在别处之后的尾部片段用。
+    static func droppingIncompleteHead(_ data: Data) -> Data {
+        let bytes = [UInt8](data)
+        var index = 0
+        var skipped = 0
+        while index < bytes.count, skipped < 3, isContinuation(bytes[index]) {
+            index += 1
+            skipped += 1
+        }
+        if index == 0 { return data }
+        if index >= bytes.count { return Data() }
+        return Data(bytes[index...])
+    }
+}
+
+/// 把退出码 + 输出整理成给 AI 的文本：
+/// 首行永远是 `exit_code=<n>`；截断时第二行是 `[truncated] …` 提示，正文中间用 `…（中间省略 n 字节）…` 连接；
+/// 行尾统一成 `\n`，避免 `\r\n` 浪费 token。
+enum GuestKitCommandText {
+    static let partialLimit = 2048
+
+    static func normalize(_ text: String) -> String {
+        guard text.utf8.contains(13) || text.utf8.contains(0) else { return text }
+        return text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\0", with: "")
+    }
+
+    static func truncatedNotice(_ output: GuestKitCommandOutputBuffer) -> String {
+        "[truncated] 输出原始 \(output.totalBytes) 字节，超过 \(output.limit) 字节上限：保留开头 \(output.head.count) + 结尾 \(output.tail.count) 字节，省略 \(output.omittedBytes) 字节；需要完整输出请重定向到文件后分段读取。"
+    }
+
+    static func render(exitCode: Int, output: GuestKitCommandOutputBuffer, marker: String? = nil) -> String {
+        var text = "exit_code=\(exitCode)\n"
+        let body: String
+        if output.isTruncated {
+            text += truncatedNotice(output) + "\n"
+            let headText = normalize(String(decoding: GuestKitUTF8.droppingIncompleteTail(output.head), as: UTF8.self))
+            let tailText = normalize(String(decoding: GuestKitUTF8.droppingIncompleteHead(output.tail), as: UTF8.self))
+            body = headText + "\n…（中间省略 \(output.omittedBytes) 字节）…\n" + tailText
+        } else {
+            var raw = output.head
+            raw.append(output.tail)
+            body = normalize(String(decoding: raw, as: UTF8.self))
+        }
+        // Keep user indentation and trailing spaces. Drop only the wrapper's
+        // newline, marker and any login-shell logout lines following the marker.
+        if let marker, let line = body.range(of: "\n" + marker,options:.backwards) {
+            let content = String(body[..<line.lowerBound])
+            return text + content
+        }
+        return text + body.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 超时 / 取消 / 断流时附在 `error:` 行后面的已得输出（只看结尾，最多 `limit` 字节）。
+    static func partialSuffix(_ output: GuestKitCommandOutputBuffer, label: String, limit: Int = partialLimit) -> String {
+        var raw = output.tail.isEmpty ? output.head : output.tail
+        guard !raw.isEmpty else { return "" }
+        if raw.count > limit { raw = Data(raw.suffix(limit)) }
+        let text = normalize(String(decoding: GuestKitUTF8.droppingIncompleteHead(raw), as: UTF8.self))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        return "\n\(label)（末尾 \(raw.count) 字节）：\n\(text)"
+    }
+}
+
 // MARK: - 会话（真实引擎版）
 
 #if canImport(SwiptermKit) && LUMO_GUESTKIT
@@ -1189,6 +1539,30 @@ private enum GuestKitErrno {
 /// 同一版 LinuxSignal 只公开 `.kill`；SIGINT 用公开的 `init(rawValue:)` 构造。
 private enum GuestKitSignal {
     static let interrupt = LinuxSignal(rawValue: 2)
+}
+
+/// 一次 AI 命令的运行状态。只在主线程读写（超时任务也是 @MainActor），所以不需要锁；
+/// 标记成 @unchecked Sendable 只是为了让 `Task {}` 闭包能捕获它而不产生并发告警。
+private final class GuestKitCommandRun: @unchecked Sendable {
+    let marker: String
+    let terminal: LinuxTerminal
+    var closed = false
+    var timedOut = false
+    var killed = false
+    var finished = false
+    var aborted: String?
+
+    init(marker: String, terminal: LinuxTerminal) {
+        self.marker = marker
+        self.terminal = terminal
+    }
+}
+
+/// 终端只关一次：超时任务、引擎关机和正常收尾都可能走到关闭路径。
+private func closeCommandTerminal(_ run: GuestKitCommandRun) {
+    guard !run.closed else { return }
+    run.closed = true
+    run.terminal.close()
 }
 
 /// 生命周期：start() → 定位根目录 → boot → waitReady(timeout:) → 建终端 → login → 双向收发；
@@ -1219,7 +1593,7 @@ private enum GuestKitSignal {
 
     // 准备工作只由用户明确触发，不在自动启动或模型调用中触发外部授权。
     func requestJIT(_ enable: Bool) {
-        guard !preparingJIT, !phase.isTransitioning, !isStopping, commandMarker == nil else { return }
+        guard !preparingJIT, !phase.isTransitioning, !isStopping, !commandRunning else { return }
         if !enable {
             LinuxRuntime.isJITEnabled = false
             jitStatus = "解释执行"
@@ -1250,9 +1624,11 @@ private enum GuestKitSignal {
     private var exitTask: Task<Void, Never>?
     private var backgroundStopTask: Task<Void, Never>?
     private var pendingOutput = Data()
-    var commandRunning: Bool { commandMarker != nil }
-    @Published private var commandMarker: String?
-    private var commandTimedOutMarker: String?
+    /// 正在执行的 AI 命令（一次只允许一个；独立 PTY，不占交互终端）。
+    @Published private(set) var commandRunning = false
+    private var commandRun: GuestKitCommandRun?
+    /// 启动等待者（phase 变化 / 截止时间 / 取消都会叫醒）。
+    private var phaseWaiters: [UUID: CheckedContinuation<GuestKitPhase, Never>] = [:]
     private var terminalSize = (columns: UInt16(80), rows: UInt16(24))
     private var isPaused = false
     private var isStopping = false
@@ -1307,89 +1683,245 @@ private enum GuestKitSignal {
             return
         }
         bootTask?.cancel()
-        phase = .preparing
+        setPhase(.preparing)
         bootTask = Task { [weak self] in await self?.boot() }
     }
 
-    /// AI 专用命令使用独立短命 PTY/登录进程，不读取交互 shell 的字节流。
-    /// 这是避免终端 UI 与 Agent 竞争 read()、提示符/转义序列串进工具输出的关键隔离。
-    func executeCommand(_ command: String, timeout: TimeInterval = 60) async -> String {
-        // 由 AI 明确调用 guestkit_exec 时只做一次有界启动等待；不对整份 ChatEngine 做自动启动。
+    /// AI 专用命令：独立短命 PTY + 一次性登录进程。不读交互 shell 的字节流（Agent 与终端 UI 不抢 `read()`），
+    /// 也不留常驻 shell：每条命令结束即回收，宿主只保留那一台已经就绪的虚拟机。
+    ///
+    /// 返回文本约定（工具层 / AI 共用）：
+    /// · 正常结束：首行 `exit_code=<n>`，随后是命令输出；输出超上限时第二行是 `[truncated] …` 截断提示。
+    /// · 一切失败（参数非法、未就绪、超时、取消、断流、工作目录进不去）都以 `error:` 开头。
+    /// · 超时 / 取消 / 引擎关机都会先 SIGINT、宽限后再 SIGKILL，并把已拿到的输出带回 `error:` 文本后面。
+    /// · `workingDirectory` 只走 `runtime.login` 的 `workingDirectory:` 形参与脚本里单引号引用的 `cd`，
+    ///   **不拼进用户命令字符串**；默认 `/root`。
+    func executeCommand(_ command: String, timeout: TimeInterval = 60, workingDirectory: String = "/root") async -> String {
+        if Task.isCancelled { return "error: GuestKit 命令已取消" }
         if !phase.isReady {
             if preparingJIT { return "error: JIT 正在准备，请稍后重试。" }
+            if isStopping { return "error: GuestKit 正在关机，请稍后再试。" }
+            // 由 AI 明确调用时只做一次有界启动等待；已经在启动（界面或其它调用触发的）就一起等这一次，
+            // 不重复开机，也不取消别人发起的启动。
             if !phase.isTransitioning { start() }
             let deadline = Date().addingTimeInterval(configuration.readyTimeoutSeconds)
-            while !phase.isReady && phase.isTransitioning && Date() < deadline && !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 200_000_000)
+            while !phase.isReady {
+                if Task.isCancelled { return "error: 等待 GuestKit 启动时操作已取消" }
+                if isStopping || !phase.isTransitioning { break }
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 { break }
+                _ = await waitForPhaseEvent(timeout: remaining)
             }
-            guard phase.isReady else {
-                return "error: GuestKit 启动没有在限定时限内就绪，请先打开 GuestKit 终端查看启动日志。"
+        }
+        guard phase.isReady else {
+            if Task.isCancelled { return "error: 等待 GuestKit 启动时操作已取消" }
+            switch phase {
+            case .failed(let message):
+                return "error: GuestKit 启动失败：\(Self.firstLine(message))；请打开 GuestKit 终端查看启动日志。"
+            case .stopped(let message):
+                return "error: GuestKit 已停止：\(Self.firstLine(message))；请重新启动后再试。"
+            default:
+                return "error: GuestKit 启动没有在 \(Int(configuration.readyTimeoutSeconds)) 秒内就绪，请打开 GuestKit 终端查看启动日志。"
             }
         }
         guard let runtime else { return "error: GuestKit Linux 引擎状态异常" }
-        guard !preparingJIT, !isPaused, !Task.isCancelled else { return "error: 引擎正在切换状态或操作已取消" }
-        guard commandMarker == nil else { return "error: 已有一个 GuestKit 命令正在执行" }
+        if preparingJIT { return "error: JIT 正在准备，请稍后重试。" }
+        if isStopping { return "error: GuestKit 正在关机，请稍后再试。" }
+        if isPaused || isSuspendedInBackground {
+            return "error: GuestKit 在后台已暂停（vCPU 已冻结），回到前台并恢复后再执行命令。"
+        }
+        guard !Task.isCancelled else { return "error: 操作已取消" }
+        if commandRunning { return "error: 已有一个 GuestKit 命令正在执行；请等待其结束。" }
         let clean = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.utf8.count <= 4096, !clean.utf8.contains(0) else {
             return "error: 命令为空、超过 4096 字节或含非法字符"
         }
-        let safeTimeout = max(1, min(timeout, 300))
+        let directory: String
+        switch GuestKitCommandDirectory.resolve(workingDirectory) {
+        case .ok(let resolved): directory = resolved
+        case .invalid(let reason): return "error: \(reason)"
+        }
+        let safeTimeout = timeout.isFinite ? max(1, min(timeout, 300)) : 60
         let marker = "__LUMO_GUESTKIT_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))__"
-        commandMarker = marker
-        commandTimedOutMarker = nil
-        defer { commandMarker = nil; commandTimedOutMarker = nil }
         let size = LinuxTerminal.Size(columns: 160, rows: 48)
         let commandTerminal: LinuxTerminal
         do { commandTerminal = try runtime.makeTerminal(size: size) }
         catch { return "error: 无法创建 GuestKit 命令 PTY：\(Self.describe(error))" }
-        defer { commandTerminal.close() }
-        // sh -lc 使用镜像自己的 profile/PATH；shell quoting 防止命令破坏包裹语法。
-        let script = "set +e; (\n\(clean)\n); __lumo_rc=$?; printf '\\n\(marker)%s\\n' \"$__lumo_rc\""
-        let shellCommand = script
+        let run = GuestKitCommandRun(marker: marker, terminal: commandTerminal)
+        commandRun = run
+        commandRunning = true
+        var timeoutTask: Task<Void, Never>?
+        defer {
+            timeoutTask?.cancel()
+            run.finished = true
+            if commandRun === run {
+                commandRun = nil
+                commandRunning = false
+            }
+            closeCommandTerminal(run)
+        }
+        let script = GuestKitCommandScript.build(command: clean, workingDirectory: directory, marker: marker)
         let process: LinuxProcess
         do {
-            process = try await runtime.login(user: configuration.userName,
-                                              on: commandTerminal,
-                                              workingDirectory: "/root",
-                                              command: shellCommand,
-                                              environment: ["TERM": "dumb", "LANG": "C.UTF-8", "TZ": TimeZone.current.identifier])
-        } catch { return "error: 无法启动一次性 GuestKit 命令：\(Self.describe(error))" }
-        let timeoutTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64(safeTimeout * 1_000_000_000))
-            guard !Task.isCancelled, self.commandMarker == marker else { return }
-            self.commandTimedOutMarker = marker
-            try? process.send(GuestKitSignal.interrupt)
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            try? process.send(LinuxSignal.kill)
-            commandTerminal.close()
+            process = try await loginForCommand(runtime: runtime,
+                                                terminal: commandTerminal,
+                                                workingDirectory: directory,
+                                                command: script)
+        } catch {
+            if Task.isCancelled { return "error: 启动 GuestKit 命令时操作已取消" }
+            return "error: 无法在 \(directory) 启动一次性 GuestKit 命令：\(Self.describe(error))"
         }
-        defer { timeoutTask.cancel() }
-        var output = Data()
+        timeoutTask = Task { @MainActor [weak self] in
+            var wait = safeTimeout
+            while wait > 0 {
+                do { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) } catch { return }
+                guard let self, self.commandRun === run, !run.finished else { return }
+                // 后台冻结（vCPU 已 suspend）期间不计超时：回到前台恢复后再给 1 秒宽限，避免把冻结算成命令慢。
+                if self.isPaused || self.isSuspendedInBackground {
+                    wait = 1
+                    continue
+                }
+                break
+            }
+            guard let self, self.commandRun === run, !run.finished else { return }
+            run.timedOut = true
+            try? process.send(GuestKitSignal.interrupt)
+            do { try await Task.sleep(nanoseconds: 400_000_000) } catch { closeCommandTerminal(run); return }
+            guard !run.finished else { return }
+            run.killed = true
+            try? process.send(LinuxSignal.kill)
+            closeCommandTerminal(run)   // 把 read() 从挂起里放出来
+        }
+        // 字节循环：只做「追加到定长缓冲」+「尾部 2 KiB 扫 marker」，不重编码整块输出；
+        // 因此输出几十 MB 之后退出码仍然可靠，扫描代价与总输出无关。
+        var output = GuestKitCommandOutputBuffer()
+        var scanner = GuestKitCommandScanner(marker: marker)
+        var hit: GuestKitCommandScanner.Hit?
         while !Task.isCancelled {
             guard let chunk = await commandTerminal.read() else { break }
-            output.append(chunk)
-            if output.count > 128 * 1024 { output = Data(output.suffix(64 * 1024)) }
-            guard output.last == 10 || output.last == 13 else { continue }
-            let text = String(decoding: output.suffix(128), as: UTF8.self)
-            guard text.contains(marker) else { continue }
-            let snapshot = String(decoding: output, as: UTF8.self)
-            if let range = snapshot.range(of: marker, options: .backwards) {
-                let body = String(snapshot[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let tail = snapshot[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let code = Int(tail) else { continue }
-                return "exit_code=\(code)\n\(body)"
+            if !chunk.isEmpty {
+                output.append(chunk)
+                if let found = scanner.feed(chunk) {
+                    hit = found
+                    break
+                }
             }
+            if run.aborted != nil || run.killed { break }
         }
+        run.finished = true
+        timeoutTask?.cancel()
+        return await finishCommand(process: process,
+                                   run: run,
+                                   hit: hit,
+                                   output: output,
+                                   directory: directory,
+                                   safeTimeout: safeTimeout)
+    }
+
+    /// 收尾：把「取消 / 引擎关机 / 超时 / 正常退出码 / 断流」翻译成统一格式的文本。
+    private func finishCommand(process: LinuxProcess,
+                               run: GuestKitCommandRun,
+                               hit: GuestKitCommandScanner.Hit?,
+                               output: GuestKitCommandOutputBuffer,
+                               directory: String,
+                               safeTimeout: TimeInterval) async -> String {
         if Task.isCancelled {
             try? process.send(GuestKitSignal.interrupt)
             try? process.send(LinuxSignal.kill)
-            return "error: GuestKit 命令已取消并已发送中断"
+            return "error: GuestKit 命令已取消，已发送中断与强制终止" + GuestKitCommandText.partialSuffix(output, label: "取消前的输出")
         }
-        if commandTimedOutMarker == marker {
-            return "error: GuestKit 命令超过 \(Int(safeTimeout)) 秒；已发送中断和强制终止，GuestKit 会话保持打开"
+        if let aborted = run.aborted, hit == nil {
+            try? process.send(LinuxSignal.kill)
+            return "error: \(aborted)" + GuestKitCommandText.partialSuffix(output, label: "中断前的输出")
         }
-        // PTY EOF 后不能再无期限 await termination；上游 termination 可能受 guest 宿主停机路径影响。
-        return "error: GuestKit 命令 PTY 提前关闭，命令状态未知；交互终端保持独立。"
+        if run.timedOut {
+            var message = "error: GuestKit 命令超时（\(Int(safeTimeout)) 秒），已尝试中断。请先核对文件和进程状态，不要直接重放。"
+            if let hit, case .exitCode(let code) = hit.payload { message += "（命令最终退出码 \(code)）" }
+            return message + GuestKitCommandText.partialSuffix(output, label: "超时前的输出")
+        }
+        if let hit {
+            switch hit.payload {
+            case .exitCode(let code):
+                let result = GuestKitCommandText.render(exitCode: code, output: output, marker:run.marker)
+                return code == 0 ? result : "error: " + result
+            case .directoryFailure:
+                return "error: 工作目录不存在或不可进入：\(directory)；请确认路径后重试（默认 /root）。"
+            }
+        }
+        // Upstream termination waits on an uncancellable continuation. Do not
+        // join it on EOF: even a cancelled task group would wait for that child.
+        try? process.send(LinuxSignal.kill)
+        let message = "error: GuestKit 输出提前结束，未取得退出码；请先核对结果，不要重放有副作用的命令"
+        return message + GuestKitCommandText.partialSuffix(output, label: "已捕获的输出")
+    }
+
+    /// 一次性登录：客户机刚就绪时可能还拒绝登录（EAGAIN），和交互终端一样按固定间隔重试；其它错误直接抛。
+    private func loginForCommand(runtime: LinuxRuntime,
+                                 terminal: LinuxTerminal,
+                                 workingDirectory: String,
+                                 command: String) async throws -> LinuxProcess {
+        let environment = ["TERM": "dumb", "LANG": "C.UTF-8", "TZ": TimeZone.current.identifier]
+        let attempts = GuestKitConfiguration.loginAttempts
+        var lastError: (any Error)?
+        for attempt in 0..<attempts {
+            if Task.isCancelled { throw CancellationError() }
+            do {
+                return try await runtime.login(user: configuration.userName,
+                                               on: terminal,
+                                               workingDirectory: workingDirectory,
+                                               command: command,
+                                               environment: environment)
+            } catch let error as LinuxError where error == GuestKitErrno.EAGAIN {
+                lastError = error
+                if attempt < attempts - 1 { try await Task.sleep(for: GuestKitConfiguration.loginRetryDelay) }
+            } catch { throw error }
+        }
+        throw lastError ?? LinuxError.ESRCH
+    }
+
+    // MARK: 阶段事件（启动等待 / 取消）
+
+    /// 记录一次 phase 变化并叫醒等待者。启动等待是事件驱动的，不再每 200 ms 醒一次轮询。
+    private func setPhase(_ newPhase: GuestKitPhase) {
+        phase = newPhase
+        resumePhaseWaiters()
+    }
+
+    /// 等下一次 phase 变化，最多等到 `timeout` 秒；被取消时立刻返回。
+    /// 每条路径（phase 变化 / 截止时间 / 取消）都会 resume 对应的 continuation，不会留下悬挂等待。
+    private func waitForPhaseEvent(timeout: TimeInterval) async -> GuestKitPhase {
+        let current = phase
+        if current.isReady || !current.isTransitioning || isStopping { return current }
+        let id = UUID()
+        let deadlineTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(max(0.02, timeout) * 1_000_000_000)) } catch { return }
+            self?.expirePhaseWaiter(id)
+        }
+        defer { deadlineTask.cancel() }
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { (continuation: CheckedContinuation<GuestKitPhase, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: current)
+                } else {
+                    phaseWaiters[id] = continuation
+                }
+            }
+        }, onCancel: { [weak self] in
+            // 取消通知可能在任意线程上来：回主线程再叫醒。
+            Task { @MainActor in self?.expirePhaseWaiter(id) }
+        })
+    }
+
+    private func expirePhaseWaiter(_ id: UUID) {
+        guard let continuation = phaseWaiters.removeValue(forKey: id) else { return }
+        continuation.resume(returning: phase)
+    }
+
+    private func resumePhaseWaiters() {
+        guard !phaseWaiters.isEmpty else { return }
+        let waiting = phaseWaiters
+        phaseWaiters.removeAll()
+        for (_, continuation) in waiting { continuation.resume(returning: phase) }
     }
 
     /// 关机：关终端、停泵、让引擎收回客户机并停掉虚拟机。
@@ -1517,7 +2049,7 @@ private enum GuestKitSignal {
         rootPath = nil
         searchedRoots = []
         pendingOutput = Data()
-        phase = .idle
+        setPhase(.idle)
         return nil
     }
 
@@ -1555,7 +2087,7 @@ private enum GuestKitSignal {
     private func boot() async {
         guard runtime == nil else { return }
         isStopping = false
-        phase = .preparing
+        setPhase(.preparing)
         shell = .none
         bootLog = ""
         installedKernels = []
@@ -1585,14 +2117,14 @@ private enum GuestKitSignal {
         appendLog("\n")
         guard let root = roots.first(where: installed) else {
             let report = GuestKitRootLocator.report(candidates: roots, installed: installed)
-            phase = .failed("""
+            setPhase(.failed("""
             没有找到可启动的 GuestKit 根镜像目录。App 首次启动会自动安装内置 Alpine 根镜像；也可以导入一个包含 swipterm.json（version = 2）和 root.ext4 的完整目录。\
             内置镜像使用引擎原生 ARM64 内核，通常不需要 root.ext4 的 /boot 内再放内核；自有镜像可使用已安装内核路线。\
             引擎只能启动这种「根目录」，不能直接挂一个裸 ext4 文件或单独的 Image 文件。
 
             检查过的位置：
             \(report)
-            """)
+            """))
             return
         }
         rootPath = root.path
@@ -1638,7 +2170,7 @@ private enum GuestKitSignal {
             let booted = try await LinuxRuntime.boot(runtimeConfiguration, prepare: { _ in })
             guard !Task.isCancelled else {
                 await Task.detached(priority: .utility) { booted.shutdown() }.value
-                phase = .stopped("已取消启动。")
+                setPhase(.stopped("已取消启动。"))
                 return
             }
             runtime = booted
@@ -1647,7 +2179,7 @@ private enum GuestKitSignal {
             let kernels = (try? LinuxRootImage.installedKernels(at: root)) ?? []
             installedKernels = kernels
             appendLog("根镜像里已安装的内核：\(kernels.isEmpty ? "（列表为空或无法读取）" : kernels.joined(separator: "、"))\n")
-            phase = .booting("等待客户机就绪")
+            setPhase(.booting("等待客户机就绪"))
             if isPaused {
                 // 启动期间 App 已经退到后台：照样冻住 vCPU，并补上后台自动关机定时器。
                 controlQueue.async { booted.suspend() }
@@ -1659,7 +2191,7 @@ private enum GuestKitSignal {
                 await stopEngine(reason: "已取消启动。", finalPhase: .stopped("已取消启动。"))
                 return
             }
-            phase = .booting("打开登录会话")
+            setPhase(.booting("打开登录会话"))
             try await openShell()
             appendLog("登录会话已打开（\(config.userName)@\(config.hostname)，\(terminalSize.columns)×\(terminalSize.rows)）。\n")
         } catch is CancellationError {
@@ -1708,6 +2240,7 @@ private enum GuestKitSignal {
         self.process = started
         shell = .running
         phase = .ready
+        resumePhaseWaiters()
 
         let initial = pendingOutput
         if !initial.isEmpty, let sink = onOutput {
@@ -1791,6 +2324,12 @@ private enum GuestKitSignal {
         isStopping = true
         defer { isStopping = false }
         cancelBackgroundStop()
+        // 正在跑的 AI 命令走的是独立 PTY：先打标记并关掉它的终端，让 executeCommand 立刻带着原因返回，
+        // 而不是等引擎 shutdown 期间读到半截输出。
+        if let active = commandRun {
+            active.aborted = "GuestKit 引擎已关机（\(reason.isEmpty ? "会话停止" : Self.firstLine(reason))），正在执行的命令被中断"
+            closeCommandTerminal(active)
+        }
         pumpTask?.cancel()
         pumpTask = nil
         exitTask?.cancel()
@@ -1804,13 +2343,13 @@ private enum GuestKitSignal {
         let running = runtime
         runtime = nil
         if let running {
-            phase = .booting("正在关机…")
+            setPhase(.booting("正在关机…"))
             // 上游 shutdown() 会阻塞等到虚拟机真的停下来，所以放到后台线程。
             await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                 controlQueue.async { running.shutdown(); done.resume() }
             }
         }
-        phase = finalPhase
+        setPhase(finalPhase)
         if !reason.isEmpty { appendLog("\n\(reason)\n") }
     }
 
@@ -1826,6 +2365,12 @@ private enum GuestKitSignal {
             let tail = Data(bootLog.utf8).suffix(Self.bootLogLimit / 2)
             bootLog = "…\n" + String(decoding: tail, as: UTF8.self)
         }
+    }
+
+    /// 只取第一行、截到 160 字符：把 phase 里的长文案塞进一行 error 里时用。
+    static func firstLine(_ text: String, limit: Int = 160) -> String {
+        let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        return line.count > limit ? String(line.prefix(limit)) + "…" : line
     }
 
     static func describe(_ termination: LinuxProcess.Termination) -> String {
@@ -1896,18 +2441,29 @@ private enum GuestKitSignal {
     @Published private(set) var searchedRoots: [String] = []
     @Published private(set) var isSuspendedInBackground = false
 
+    /// JIT 面板（Views/GuestKitTerminal.swift 的 GuestJITOptions）必须能读到这几个属性，
+    /// 否则普通构建（没有 SwiptermKit）会编译不过。
+    @Published private(set) var jitStatus = "未链接 GuestKit 引擎，JIT 不可用"
+    @Published private(set) var preparingJIT = false
+
     var configuration = GuestKitConfiguration()
     var onOutput: ((Data) -> Void)?
 
     private init() {}
 
-    /// 没有引擎时永远不占虚拟机。
+    /// 没有引擎时永远不占虚拟机，也不会有命令在跑。
     var isEngineRunning: Bool { false }
+    var commandRunning: Bool { false }
 
-    func requestJIT(_ enable: Bool) {}
+    func requestJIT(_ enable: Bool) {
+        jitStatus = enable
+            ? "当前构建没有链接 GuestKit Linux 引擎，JIT 无法启用。"
+            : "未链接 GuestKit 引擎，JIT 不可用"
+    }
     func start() {}
     func shutdown() async {}
-    func executeCommand(_ command: String, timeout: TimeInterval = 60) async -> String {
+    /// 与真实引擎版保持同一签名（新增的 workingDirectory 也必须有默认值）。
+    func executeCommand(_ command: String, timeout: TimeInterval = 60, workingDirectory: String = "/root") async -> String {
         "error: 当前构建没有链接 GuestKit Linux 引擎"
     }
     func importRoot(from source: URL) async -> String {

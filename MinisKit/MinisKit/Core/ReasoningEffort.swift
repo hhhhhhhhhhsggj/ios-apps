@@ -24,13 +24,13 @@ enum ReasoningEffortSource: String, Codable, CaseIterable, Sendable {
         switch self {
         case .probed:   return "来自服务商返回的候选"
         case .inferred: return "按模型族推断的候选"
-        case .fallback: return "内置七档候选"
+        case .fallback: return "内置八档候选"
         case .plugin:   return "来自 DSH 插件"
         }
     }
 }
 
-/// 内置七档。default 表示不发送 reasoning_effort，由服务端决定。
+/// 内置八档。default 表示不发送 reasoning_effort，由服务端决定。
 enum ReasoningEffortLevel: String, Codable, CaseIterable, Sendable {
     case `default`
     case none
@@ -39,6 +39,7 @@ enum ReasoningEffortLevel: String, Codable, CaseIterable, Sendable {
     case medium
     case high
     case xhigh
+    case ultra
 
     var wireValue: String { rawValue }
 
@@ -52,6 +53,7 @@ enum ReasoningEffortLevel: String, Codable, CaseIterable, Sendable {
         case .medium:  return "中"
         case .high:    return "高"
         case .xhigh:   return "极高"
+        case .ultra:   return "Ultra"
         }
     }
 
@@ -65,6 +67,7 @@ enum ReasoningEffortLevel: String, Codable, CaseIterable, Sendable {
         case .medium:  return "中"
         case .high:    return "高"
         case .xhigh:   return "极高"
+        case .ultra:   return "Ultra"
         }
     }
 
@@ -76,7 +79,8 @@ enum ReasoningEffortLevel: String, Codable, CaseIterable, Sendable {
         case .low:     return "少量思考"
         case .medium:  return "均衡"
         case .high:    return "较长时间思考"
-        case .xhigh:   return "最长思考，最慢最贵"
+        case .xhigh:   return "极高；部分模型不支持"
+        case .ultra:   return "服务商扩展值，建议先探测；不等于 xhigh"
         }
     }
 
@@ -89,7 +93,7 @@ enum ReasoningEffortLevel: String, Codable, CaseIterable, Sendable {
         case .low:     return 2
         case .medium:  return 3
         case .high:    return 4
-        case .xhigh:   return 5
+        case .xhigh, .ultra: return 5 // 共用最高视觉档，协议值不互相替换
         }
     }
 }
@@ -214,7 +218,7 @@ enum ReasoningEffortCatalog {
         return out
     }
 
-    /// 内置七档 + 自定义词；当前值即使不在目录里也会补一行，避免菜单丢失状态。
+    /// 内置八档 + 自定义词；当前值即使不在目录里也会补一行，避免菜单丢失状态。
     static func options(current: String? = nil,
                         customWords raw: [String] = [],
                         source: ReasoningEffortSource = .fallback) -> [ReasoningEffortOption] {
@@ -477,7 +481,7 @@ enum ReasoningEffortResolver {
                           source: .inferred, declaredCustom: declared,
                           cache: cache, persist: persist, now: now)
         }
-        // 4) 内置七档回退（仍写一条记录，便于 UI 与后续探测区分）
+        // 4) 内置八档回退（仍写一条记录，便于 UI 与后续探测区分）
         return record(providerKey: providerKey, model: model, words: [],
                       source: .fallback, declaredCustom: declared,
                       cache: cache, persist: persist, now: now)

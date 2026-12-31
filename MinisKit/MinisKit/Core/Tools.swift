@@ -16,6 +16,9 @@ actor ToolRunner {
 
     // MARK: 工具清单
 
+    /// 外部服务只可从内置 schema 取定义，不合并 DSH 或用户插件。
+    static func builtInSpec(named name: String) -> ToolSpec? { baseSpecsValue.first { $0.name == name } }
+
     private static let baseSpecsValue: [ToolSpec] = [
         ToolSpec(name: "script_run",
                  description: "完全权限：不传 name 列出共享脚本，传文件名运行 Python、JavaScript、Shell 或预览 HTML。",
@@ -24,8 +27,9 @@ actor ToolRunner {
                               "stdin": ["type": "string", "description": "标准输入，按行传入"]]),
         ToolSpec(name:"linux_exec", description:"在应用内 iSH ARM64 运行 Alpine /bin/sh -c。共享目录 /work 对应原生 work/Alpine。仅限完全权限主任务。",
                  parameters:["command":["type":"string","description":"非交互 ash 命令"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
-        ToolSpec(name:"guestkit_exec", description:"在 GuestKit 实验 Linux 内执行非交互命令，按需启动。仅完全权限主任务。",
-                 parameters:["command":["type":"string","description":"Linux shell 命令"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
+        ToolSpec(name:"linux_status", description:"只读查询 iSH/GuestKit 的可用性、忙闲、执行模式与文件边界；不启动引擎。", parameters:[:]),
+        ToolSpec(name:"guestkit_exec", description:"在可选的 GuestKit ARM64 虚拟机中执行非交互命令，复用已运行的虚拟机及其 JIT 状态。每次为新 shell，文件保留，目录和变量不继承；与 iSH 和原生 work/ 互不相通。仅完全权限主任务。",
+                 parameters:["command":["type":"string","description":"Linux shell 命令，同目录短命令可用 && 合并"], "cwd":["type":"string","description":"虚拟机内绝对工作目录，默认 /root"], "timeout":["type":"integer","description":"秒，默认 60，最多 300"]], required:["command"]),
         ToolSpec(name: "console_exec",
                  description: "在真实工作区 work/ 执行内置命令（不是系统 Bash）：\(ConsoleDocs.builtinCommands.joined(separator: " "))。支持简单管道与 >、>>；不支持 &&、分号、命令替换。每次一条，help 查用法，selftest 自检。",
                  parameters: ["command": ["type": "string", "description": "要执行的完整命令"]],
@@ -222,6 +226,10 @@ actor ToolRunner {
     /// 全部工具 = 基础 + 记忆 + 技能 + 系统 + 安装 + 提问 + 插件
     static var specs: [ToolSpec] {
         var all = baseSpecsValue
+        #if LUMO_DEVICE_BUILD
+        all.append(ToolSpec(name:"ios_project",description:"仅主任务。status 查看本机打包台；inspect 预检 work/ 下非宏 Swift 单目标项目；stage 经用户批准送审。不能自动编译、签名、安装或上传。",
+            parameters:["action":["type":"string","enum":["status","inspect","stage"]],"path":["type":"string","description":"工作区目录、.swift 文件或项目 ZIP，例如 work/MyApp"]],required:["action"]))
+        #endif
         all += memorySpecs
         all += skillSpecs
         all += systemSpecs
@@ -247,7 +255,8 @@ actor ToolRunner {
     static var modelSpecs: [ToolSpec] {
         let manualOnly: Set<String> = ["random_pick", "split_bill", "countdown", "text_stats"]
         let level = ToolAccess.level
-        return specs.filter { !manualOnly.contains($0.name) && ToolAccess.minimum($0.name) <= level }
+        let linked = GuestKitEngineInfo.availability == .engineLinked
+        return specs.filter { !manualOnly.contains($0.name) && ToolAccess.minimum($0.name) <= level && (linked || $0.name != "guestkit_exec") }
     }
 
     // MARK: 带超时的执行
@@ -255,7 +264,7 @@ actor ToolRunner {
     /// 真正的超时 race：调用方先恢复，失控同步工具在 detached worker 内迟到时结果被丢弃。
     func runWithTimeout(name: String, arguments: String,
                         seconds: Double = 45) async -> String {
-        if name == "guestkit_exec" || name == "linux_exec" {
+        if name == "guestkit_exec" || name == "linux_exec" || name == "ios_project" {
             return await run(name: name, arguments: arguments)
         }
         return await withCheckedContinuation { continuation in
@@ -346,6 +355,12 @@ actor ToolRunner {
     }
 
     private func dispatch(_ name: String, _ args: [String: Any], arguments: String) async -> String {
+        #if LUMO_DEVICE_BUILD
+        if name == "ios_project" {
+            guard RunScope.child == nil, ToolAccess.level == 2, !Task.isCancelled else { return "error: 需要完全权限的主任务" }
+            return await StudioSession.shared.agent(action:args["action"] as? String ?? "",path:args["path"] as? String ?? "")
+        }
+        #endif
         if PublicProjects.specs.contains(where: { $0.name == name }) {
             return await PublicProjects.run(name, args)
         }
@@ -372,7 +387,10 @@ actor ToolRunner {
         case "guestkit_exec":
             guard RunScope.child == nil, let command = args["command"] as? String, !command.isEmpty, command.utf8.count <= 4096, !command.utf8.contains(0) else { return "error: 只支持主任务执行 1–4096 字节的命令" }
             guard !Task.isCancelled, ToolAccess.level == 2 else { return "error: 已取消或权限已改变" }
-            return await GuestKitSession.shared.executeCommand(command, timeout: TimeInterval(min(300, max(1, args["timeout"] as? Int ?? 60))))
+            guard let directory = (args["cwd"] ?? "/root") as? String, LinuxToolInfo.validDirectory(directory) else { return "error: cwd 需要虚拟机内的绝对目录，不能含 .. 或控制字符" }
+            return await GuestKitSession.shared.executeCommand(command, timeout: TimeInterval(min(300, max(1, args["timeout"] as? Int ?? 60))), workingDirectory: directory)
+        case "linux_status":
+            return await LinuxToolInfo.report()
         case "console_exec":
             let cmd = args["command"] as? String ?? ""
             guard !cmd.isEmpty else { return "error: 缺少 command" }
@@ -1064,7 +1082,7 @@ actor ToolRunner {
         t.allowedTools = AgentAuditKit.requestedTools(raw)
         t.maxRounds = rounds
         if let re = args["reasoning"] as? String, !re.isEmpty {
-            t.reasoningEffort = re
+            t.reasoningEffort = ReasoningEffortCatalog.sanitizeWord(re)
         }
         if let tb = args["thinking_budget"] as? Int, tb > 0 {
             t.thinkingBudget = tb

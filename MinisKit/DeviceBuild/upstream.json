@@ -1,0 +1,96 @@
+{
+  "repo": "https://github.com/blackpaw-studio/appwright",
+  "commit": "1bc4ef31494c67aecc2c69fdc706c04ce4c3247a",
+  "files": {
+    "AWCPIOExtractor.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Decode/CPIOExtractor.swift",
+      "35003dce16f781ba561fdb8d7938946bf74f28929bc8a797a688a68bd9da3f61",
+      "ef4f03b4e6a5423d1b90793a796f9667516aa5a7e1633c0a199ee9259bd89e06"
+    ],
+    "AWODCHeader.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Decode/ODCHeader.swift",
+      "53610c25114fd3e64a7a9d34ca8dfbf6b6ee3154d7d2972064012b6663799b04",
+      "28b933b1186d9c83bb803c1ded91109f7ce103e65121ca805ecbf2909df5a631"
+    ],
+    "AWPBZXRunDecoder.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Decode/PBZXRunDecoder.swift",
+      "bd261f32d3fa729fbc2a1984cf3de16a95f83c4db97baf1c039469045df0f50a",
+      "d2c0bc2cc1eaf367b587d25b978e6f88aa061306813c63fa2036a0eadf7caf95"
+    ],
+    "AWTBDTransform.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Decode/TBDTransform.swift",
+      "0415901a6f5c929d02d2455ff1ffdca7f514349f5ff94c7e2acc3a20fddf6869",
+      "d110cf4c2ff322333dc01c0d094c829c260303855f61c0a06396602121a6f60a"
+    ],
+    "AWXZDecoder.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Decode/XZDecoder.swift",
+      "c7f88b521b880c340eb92cf774be88bbe48b8bcc9b14e1c51a0c324c1d08c982",
+      "a61be74a5b672e674f2ea90e9db7c28b511594cbef43f61b6ffdcba7e1ba503a"
+    ],
+    "AWSliceZipImporter.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Import/SliceZipImporter.swift",
+      "6b1c048dfd761f1faa4a2509f8e1adb0bc06f6db97afd64ce5eaba4a2cc0b8cc",
+      "a7a53ade5c46caa5631daf7991d7100678b8373a2e3eb24bffc12ec6bdcdd116"
+    ],
+    "AWZipReader.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Import/ZipReader.swift",
+      "878f585843f7bc0c550ad96c6eff2243940176bb0edb9338cca7ae4ed7cfcf3c",
+      "3f37308c30da016ec0b2252654b9f93c3ba06517650372d29e071499136299ce"
+    ],
+    "AWChunkRun.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Index/ChunkRun.swift",
+      "c961b47895e04ad04c33d5a5848a514f333fb0e6ff4d39b4f9855438940af423",
+      "39d4b75078c0ba444421d1cb1ae2ac5ec825118acb1ba16022424ba25459414a"
+    ],
+    "AWSDKCatalog.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Index/SDKCatalog.swift",
+      "7bf03badaf2d9d35535466c089d2f2cd1e8bc19d4e4a770d5f57b2028a360e04",
+      "e9b6b43739e38125dcd78855cd54a66ecbc66eceafda61ee3c8c07bd2d90ff47"
+    ],
+    "AWSDKIndex+Validate.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Index/SDKIndex+Validate.swift",
+      "c2883ae83e9b5cda913544501e794bab82f5da78d29f7e872f0facfc1e3c9e45",
+      "412f93cced832a4471b51251853a034ed812879af253409985e71d2e1f4e4b79"
+    ],
+    "AWSDKIndex.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Index/SDKIndex.swift",
+      "44e27e22745c480622d4741a768671db458e87449c82a40ee2dc85dc2553c33a",
+      "fd7f391567aa32392025ef62976011ae2cc1612f1e963303e9b5498e1ff4c548"
+    ],
+    "AWSDKIndexError.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Index/SDKIndexError.swift",
+      "1ad72cecd4ad7f8ae7ca2729d07c4a70bcfbc4c58e0f37ac326e2557b485adda",
+      "6ac8566cba24642031b1c59262dacd1e4e44c3f3c62c10b903ccb38afec35537"
+    ],
+    "AWSDKIndexLoader.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Index/SDKIndexLoader.swift",
+      "36f61aff1ab0d0d094aa630a6ddd904986dd2523e955329f088ee82fd7cd1112",
+      "c9e30474803703f84ec0982d18d17fa3e135aa247660bc9dd912462bb13ffa8d"
+    ],
+    "AWFetchPlan.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Install/FetchPlan.swift",
+      "7f10e3dbd30426ffd1252045fb0ee1a427a3d9c0722ab9cb3a8caa32150e805d",
+      "4f616a3b9005b88ff75f7164574feeb46a9b673f49b259bcaf2595e61a53e099"
+    ],
+    "AWSDKFileSystem.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Install/SDKFileSystem.swift",
+      "4b24e9137e059f39dbc1017a4dd9ff186df965a5e0854aa5c3a0840f1b47447b",
+      "2ba3929a98fb71f3009404ee21f6fde30e1b0af012dcade856c2a26f41bdc099"
+    ],
+    "AWStagingArea.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Install/StagingArea.swift",
+      "38eaa7bdc70167aec1313a2b1b07a3592ebbeb0be640b4c912c69d81e714070c",
+      "37ab249477a1b546a52fd3bb81fc4f217db89e5982808d182f4b8536a3b12c2f"
+    ],
+    "AWStagingEntryWriter.swift": [
+      "host/EditRunKit/Sources/EditRunKit/SDK/Install/StagingEntryWriter.swift",
+      "fc3351b05661860277b25b86c92a8479c29d769737e70b35cc76896b7ec188cc",
+      "a4a2a08cbf35afa8f62298b2474079454788d238cd3bae4e48ef00e4db906893"
+    ],
+    "AWZipWriter.swift": [
+      "host/EditRunKit/Sources/EditRunKit/Support/Zip/ZipWriter.swift",
+      "58927d015fea0d2c5b76c78c9a12fd75e51781bbdd85724a4525ae373eca64f1",
+      "4a78410d4483293a76cf2830d7517813c85bda18ebb20eaf5f415870b09ddd26"
+    ]
+  }
+}

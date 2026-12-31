@@ -59,7 +59,9 @@ extension LLMService {
         let clean = Self.sanitize(messages.filter { $0.modelVisible })
         // 带图片 / 截图的一轮只交给支持图像输入的模型，和整段返回保持同一套判断。
         try Self.ensureImagesDeliverable(clean, provider: p)
-        return try await openAIStream(p, key, system, clean, tools, onDelta)
+        return try await withEffortPolicy(p) { configured in
+            try await self.openAIStream(configured, key, system, clean, tools, onDelta)
+        }
     }
 
     // MARK: - OpenAI 兼容 SSE

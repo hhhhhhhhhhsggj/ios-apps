@@ -33,7 +33,7 @@ struct Provider: Identifiable, Codable, Equatable {
     var temperature: Double? = nil
     var topP: Double? = nil
     var maxTokens: Int? = nil
-    /// low / medium / high（OpenAI 系）
+    /// OpenAI 兼容接口的可选强度；ultra 与 xhigh 为不同的服务商值。
     var reasoningEffort: String? = nil
     /// 思考预算 tokens（Anthropic / Gemini）
     var thinkingBudget: Int? = nil

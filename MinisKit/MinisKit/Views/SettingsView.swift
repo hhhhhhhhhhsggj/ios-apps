@@ -166,7 +166,7 @@ struct ProviderEditor: View {
     @State private var maxTokText = ""
     @State private var budgetText = ""
     @State private var reasoning = ReasoningEffortCatalog.defaultWord
-    /// 候选来自 Core/ReasoningEffort.swift 的统一目录（内置七档 + 自定义词）
+    /// 候选来自 Core/ReasoningEffort.swift 的统一目录（内置八档 + 自定义词）
     @State private var effortOptions: [ReasoningEffortOption] = ReasoningEffortCatalog.options()
     @State private var effortSource: ReasoningEffortSource = .fallback
     @State private var sysOverride = ""
@@ -203,6 +203,8 @@ struct ProviderEditor: View {
                 }
             }
             .sheet(isPresented: $showModels) { modelSheet }
+            .onChange(of:EffortEvidence.key(p)) { _, _ in refreshEffort() }
+            .onChange(of:reasoning) { _, _ in refreshEffort() }
             .onAppear {
                 key = st.apiKey(for: p)
                 tempText = p.temperature.map { String(format: "%g", $0) } ?? ""
@@ -425,15 +427,18 @@ struct ProviderEditor: View {
     @ViewBuilder
     private var advancedSection: some View {
         Section {
-            Picker("思考强度", selection: $reasoning) {
-                ForEach(effortOptions) { option in
-                    Text(option.title).tag(option.id)
+            if p.kind == .openAI {
+                Picker("思考强度", selection: $reasoning) {
+                    ForEach(effortOptions) { option in
+                        Text(option.title).tag(option.id)
+                    }
                 }
+                EffortProbeButton(provider:probeProfile,apiKey:key,selection:$reasoning)
             }
             numField("温度", $tempText, "0–2")
             numField("Top P", $topPText, "0–1")
             numField("最大输出", $maxTokText, "tokens")
-            numField("思考预算", $budgetText, "≥1024")
+            if p.kind == .anthropic || p.kind == .gemini { numField("思考预算", $budgetText, "≥1024") }
         } header: {
             Text("高级参数")
         } footer: {
@@ -493,6 +498,20 @@ struct ProviderEditor: View {
                 .font(.system(size: 13, design: .monospaced))
                 .frame(maxWidth: 120)
         }
+    }
+
+    private func refreshEffort() {
+        let profile = EffortEvidence.read(p)
+        let accepted = profile.keys.sorted().filter { profile[$0]?.accepted == true }
+        effortOptions = ReasoningEffortCatalog.options(current:reasoning,customWords:accepted,source:.probed)
+        effortSource = !accepted.isEmpty ? .probed : ReasoningEffortInference.supportsEffort(model:p.model) ? .inferred : .fallback
+    }
+
+    private var probeProfile: Provider {
+        var profile = p
+        profile.extraHeaders = extraHeaders.isEmpty ? nil : extraHeaders
+        profile.extraBody = extraBody.isEmpty ? nil : extraBody
+        return profile
     }
 
     private func applyAdvanced() {

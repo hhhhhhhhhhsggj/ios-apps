@@ -1,0 +1,16 @@
+The on-device compiler (ToolchainKit: swift-frontend and lld, built from work/src with the patches in patches/)
+Swift compiler, swift-syntax and swift-experimental-string-processing — Apache-2.0
+  https://github.com/swiftlang/swift, https://github.com/swiftlang/swift-syntax,
+  https://github.com/swiftlang/swift-experimental-string-processing (same license text as Swift)
+  Copyright (c) Apple Inc. and the Swift project authors.
+  Licenses: third-party-licenses/Swift-LICENSE.txt, third-party-licenses/swift-syntax-LICENSE.txt
+LLVM and lld — Apache-2.0 with LLVM Exceptions
+  https://github.com/llvm/llvm-project (the Swift project's fork)
+  Copyright (c) LLVM Project contributors.
+  License: third-party-licenses/LLVM-LICENSE.txt, which also carries the third-party code bundled in
+  llvm/lib/Support (regular expressions, xxHash, Unicode conversion, BLAKE3, MD5).
+cmark-gfm — BSD-2-Clause (and MIT parts, see the file)
+  https://github.com/swiftlang/swift-cmark
+  Copyright (c) 2014 John MacFarlane.
+  License: third-party-licenses/cmark-gfm-LICENSE
+

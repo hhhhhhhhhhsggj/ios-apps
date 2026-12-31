@@ -30,10 +30,16 @@ final class BrowserBus: NSObject, ObservableObject {
     /// AI 正在操作：锁定界面，防止误触打断
     @Published var isAIDriving = false
 
-    override init() {
+    private let isolated: Bool
+    override convenience init() { self.init(isolated: false) }
+
+    /// 外部 Agent 不能读取 Lumo 内置浏览器的登录态、本地预览或历史记录。
+    init(isolated: Bool) {
+        self.isolated = isolated
         let cfg = WKWebViewConfiguration()
+        if isolated { cfg.websiteDataStore = .nonPersistent() }
         cfg.allowsInlineMediaPlayback = true
-        cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
+        cfg.preferences.javaScriptCanOpenWindowsAutomatically = !isolated
         webView = WKWebView(frame: .zero, configuration: cfg)
         super.init()
         webView.navigationDelegate = self
@@ -311,6 +317,21 @@ final class BrowserBus: NSObject, ObservableObject {
 // MARK: - 导航代理
 
 extension BrowserBus: WKNavigationDelegate {
+    /// 同时约束重定向与脚本导航，不调起外部 App。
+    static func allowsIsolated(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+              url.user == nil, url.password == nil, host.contains("."), !host.hasSuffix("."),
+              !host.contains(":"), !host.hasSuffix(".localhost"), !host.hasSuffix(".local"),
+              let last = host.utf8.last, (97...122).contains(last) else { return false }
+        return true
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let allowed = !isolated || Self.allowsIsolated(navigationAction.request.url)
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
     nonisolated func webView(_ webView: WKWebView,
                              didStartProvisionalNavigation navigation: WKNavigation!) {
         Task { @MainActor in

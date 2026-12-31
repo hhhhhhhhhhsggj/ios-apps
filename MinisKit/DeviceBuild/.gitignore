@@ -1,0 +1,8 @@
+.local/
+.downloads/
+.stage-*/
+*.xip
+*.zip
+*.xcframework/
+*.zst
+*.a

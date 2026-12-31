@@ -22,6 +22,7 @@ struct LLMReply {
     var reasoning: String = ""
     var toolCalls: [ToolCall] = []
     var usage: Usage = Usage()
+    var effortNotice: String? = nil
 }
 
 enum LLMError: LocalizedError {
@@ -70,7 +71,14 @@ actor LLMService {
         // 校验发送策略，不根据模型名猜测其输入能力。
         try Self.ensureImagesDeliverable(messages, provider: provider)
         switch provider.kind {
-        case .openAI:    return try await openAI(provider, key, system, messages, tools)
+        case .openAI:
+            #if canImport(UIKit)
+            return try await withEffortPolicy(provider) { configured in
+                try await self.openAI(configured, key, system, messages, tools)
+            }
+            #else
+            return try await openAI(provider, key, system, messages, tools)
+            #endif
         case .anthropic: return try await anthropic(provider, key, system, messages, tools)
         case .gemini:    return try await gemini(provider, key, system, messages, tools)
         #if canImport(UIKit)

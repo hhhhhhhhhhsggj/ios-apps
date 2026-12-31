@@ -54,6 +54,7 @@ struct TerminalTrace: Identifiable, Equatable {
     var engine: String {
         switch name {
         case "linux_exec": return "iSH · Alpine Linux"
+        case "guestkit_exec": return "GuestKit · ARM64 Linux"
         case "console_exec": return "内置终端"
         case "python_exec": return "Python · Pyodide"
         case "js_eval": return "JavaScriptCore"
@@ -68,6 +69,7 @@ struct TerminalTrace: Identifiable, Equatable {
     static func label(_ name: String) -> String {
         switch name {
         case "linux_exec": return "运行 Linux 命令"
+        case "guestkit_exec": return "运行 GuestKit 命令"
         case "console_exec": return "执行命令"
         case "python_exec": return "运行 Python"
         case "js_eval": return "执行 JavaScript"
@@ -194,6 +196,9 @@ struct TerminalTrace: Identifiable, Equatable {
         let obj = (try? JSONSerialization.jsonObject(with: Data(c.arguments.utf8))) as? [String: Any] ?? [:]
         func field(_ name: String) -> String { obj[name] as? String ?? "" }
         switch c.name {
+        case "guestkit_exec":
+            let dir = field("cwd").isEmpty ? "/root" : field("cwd")
+            return "[\(dir)] $ " + field("command")
         case "linux_exec", "console_exec":
             let command = field("command")
             return command.isEmpty ? "$ " : "$ " + command

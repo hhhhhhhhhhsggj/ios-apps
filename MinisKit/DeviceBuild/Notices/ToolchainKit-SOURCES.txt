@@ -1,0 +1,13 @@
+Appwright prebuilt toolchain
+key: 2b184e628505319e6a1c51608fbd6f5d03d80be53afb92295b72cffb45066bf6
+Xcode build: 27B52
+minimum iOS: 17.0
+
+Built by scripts/build-ios.sh and scripts/package-toolchain.sh of https://github.com/blackpaw-studio/appwright,
+which also holds host/Toolchain/ and the patches, from these github.com/swiftlang commits:
+swift 83eb12448e4
+llvm-project fb5f84d903a3
+swift-corelibs-libdispatch 2017c8a
+cmark 924936d0
+swift-syntax 050f1a346
+swift-experimental-string-processing 7581e7b

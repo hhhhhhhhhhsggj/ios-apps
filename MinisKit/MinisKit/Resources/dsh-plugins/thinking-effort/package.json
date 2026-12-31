@@ -11,7 +11,7 @@
         "slot": "conversation.input.left",
         "target": "reasoning_effort",
         "label": { "zh": "思考", "en": "Thinking" },
-        "options": ["default", "none", "minimal", "low", "medium", "high", "xhigh"],
+        "options": ["default", "none", "minimal", "low", "medium", "high", "xhigh", "ultra"],
         "default": "default",
         "note": "只对支持 reasoning_effort 的模型生效；设置应用于下一条消息。"
       }

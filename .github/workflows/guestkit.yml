@@ -2,14 +2,25 @@ name: Build Lumo GuestKit Linux IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      studio:
+        description: Build Studio with on-device Swift compiler
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
   actions: read
 
 jobs:
+  studio:
+    if: ${{ inputs.studio }}
+    uses: ./.github/workflows/studio.yml
   guestkit:
-    runs-on: macos-13
+    if: ${{ !inputs.studio }}
+    # SwiptermKit requires a Swift 6.2+ toolchain. Keep the build manual.
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - name: Checkout latest source
@@ -123,14 +134,14 @@ jobs:
           cp -R "$APP" out/Payload/
           find out/Payload/MinisKit.app/Frameworks -maxdepth 1 -name '*.framework' -exec codesign --force --sign - --timestamp=none {} \; || true
           codesign --force --sign - --timestamp=none out/Payload/MinisKit.app || true
-          cd out && zip -qry Lumo-1.7.1-GuestKit.ipa Payload
-          shasum -a 256 Lumo-1.7.1-GuestKit.ipa
+          cd out && zip -qry Lumo-1.8.0-GuestKit.ipa Payload
+          shasum -a 256 Lumo-1.8.0-GuestKit.ipa
 
       - name: Upload IPA and logs as build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Lumo-1.7.1-GuestKit
+          name: Lumo-1.8.0-GuestKit
           path: |
-            out/Lumo-1.7.1-GuestKit.ipa
+            out/Lumo-1.8.0-GuestKit.ipa
             ${{ runner.temp }}/xcodebuild-guest.log
           retention-days: 30

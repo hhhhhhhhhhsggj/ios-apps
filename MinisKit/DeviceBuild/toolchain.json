@@ -1,0 +1,28 @@
+{
+  "key": "2b184e628505319e6a1c51608fbd6f5d03d80be53afb92295b72cffb45066bf6",
+  "tag": "deps-2b184e628505",
+  "xcodeBuild": "27B52",
+  "assets": [
+    {
+      "name": "toolchainkit-ios-2b184e628505.tar.zst",
+      "kind": "ios",
+      "url": "https://github.com/blackpaw-studio/appwright/releases/download/deps-2b184e628505/toolchainkit-ios-2b184e628505.tar.zst",
+      "sha256": "2865fb3df242cef630550c517d90d9b0c7cddbe6a09fb0fc498780b0d6696d0e",
+      "size": 60279956
+    },
+    {
+      "name": "toolchainkit-iossim-2b184e628505.tar.zst",
+      "kind": "iossim",
+      "url": "https://github.com/blackpaw-studio/appwright/releases/download/deps-2b184e628505/toolchainkit-iossim-2b184e628505.tar.zst",
+      "sha256": "d62ec1689374bb3014b2bdbc542d0dae94d1e15437a1ae42d9be572a6d17c390",
+      "size": 60457996
+    },
+    {
+      "name": "clang-headers-2b184e628505.tar.zst",
+      "kind": "clang-headers",
+      "url": "https://github.com/blackpaw-studio/appwright/releases/download/deps-2b184e628505/clang-headers-2b184e628505.tar.zst",
+      "sha256": "cf0a544ad18e51c747fc7a7c926b2ec287d1d64bf8b75bd9461127c01796f5bf",
+      "size": 759205
+    }
+  ]
+}

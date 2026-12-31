@@ -112,8 +112,13 @@ int lumo_linux_run(uint64_t job, const char *command, int interactive,
     int rc = -EIO, in[2] = {-1,-1}, out[2] = {-1,-1};
     struct task *prior = current;
     char *args = NULL;
-    if (!init_task || poisoned || interrupted(job)) goto done;
+    if (!init_task || poisoned) goto done;
+    if (interrupted(job)) { rc = -ECANCELED; goto done; }
     if (pipe(in) || pipe(out)) { rc = -errno; goto done; }
+#ifdef F_SETNOSIGPIPE
+    // An interactive child can close stdin concurrently with a terminal keystroke.
+    if (interactive && fcntl(in[1], F_SETNOSIGPIPE, 1) == -1) { rc = -errno; goto done; }
+#endif
     if (fcntl(in[1],F_SETFL,O_NONBLOCK)<0 || fcntl(out[0],F_SETFL,O_NONBLOCK)<0) goto done;
     // iSH exec ABI uses flattened, double-NUL terminated argv/envp.
     const char env[] = "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\0HOME=/root\0TERM=dumb\0LANG=C.UTF-8\0PS1=alpine$ \0";
@@ -138,16 +143,23 @@ int lumo_linux_run(uint64_t job, const char *command, int interactive,
     if (rc < 0) goto failed_child;
     pthread_mutex_lock(&control); running=job; input=in[1]; pthread_mutex_unlock(&control);
     double deadline = now_seconds() + timeout_seconds;
-    int stop_code=0;
+    int stop_code=0, eof=0;
+    int idle_ms=4, eof_delay_us=500;
     for (;;) {
+        // Probe briefly after launch/output, back off on long silent jobs. EOF
+        // must not add a mandatory sleep before we check for an exited child.
         struct pollfd p = { .fd=out[0], .events=POLLIN };
-        if (poll(&p,1,40)>0) {
+        if (!eof && poll(&p,1,idle_ms)>0) {
+            idle_ms=4;
             uint8_t bytes[8192];
             for(int j=0; j<8; ++j) {
                 ssize_t n=read(out[0],bytes,sizeof(bytes));
-                if(n<=0) { if(n==0) usleep(3000); break; }
+                if(n==0) { eof=1; break; }
+                if(n<0) break;
                 output(bytes,(size_t)n);
             }
+        } else if (!eof) {
+            idle_ms = idle_ms < 20 ? idle_ms * 2 : 40;
         }
         struct siginfo_ info = {0};
         // P_PID=1, WEXITED|WNOHANG=5 in this pinned kernel.
@@ -167,6 +179,11 @@ int lumo_linux_run(uint64_t job, const char *command, int interactive,
             if (pid>1) { sys_kill(-pid,SIGKILL_); sys_kill(pid,SIGKILL_); }
             deadline=now_seconds()+3;
         } else if(stop_code && now_seconds()>=deadline) { rc=stop_code; poisoned=1; break; }
+        // Job closed stdout before exiting. Do not spin on a permanently ready HUP.
+        if(eof) {
+            usleep((useconds_t)eof_delay_us);
+            if(eof_delay_us < 16000) eof_delay_us *= 2;
+        }
     }
     if(!poisoned) {
         for(int j=0;j<256;j++) {

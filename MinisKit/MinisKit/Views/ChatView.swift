@@ -286,12 +286,11 @@ final class ChatEngine: ObservableObject {
 
             \(digest)
             """
-            if let r = try? await LLMService.shared.chat(
+            let compressed = try? await LLMService.shared.chat(
                 provider: p, key: key,
                 system: "你是上下文压缩器，只输出摘要正文。",
-                messages: [.user(ask)], tools: []) {
-                summary = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+                messages: [.user(ask)], tools: [])
+            summary = compressed?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
         if summary.isEmpty {
             summary = "（较早的 \(older.count) 条消息已省略）"
@@ -319,7 +318,7 @@ final class ChatEngine: ObservableObject {
     /// 只认本轮「成功的答复」：最后一条用户消息之后的助手正文，且不是本地提示、报错占位或流式中断的半截。
     private static func reviewableAnswer(_ msgs: [ChatMessage]) -> String? {
         guard let lastUser = msgs.lastIndex(where: { $0.role == .user }) else { return nil }
-        guard let lastAssistant = msgs.lastIndex(where: { $0.role == .assistant }) else { return nil }
+        guard let lastAssistant = msgs.lastIndex(where: { $0.role == .assistant && $0.localOrigin != "effort" }) else { return nil }
         guard lastAssistant > lastUser else { return nil }
         let m = msgs[lastAssistant]
         guard m.localOrigin == nil, m.toolCalls.isEmpty else { return nil }
@@ -437,7 +436,8 @@ final class ChatEngine: ObservableObject {
         case 2: sysPrompt += "\n请展开充分回答，允许长文，分段写清依据、操作与限制，不要为简短省略关键内容。"
         default: sysPrompt += "\n按任务复杂度决定回复长度，简单问题简答，复杂问题允许详细长答。"
         }
-        sysPrompt += "\n若确实需要 Linux，在用户允许后使用 linux_exec。它以 /work 开始，只有此目录与 work/Alpine 对应。console_exec 是原生内置命令，不等同于 Linux。不要自动安装软件或重复有副作用的命令。"
+        sysPrompt += LinuxToolInfo.guidance
+        var announcedFallback = false
         var reminded = false
         var round = 0
         while !bail() {
@@ -449,7 +449,7 @@ final class ChatEngine: ObservableObject {
             let mayCall = !reminded && ToolRounds.canCall(round, limit: maxRounds)
             let specs: [ToolSpec] = mayCall ? await Task.detached {
                 if p.kind == .localGGUF {
-                    let names: Set<String> = ["fs_list", "fs_read", "fs_search", "fs_write", "fs_edit", "console_exec", "python_exec", "js_eval", "web_search", "web_read", "browser_navigate", "browser_text"]
+                    let names: Set<String> = ["fs_list", "fs_read", "fs_search", "fs_write", "fs_edit", "linux_status", "linux_exec", "guestkit_exec", "console_exec", "python_exec", "js_eval", "web_search", "web_read", "browser_navigate", "browser_text"]
                     return ToolRunner.modelSpecs.filter { names.contains($0.name) }
                 }
                 return ToolRunner.modelSpecs
@@ -554,6 +554,10 @@ final class ChatEngine: ObservableObject {
                     finished.text = reply.toolCalls.isEmpty ? "⚠️ 模型没有返回正文或工具调用。" : "当前未开放工具调用，未执行模型请求的操作。"
                 }
                 st.messages[idx] = finished
+                if let notice = reply.effortNotice, !announcedFallback {
+                    announcedFallback = true
+                    st.append(.local(notice, origin:"effort"))
+                }
                 if finished.toolCalls.isEmpty { break }
 
                 // 工具结果必须紧跟请求。ai_say 和用户插话可即时显示，但不能切断协议组。
@@ -588,7 +592,9 @@ final class ChatEngine: ObservableObject {
                 guard !bail() else { return }
                 let raw = error.localizedDescription
                 var hint = "出错了"
-                if raw.contains("reasoning_content") {
+                if raw.lowercased().contains("reasoning_effort") || raw.lowercased().contains("reasoning effort") {
+                    hint = "请打开输入栏的思考强度 → 探测，切到已接受的档位，或选默认以省略此字段。若额外请求体固定了强度，请先移除。"
+                } else if raw.contains("reasoning_content") {
                     hint = "模型要求回传原始思考字段。请检查服务商是否完整返回该字段；旧记录缺失时可新建对话。之前的工具可能已执行，请先查看结果。"
                 } else if raw.contains("HTTP 400") {
                     hint = "服务端拒绝了请求，请检查下方返回的具体参数错误。"
@@ -665,6 +671,9 @@ struct ChatView: View {
     @AppStorage("peek.enabled") private var peekEnabled = true
     @State private var effortDragIndex: Int?
     @State private var showEffortPopover = false
+    @State private var showEffortProbe = false
+    @State private var openProbeAfterPopover = false
+    @State private var effortRecords: EffortEvidence.Record = [:]
     @State private var effortThumbIndex = 0.0
     @State private var scrollBottomY: CGFloat = 0
     @State private var scrollViewportHeight: CGFloat = 0
@@ -1385,7 +1394,7 @@ struct ChatView: View {
             }
             .buttonStyle(.plain)
 
-            effortButton
+            if st.current?.kind == .openAI { effortButton }
 
             Button {
                 if st.busy {
@@ -1741,7 +1750,7 @@ struct ChatView: View {
                              source: ReasoningEffortSource) {
         if let chip = DSHInputChipStore.shared.active,
            st.current?.kind == .openAI {
-            let clean = ReasoningEffortCatalog.sanitizeWords(chip.options)
+            let clean = ReasoningEffortCatalog.sanitizeWords(["default"] + chip.options + ["ultra",currentEffort])
             let options = clean.map { value in
                 let base = ReasoningEffortCatalog.option(for: value)
                 return ReasoningEffortOption(id: base.id,
@@ -1753,14 +1762,12 @@ struct ChatView: View {
                                              source: .plugin)
             }
             let selected = ReasoningEffortCatalog.selectedOption(current: currentEffort, in: options)
-            return (options, selected, .probed)
+            return (options, selected, .plugin)
         }
         let resolution: ReasoningEffortResolution
         if let p = st.current {
             resolution = ReasoningEffortMemo.shared.resolution(
-                providerKey: ReasoningEffortCatalog.providerKey(kind: p.kind.rawValue,
-                                                               baseURL: p.baseURL,
-                                                               model: p.model),
+                providerKey: EffortEvidence.key(p),
                 model: p.model)
         } else {
             resolution = ReasoningEffortResolver.fallback()
@@ -1824,6 +1831,18 @@ struct ChatView: View {
             effortSliderPopover
                 .frame(width: 300, height: 116)
                 .presentationCompactAdaptation(.popover)
+                .onAppear { if let p = st.current { effortRecords = EffortEvidence.read(p) } }
+                .onDisappear {
+                    if openProbeAfterPopover { openProbeAfterPopover = false; showEffortProbe = true }
+                }
+        }
+        .sheet(isPresented:$showEffortProbe) {
+            if let p = st.current {
+                EffortProbeView(provider:p,apiKey:st.apiKey(for:p),selection:Binding(get:{ currentEffort },set:{ word in
+                    guard let current = st.current, EffortEvidence.key(current) == EffortEvidence.key(p) else { return }
+                    setEffort(word)
+                }))
+            }
         }
     }
 
@@ -1839,7 +1858,8 @@ struct ChatView: View {
                 Text("思考强度").font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Text(menu.selected.title).font(.system(size: 12, weight: .semibold)).foregroundStyle(effortTint)
-                Text(menu.source.label).font(.system(size: 9)).foregroundStyle(.secondary)
+                Button("探测") { openProbeAfterPopover = true; showEffortPopover = false }
+                    .font(.caption.bold()).buttonStyle(.plain).foregroundStyle(.tint)
             }
             ZStack {
                 ReasoningMeteorField(active: menu.selected.intensity == 5)
@@ -1867,7 +1887,7 @@ struct ChatView: View {
                     } label: {
                         Text(option.shortTitle)
                             .font(.system(size: 9, weight: item == index ? .semibold : .regular))
-                            .foregroundStyle(item == index ? effortTint : Color.secondary)
+                            .foregroundStyle(effortRecords[option.id]?.state == .rejected ? Color.red : item == index ? effortTint : Color.secondary)
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
                     }
@@ -1875,9 +1895,11 @@ struct ChatView: View {
                     .accessibilityLabel(option.title)
                 }
             }
-            Text(menu.selected.isCustom ? "自定义服务商档位 · 作用于下一条消息" : "档位越高，模型思考越久；候选来源：\(menu.source.detail)")
-                .font(.system(size: 9))
-                .foregroundStyle(.secondary)
+            let record = effortRecords[menu.selected.id]
+            let blocked = st.current.map { EffortEvidence.conflict($0) } ?? false
+            Text(blocked ? "额外请求体可能覆盖档位，请检查模型设置" : (record?.label ?? (menu.selected.isDefault ? "默认 · 不发送强度字段" : "候选来源：\(menu.source.label) · 此档尚未探测")))
+                .font(.system(size: 10))
+                .foregroundStyle(record?.state == .rejected || blocked ? Color.orange : Color.secondary)
                 .lineLimit(1)
         }
         .padding(.horizontal, 14)
@@ -1899,10 +1921,10 @@ struct ChatView: View {
 
 
     private func setEffort(_ v: String) {
-        guard var p = st.current else { return }
+        guard let selected = st.current, selected.kind == .openAI,
+              var p = st.providers.first(where:{ $0.id == selected.id }) else { return }
         p.reasoningEffort = ReasoningEffortCatalog.wireValue(v)
         st.update(p)
-        st.save()
     }
 
     private var canSend: Bool {
