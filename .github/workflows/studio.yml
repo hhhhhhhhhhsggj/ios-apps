@@ -11,7 +11,7 @@ permissions:
 jobs:
   guestkit:
     # Explicit opt-in. Never run on push or PR.
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - name: Checkout latest source
@@ -21,10 +21,11 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Select Xcode 27.2 (27B52)
+      - name: Select host Xcode (the embedded frontend targets 27.2)
         run: |
           set -eu
           XCODE=/Applications/Xcode_27.2.app
+          if [ ! -d "$XCODE" ]; then XCODE=/Applications/Xcode_26.6.app; fi
           test -d "$XCODE"
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
@@ -75,10 +76,7 @@ jobs:
         run: |
           set -eu
           cd MinisKit
-          curl -fsSL --retry 3 --max-time 300 -o /tmp/swipterm.tar.gz \
-            https://codeload.github.com/swipt-automation/SwiptermKit/tar.gz/refs/tags/0.2.2026122101
-          mkdir -p /tmp/swipterm && tar xzf /tmp/swipterm.tar.gz -C /tmp/swipterm --strip-components=1
-          python3 Tests/GuestKit/audit.py --ref /tmp/swipterm --offline
+          python3 DeviceBuild/guest_dependency.py
 
       - name: Prepare frameworks and assets
         run: |

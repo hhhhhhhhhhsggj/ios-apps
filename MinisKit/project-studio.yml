@@ -1,6 +1,9 @@
 # Local, opt-in developer target. Do not publish an IPA without reviewing DeviceBuild/README.md.
 include:
   - project-guest.yml
+packages:REPLACE:
+  SwiptermKit:
+    path: DeviceBuild/.local/SwiptermKit
 targets:
   MinisKit:
     sources:

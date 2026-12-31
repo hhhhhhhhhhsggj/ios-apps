@@ -61,7 +61,10 @@ def prepare(cache):
     for exe in ['xcrun','xcodebuild','zstd','lipo','xcodegen']:
         require(shutil.which(exe), 'Missing '+exe)
     def cmd(*args): return subprocess.check_output(args,text=True).strip()
-    require('Build version '+APPLE in cmd('xcodebuild','-version'),'Select Xcode 27.2 (27B52) first')
+    # The host compiler only consumes ToolchainKit's C module. The embedded
+    # swift-frontend and user-imported device SDK still match Xcode 27.2.
+    host=cmd('xcodebuild','-version')
+    require(any('Build version '+b in host for b in (APPLE,'17F113')), 'Select Xcode 27.2 (27B52) or 26.6 (17F113) for the host')
     with tempfile.TemporaryDirectory(dir=ROOT,prefix='.stage-') as scratch:
         tmp=Path(scratch);new=tmp/'new';new.mkdir()
         for kind,(name,_) in ASSETS.items(): extract(cache/name,tmp/kind)
