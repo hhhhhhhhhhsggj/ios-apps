@@ -11,7 +11,8 @@ permissions:
 jobs:
   guestkit:
     # Explicit opt-in. Never run on push or PR.
-    runs-on: macos-26
+    # Cross-compile for arm64 iPhone on a standard public Intel runner.
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Checkout latest source
