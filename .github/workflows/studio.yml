@@ -114,7 +114,16 @@ jobs:
       - name: Restore verified guest images
         run: tar -C MinisKit/MinisKit/Resources -xzf linux-roots.tgz
 
-      - name: Audit pinned Swipterm API
+      - name: Download the public upstream assets by ID (read-only workflow token)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          dir=MinisKit/DeviceBuild/.downloads
+          mkdir -p "$dir"
+          gh api -H 'Accept: application/octet-stream' repos/swipt-automation/SwiptermKit/releases/assets/913263482 > "$dir/LibSwipterm.xcframework.zip"
+          gh api -H 'Accept: application/octet-stream' repos/swipt-automation/SwiptermKit/releases/assets/913263483 > "$dir/LibSwiptermKernel.xcframework.zip"
+      - name: Verify framework digests and pinned Swift API
         run: |
           set -eu
           cd MinisKit
