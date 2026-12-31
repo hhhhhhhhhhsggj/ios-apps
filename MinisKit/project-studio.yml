@@ -19,8 +19,7 @@ targets:
       - sdk: libcompression.tbd
       - sdk: libxml2.tbd
     settings:
-      base:
-        SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/DeviceBuild/.local/headers"'
+      # Xcode exposes the static XCFramework's module map automatically.
       configs:
         Debug:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG LUMO_GUESTKIT LUMO_DEVICE_BUILD"
