@@ -1,0 +1,18 @@
+---
+name: miniskit-node
+discover: git ls-files 'MinisKit/Tests/*/*.test.mjs' 'MinisKit/Tests/GuestKit/command_script_check.mjs'
+run: python3 .circleci/junit.py "<< outputs.junit >>" << test.atoms >>
+outputs:
+  junit: /tmp/lumo-test-results/node.xml
+---
+name: alpine-pipes
+discover: git ls-files 'MinisKit/Tests/Alpine/poll_check.py'
+run: python3 .circleci/junit.py "<< outputs.junit >>" << test.atoms >>
+outputs:
+  junit: /tmp/lumo-test-results/alpine.xml
+---
+name: guestkit-api
+discover: git ls-files 'MinisKit/Tests/GuestKit/audit.py'
+run: python3 .circleci/junit.py "<< outputs.junit >>" << test.atoms >>
+outputs:
+  junit: /tmp/lumo-test-results/guestkit.xml

@@ -1,31 +1,34 @@
 version: 2.1
+
+functions:
+  setup-node: github.com/circleci-functions/setup-node@v0.7.0
+  setup-python: github.com/circleci-functions/setup-python@v0.5.0
+
 jobs:
-  studio-ipa:
-    macos:
-      xcode: "27.2"
-    resource_class: m4pro.medium
+  miniskit:
+    docker:
+      - image: cimg/base:current
+    resource_class: medium.gen2
     steps:
       - checkout
+      - setup-node:
+          with:
+            node-version: "26.14"
+      - setup-python:
+          with:
+            python-version: "3.14"
+      # The portable tests use the standard libraries, not the iOS app's
+      # bundled JS plugins or the native Xcode build dependencies.
       - run:
-          name: Build Lumo Studio and check nested code signatures
-          command: bash .circleci/build-studio.sh
-          no_output_timeout: 20m
-      - store_artifacts:
-          path: out/Lumo-Studio.ipa
-          destination: Lumo-Studio.ipa
-      - store_artifacts:
-          path: out/SHA256SUMS.txt
-          destination: SHA256SUMS.txt
+          name: Verify pinned Studio sources
+          command: cd MinisKit && python3 DeviceBuild/prepare.py --sources-only
+      - run: circleci testsuite run "miniskit-node"
+      - run: circleci testsuite run "alpine-pipes"
+      - run: circleci testsuite run "guestkit-api"
+      - store_test_results:
+          path: /tmp/lumo-test-results
+
 workflows:
-  studio-manual:
+  main:
     jobs:
-      - approve-studio:
-          type: approval
-          filters:
-            branches:
-              only: feature/private-dev-16
-      - studio-ipa:
-          requires: [approve-studio]
-          filters:
-            branches:
-              only: feature/private-dev-16
+      - miniskit
