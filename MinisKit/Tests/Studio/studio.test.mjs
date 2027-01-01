@@ -16,7 +16,8 @@ test('Studio is opt-in, does not replace regular builds',()=>{
   assert.match(workflow,/contents: read/);assert.match(workflow,/Xcode_27\.2\.app/)
   assert.match(workflow,/--spec project-studio\.yml/)
   const plist=read('MinisKit/Info.plist')
-  assert.match(plist,/<key>CFBundleDisplayName<\/key>\s*<string>Lumo Demo<\/string>/)
+  assert.match(plist,/<key>CFBundleDisplayName<\/key>\s*<string>lumo-demo<\/string>/)
+  for(const file of ['project.yml','project-guest.yml']) assert.match(read(file), /PRODUCT_BUNDLE_IDENTIFIER: com\.yourname\.miniskit\s*\n/)
   assert.match(plist,/<key>CFBundleIdentifier<\/key>\s*<string>\$\(PRODUCT_BUNDLE_IDENTIFIER\)<\/string>/)
 })
 test('vendor port and the device toolchain manifest are pinned',()=>{

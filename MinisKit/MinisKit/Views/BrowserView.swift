@@ -1,13 +1,15 @@
 import SwiftUI
 
+@MainActor
 struct BrowserView: View {
     @State private var address = ""
-    @ObservedObject private var bus=BrowserBus.shared
-    @State private var failure=""
+    @ObservedObject private var bus = BrowserBus.shared
+    @State private var failure = ""
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
+            if !bus.isOpen { BrowserControlBar() }
             HStack(spacing: 8) {
                 TextField("输入网址或搜索", text: $address)
                     .textInputAutocapitalization(.never)
@@ -15,13 +17,15 @@ struct BrowserView: View {
                     .keyboardType(.URL)
                     .textFieldStyle(.roundedBorder)
                     .focused($focused)
+                    .disabled(bus.isAIDriving || bus.isOpen)
                     .onSubmit { go() }
                 Button {
                     go()
                 } label: {
                     Image(systemName: "arrow.right.circle.fill").font(.title2)
                 }
-                .disabled(address.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || bus.loading || bus.isAIDriving || bus.isOpen)
+                .accessibilityLabel("前往")
+                .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bus.isAIDriving || bus.isOpen)
                 // 浏览器外观 / 视口 / Cookie 设置入口（与侧栏、设置页指向同一个视图）。
                 NavigationLink {
                     LumoBrowserSettings()
@@ -33,39 +37,41 @@ struct BrowserView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
 
+            if !failure.isEmpty { Text(failure).font(.caption).foregroundStyle(.red) }
             ZStack {
                 if bus.isOpen {
-                    Button("在此页继续浏览") {bus.closeByUser()}
+                    Button("在此页继续浏览") { bus.closeByUser() }
                 } else if !bus.urlText.isEmpty {
                     BrowserPanel(webView: bus.webView)
+                        .allowsHitTesting(!bus.isAIDriving)
+                        .accessibilityHidden(bus.isAIDriving)
                 } else {
                     ContentUnavailableView("输入网址开始", systemImage: "safari")
                 }
-                if bus.loading { ProgressView().padding().background(.regularMaterial,in:Capsule()) }
-                if let error=bus.siteError {Text(error).padding().background(.regularMaterial,in:RoundedRectangle(cornerRadius:12))}
-                if !failure.isEmpty {Text(failure).foregroundStyle(.red).padding().background(.background)}
+                if bus.loading { ProgressView().padding().background(.regularMaterial, in: Capsule()).allowsHitTesting(false) }
+                if let error = bus.siteError {
+                    Text(error).padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)).allowsHitTesting(false)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !bus.isOpen { BrowserHistoryControls() }
         }
         .navigationTitle("浏览器")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { address = bus.urlText }
+        .onChange(of: bus.urlText) { _, url in
+            if !focused { address = url; failure = "" }
+        }
     }
 
     private func go() {
-        var s = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return }
-        if !s.contains("://") {
-            if s.contains(".") && !s.contains(" ") {
-                s = "https://" + s
-            } else {
-                let q = s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-                s = "https://www.bing.com/search?q=" + q
-            }
+        guard !bus.isOpen, !bus.isAIDriving else { return }
+        guard bus.browseByUser(address) else {
+            failure = "请输入有效的 http 或 https 地址"
+            return
         }
-        guard let u=URL(string:s),let scheme=u.scheme?.lowercased(),["http","https"].contains(scheme),u.host != nil else {failure="请输入有效的 http 或 https 地址";return}
-        failure="";focused=false
-        Task {
-            let result=await bus.navigate(u.absoluteString)
-            if result.hasPrefix("error:") {failure=result}
-        }
+        failure = ""
+        focused = false
+        address = bus.urlText
     }
 }

@@ -121,6 +121,9 @@ extension LLMService {
         Self.applyHeaders(&req, p.extraHeaders)
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        #if canImport(UIKit)
+        try LumoAgentPolicy.requireNetwork()
+        #endif
         let (bytes, resp) = try await session.bytes(for: req)
         // 网络错误或解析超限离开作用域时，显式结束底层请求任务，别让半开的 SSE 占着连接。
         defer { bytes.task.cancel() }

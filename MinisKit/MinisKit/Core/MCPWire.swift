@@ -8,7 +8,8 @@ enum MCPWire {
     static let versions = ["2025-11-25", "2025-06-18", "2025-03-26"]
     static let delimiter = Data("\r\n\r\n".utf8)
     static let bodyLimit = 128 * 1024
-    enum Frame { case more, reject(Int), body(Data) }
+    enum Manual: String { case schema = "/schema", skill = "/skill" }
+    enum Frame { case more, reject(Int), body(Data), manual(Manual) }
 
     static func frame(_ bytes: Data, authority: String, secret: String) -> Frame {
         guard let split = bytes.range(of: delimiter) else {
@@ -22,7 +23,8 @@ enum MCPWire {
         guard lines.count <= 65, let first = lines.first else { return .reject(431) }
         let words = first.components(separatedBy: " ")
         guard words.count == 3, ["HTTP/1.1", "HTTP/1.0"].contains(words[2]) else { return .reject(400) }
-        guard words[1] == "/mcp" else { return .reject(404) }
+        let manual = Manual(rawValue:words[1])
+        guard words[1] == "/mcp" || manual != nil else { return .reject(404) }
         var fields = [String: String]()
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":"), colon != line.startIndex,
@@ -35,6 +37,13 @@ enum MCPWire {
         guard fields["host"] == authority, fields["origin"] == nil || fields["origin"] == "http://" + authority else { return .reject(403) }
         guard !secret.isEmpty, let auth = fields["authorization"], auth.prefix(7).lowercased() == "bearer ",
               DevServerCrypto.constantTimeEquals(String(auth.dropFirst(7)), secret) else { return .reject(401) }
+        if let manual {
+            guard words[0] == "GET" else { return .reject(405) }
+            guard fields["transfer-encoding"] == nil, fields["expect"] == nil,
+                  fields["content-encoding"] == nil, (fields["content-length"] ?? "0") == "0",
+                  split.upperBound == bytes.endIndex else {return .reject(400)}
+            return .manual(manual)
+        }
         guard words[0] == "POST" else { return .reject(405) }
         if let version = fields["mcp-protocol-version"], !versions.contains(version) { return .reject(400) }
         guard fields["transfer-encoding"] == nil, fields["expect"] == nil else { return .reject(400) }
@@ -85,6 +94,7 @@ enum MCPWire {
         return integer(raw) != nil
     }
     enum Action {
+        case manual(Manual)
         case reply(Reply)
         case list(Any)
         case call(Any, String, Object)

@@ -14,6 +14,7 @@ final class GroupEngine: ObservableObject {
     /// 开始群聊：topic 为空表示沿用配置里的目标（等同续话）。
     /// 换了新目标视为新一轮讨论，会清掉旧的发言记录。
     func start(_ state: AppState, topic: String) {
+        if LumoAgentPolicy.localOnly { state.append(.local("本机 Agent 模式暂停群聊，请先关闭本机模式。", origin: "notice")); return }
         guard !state.isRunningContext else { return }
         guard state.isGroupConversation else {
             state.append(.local("当前不是群聊会话，先新建 AI 群聊。", origin: "notice")); return
@@ -40,6 +41,7 @@ final class GroupEngine: ObservableObject {
 
     /// 续话：从已保存的发言接着聊。没有目标或没有成员时给出提示，不静默失败。
     func resume(_ state: AppState) {
+        if LumoAgentPolicy.localOnly { state.append(.local("本机 Agent 模式暂停群聊，请先关闭本机模式。", origin: "notice")); return }
         guard !state.isRunningContext else { return }
         guard state.isGroupConversation else {
             state.append(.local("当前不是群聊会话，先新建 AI 群聊。", origin: "notice")); return
@@ -59,6 +61,7 @@ final class GroupEngine: ObservableObject {
 
     /// 用户插话：先记进群聊记录；正在跑就等下一轮回应，没在跑就用现有目标接着聊。
     func interject(_ state: AppState, text: String) {
+        if LumoAgentPolicy.localOnly { state.append(.local("本机 Agent 模式暂停群聊，请先关闭本机模式。", origin: "notice")); return }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, state.isGroupConversation else { return }
         let id = state.currentID

@@ -22,10 +22,19 @@ final class AskBus: ObservableObject {
     func ask(_ q: Question) async -> String {
         // 同一时间只处理一个
         if waiter != nil { return "error: 已有一个问题在等待回答" }
-        return await withCheckedContinuation { c in
-            waiter = c
-            pending = q
-        }
+        guard !Task.isCancelled else { return "(用户取消了回答)" }
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled { continuation.resume(returning: "(用户取消了回答)"); return }
+                waiter = continuation
+                pending = q
+            }
+        }, onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.pending?.id == q.id else { return }
+                self.cancel()
+            }
+        })
     }
 
     func submit(_ text: String) {

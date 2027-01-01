@@ -1,63 +1,76 @@
 import SwiftUI
+import UIKit
+import BackgroundTasks
 
 @main
 @MainActor
 struct MinisKitApp: App {
-    @StateObject private var shield = LumoShield.shared
-    @StateObject private var ai = AppState.shared
-    @StateObject private var sideload = SideloadStore.shared
-    @Environment(\.scenePhase) private var phase
+    private let launch: LumoLaunchGuard
 
     init() {
-        RenewalScheduler.register()
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            PhoneWatchBridge.shared.activate()
+        launch = LumoLaunchGuard()
+        // 必须在启动结束前注册。恢复进程只应答系统调度，不加载配对或续签存储。
+        if launch.route == .recovery {
+            BGTaskScheduler.shared.register(forTaskWithIdentifier: RenewalScheduler.taskID, using: nil) {
+                $0.setTaskCompleted(success: false)
+            }
+        } else {
+            RenewalScheduler.register()
         }
-        Task { @MainActor in BackgroundProtection.shared.configure() }
     }
 
     var body: some Scene {
-        WindowGroup {
-            RootTabView()
-                .modifier(LumoWelcome())
-                .environmentObject(ai)
-                .environmentObject(sideload)
-                .environmentObject(ThemeStore.shared)
-                .tint(.accentColor)
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                    LumoChatMedia.cache.removeAllObjects()
-                    GuestKitSession.shared.reclaimMemoryForPressure()
-                }
-                .onReceive(MCPServer.shared.$pending) { item in
-                    MCPApprovalPanel.shared.update(shield.locked || shield.masking ? nil:item)
-                }
-                .onChange(of: phase, initial: true) { _, p in
-                    shield.phase(p)
-                    MCPApprovalPanel.shared.update(p == .active && !shield.locked ? MCPServer.shared.pending : nil)
-                    LumoMetrics.shared.activate(p == .active)
-                    let vm = GuestKitSession.shared
-                    if p == .active {
-                        vm.setPaused(false)
-                        if vm.phase == .idle && UserDefaults.standard.bool(forKey: GuestKitConfiguration.autoStartKey) && ToolAccess.level == 2 { vm.start() }
-                    } else if p == .background { vm.setPaused(true) }
-                    if p == .active {
-                        MCPServer.shared.foregroundChanged(true)
-                        Task { await RenewalScheduler.checkOnForeground() }
-                    } else if p == .background {
-                        RenewalScheduler.scheduleNext()
-                        AppState.shared.saveCurrentMessages()
-                        AppState.shared.saveConversations()
-                        AppState.shared.saveMessages()
-                        CodeSessionStore.shared.flush()
-                        MCPServer.shared.foregroundChanged(false)
-                    }
-                }
-                .onChange(of:shield.locked) { _, value in
-                    if !value && phase == .active { MCPApprovalPanel.shared.update(MCPServer.shared.pending) }
-                }
-                .onOpenURL { if !shield.locked { handleIncoming($0) } }
+        WindowGroup { LumoLaunchGate(launch: launch) }
+    }
+}
+
+@MainActor
+private struct LumoLaunchGate: View {
+    @ObservedObject var launch: LumoLaunchGuard
+    @ObservedObject private var shield = LumoShield.shared
+    @Environment(\.scenePhase) private var phase
+    @State private var pendingURL: URL?
+
+    var body: some View {
+        content
+            .onChange(of: phase, initial: true) { _, p in
+                shield.phase(p)
+                launch.phaseChanged(p)
+                if p == .background { pendingURL = nil }
+                launch.startIfReady(p)
+                deliverURLIfReady()
+            }
+            .onChange(of: shield.locked) { _, locked in
+                if locked { pendingURL = nil }
+                else { launch.startIfReady(phase) }
+            }
+            .onOpenURL { url in
+                guard launch.route != .recovery, !shield.locked, !shield.masking else { return }
+                pendingURL = url // 冷启 URL 可能先于首个 active 到达，仅在内存中等待。
+                deliverURLIfReady()
+            }
+    }
+
+    // AnyView 隔开主树的泛型元数据；非正常分支不构造主树，也不创建其状态对象。
+    private var content: AnyView {
+        if launch.route == .normal {
+            return AnyView(LumoNormalRoot(launch: launch)
+                .allowsHitTesting(!shield.locked && !shield.masking)
+                .accessibilityHidden(shield.locked || shield.masking))
         }
+        if launch.route == .recovery && phase == .active && !shield.locked && !shield.masking {
+            return AnyView(LumoRecoveryView(diagnostic: launch.diagnostic) {
+                launch.startIfReady(phase, manual: true)
+            })
+        }
+        return AnyView(Color(uiColor: .systemBackground).ignoresSafeArea())
+    }
+
+    private func deliverURLIfReady() {
+        guard let url = pendingURL, launch.route == .normal, phase == .active,
+              !shield.locked, !shield.masking else { return }
+        pendingURL = nil
+        handleIncoming(url)
     }
 
     /// 从「文件」App 或分享菜单打开 IPA / 证书
@@ -138,6 +151,64 @@ struct MinisKitApp: App {
 }
 
 @MainActor
+private struct LumoNormalRoot: View {
+    let launch: LumoLaunchGuard
+    @StateObject private var ai = AppState.shared
+    @StateObject private var sideload = SideloadStore.shared
+    @ObservedObject private var shield = LumoShield.shared
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        AnyView(RootTabView()
+            .modifier(LumoWelcome())
+            .environmentObject(ai)
+            .environmentObject(sideload)
+            .environmentObject(ThemeStore.shared)
+            .tint(.accentColor))
+            .onAppear { launch.normalRootAppeared(phase) }
+            .task {
+                BackgroundProtection.shared.configure()
+                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                PhoneWatchBridge.shared.activate()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                LumoChatMedia.cache.removeAllObjects()
+                GuestKitSession.shared.reclaimMemoryForPressure()
+            }
+            .onReceive(MCPServer.shared.$pending) { item in
+                MCPApprovalPanel.shared.update(canPresent ? item : nil)
+            }
+            .onChange(of: canPresent) { _, allowed in
+                MCPApprovalPanel.shared.update(allowed ? MCPServer.shared.pending : nil)
+            }
+            .onChange(of: phase, initial: true) { _, p in normalPhase(p) }
+    }
+
+    private var canPresent: Bool {
+        phase == .active && !shield.locked && !shield.masking
+    }
+
+    private func normalPhase(_ p: ScenePhase) {
+        LumoMetrics.shared.activate(p == .active)
+        let vm = GuestKitSession.shared
+        if p == .active {
+            vm.setPaused(false)
+            if vm.phase == .idle && UserDefaults.standard.bool(forKey: GuestKitConfiguration.autoStartKey) && ToolAccess.level == 2 { vm.start() }
+            MCPServer.shared.foregroundChanged(true)
+            Task { await RenewalScheduler.checkOnForeground() }
+        } else if p == .background {
+            vm.setPaused(true)
+            RenewalScheduler.scheduleNext()
+            AppState.shared.saveCurrentMessages()
+            AppState.shared.saveConversations()
+            AppState.shared.saveMessages()
+            CodeSessionStore.shared.flush()
+            MCPServer.shared.foregroundChanged(false)
+        }
+    }
+}
+
+@MainActor
 /// iOS 26 用系统液态玻璃；低版本用毛玻璃兜底
 struct TabBarGlass: ViewModifier {
     @ViewBuilder
@@ -152,8 +223,7 @@ struct TabBarGlass: ViewModifier {
     }
 }
 
-import UIKit
-
+@MainActor
 struct RootTabView: View {
     @EnvironmentObject var st: AppState
     /// 开发者选项里的强制外观
@@ -293,33 +363,31 @@ struct RootTabView: View {
     }
 
     /// 各主题桌面：同一个视图在竖屏 / 横屏都保持挂载，所以已打开的窗口状态不会因旋转丢失
-    @ViewBuilder
-    private var desktopRoot: some View {
+    private var desktopRoot: AnyView {
         switch theme.theme {
         case .workbench:
-            ComputerDesk(toCode: { selectedTab.wrappedValue = 4 })
-                .preferredColorScheme(devScheme ?? prefs.colorScheme)
-        case .pseudo:   PseudoSystemView()
-        case .macos:    MacShell()
-        case .win95:    WinDesktop(xp: false)
-        case .winxp:    WinDesktop(xp: true)
-        case .linux:    LinuxDesktop()
-        case .material: MaterialDesktop()
-        case .standard: EmptyView()
+            return AnyView(ComputerDesk(toCode: { selectedTab.wrappedValue = 4 })
+                .preferredColorScheme(devScheme ?? prefs.colorScheme))
+        case .pseudo:   return AnyView(PseudoSystemView())
+        case .macos:    return AnyView(MacShell())
+        case .win95:    return AnyView(WinDesktop(xp: false))
+        case .winxp:    return AnyView(WinDesktop(xp: true))
+        case .linux:    return AnyView(LinuxDesktop())
+        case .material: return AnyView(MaterialDesktop())
+        case .standard: return AnyView(EmptyView())
         }
     }
 
-    private var phoneTabs: some View {
-        TabView(selection: selectedTab) {
-            Group {
-                if editMode {
-                    NavigationStack { CreativePage() }
-                } else {
-                    NavigationStack { ChatView() }
-                }
-            }
-            .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right.fill") }
-            .tag(0)
+    private var conversationTab: AnyView {
+        if editMode { return AnyView(NavigationStack { CreativePage() }) }
+        return AnyView(NavigationStack { ChatView() })
+    }
+
+    private var phoneTabs: AnyView {
+        AnyView(TabView(selection: selectedTab) {
+            conversationTab
+                .tabItem { Label("对话", systemImage: "bubble.left.and.bubble.right.fill") }
+                .tag(0)
 
             NavigationStack { TasksView() }
                 .tabItem { Label("任务", systemImage: "square.stack.3d.up.fill") }
@@ -346,10 +414,9 @@ struct RootTabView: View {
                     Label("创造", systemImage: "paintbrush.fill")
                 }
                 .tag(5)
-
         }
         .tint(palette == 5 && wallpaper.image != nil ? wallpaper.accent : LumoPalette.tint(palette))
         .modifier(TabBarGlass())
-        .preferredColorScheme(devScheme ?? prefs.colorScheme)
+        .preferredColorScheme(devScheme ?? prefs.colorScheme))
     }
 }

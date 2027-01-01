@@ -110,6 +110,9 @@ extension LLMService {
         req.setValue("application/json",forHTTPHeaderField:"Content-Type")
         req.setValue("application/json",forHTTPHeaderField:"Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject:body)
+        #if canImport(UIKit)
+        try LumoAgentPolicy.requireNetwork()
+        #endif
         let (data, response) = try await session.data(for:req)
         try Task.checkCancellation()
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0

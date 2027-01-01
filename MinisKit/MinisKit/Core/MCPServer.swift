@@ -270,6 +270,17 @@ import WebKit
         switch action {
         case .reply(let reply): send(reply,key)
         case .list(let id): send(.result(id,["tools":tools.map(\.definition)]),key)
+        case .manual(let kind):
+            guard foreground, !LumoShield.shared.locked, !LumoShield.shared.masking else {send(.init(403),key);return}
+            let entries = tools
+            let info: MCPWire.Object
+            switch kind {
+            case .schema: info = ["protocols": MCPWire.versions, "tools": entries.map(\.definition)]
+            case .skill: info = ["name":"Lumo", "transport":"POST /mcp", "version":MCPWire.versions[0],
+                                 "allowedTools": entries.map(\.name),"requiresApproval": entries.filter(\.needsApproval).map(\.name),
+                                 "instructions":"Use initialize then tools/list. Only granted Lumo tools are available. Keep the app active. No system UI automation. Confirm before side effects and do not retry uncertain writes."]
+            }
+            send(.init(200,info),key)
         case .cancel(let id):
             if running != nil, origin == peer, callID == requestKey(id) { cancelRunningFromClient() }
             if sockets[key] != nil { send(.init(202),key) }

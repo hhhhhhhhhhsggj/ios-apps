@@ -30,6 +30,7 @@ struct LumoWorkPlanView: View {
     var body: some View {
         List {
             if let incoming { shortcutSection(incoming) }
+            LumoAgentWorkbenchLinks()
             planSection
             artifactSection
             LumoAgentCollabSection()

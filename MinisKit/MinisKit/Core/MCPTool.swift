@@ -73,7 +73,9 @@ enum MCPGrant: String, CaseIterable, Identifiable {
                 list.append(Self(spec:spec, grant:g))
             }
         }
-        return list
+        return list.filter { item in
+            !LumoToolToggles.disabled.contains(item.name) && (!LumoAgentPolicy.localOnly || item.name == "linux_status" || item.name == "local_generate")
+        }
     }
 
     /// Schema validation is enforced server-side, independent of client behavior.

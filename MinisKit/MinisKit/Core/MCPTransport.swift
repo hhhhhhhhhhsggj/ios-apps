@@ -207,6 +207,10 @@ final class MCPTransport {
         case .reject(let status):
             if status == 401 || status == 403 { refusal(link.epoch, status) }
             respond(link, MCPWire.Reply(status))
+        case .manual(let kind):
+            link.buffer = Data()
+            arm(link, writeSeconds)
+            push(.action(epoch: link.epoch, key: link.key, peer: link.peer, action: .manual(kind)))
         case .body(let body):
             // 解析在传输队列上完成；主线程只拿结果并复核 epoch / 连接。
             let action = MCPWire.parse(body)

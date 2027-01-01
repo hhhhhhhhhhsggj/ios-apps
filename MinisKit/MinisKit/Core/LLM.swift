@@ -319,6 +319,9 @@ actor LLMService {
         Self.applyHeaders(&req, p.extraHeaders)
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        #if canImport(UIKit)
+        try LumoAgentPolicy.requireNetwork()
+        #endif
         let (data, resp) = try await session.data(for: req)
         try checkHTTP(resp, data)
 
@@ -451,6 +454,9 @@ actor LLMService {
         Self.applyHeaders(&req, p.extraHeaders)
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        #if canImport(UIKit)
+        try LumoAgentPolicy.requireNetwork()
+        #endif
         let (data, resp) = try await session.data(for: req)
         try checkHTTP(resp, data)
 
@@ -581,6 +587,9 @@ actor LLMService {
         Self.applyHeaders(&req, p.extraHeaders)
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
+        #if canImport(UIKit)
+        try LumoAgentPolicy.requireNetwork()
+        #endif
         let (data, resp) = try await session.data(for: req)
         try checkHTTP(resp, data)
 
@@ -692,6 +701,9 @@ actor LLMService {
 
         var req = URLRequest(url: url)
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        #if canImport(UIKit)
+        try LumoAgentPolicy.requireNetwork()
+        #endif
         let (data, resp) = try await session.data(for: req)
         try checkHTTP(resp, data)
 
@@ -923,6 +935,9 @@ actor LLMService {
             var r = URLRequest(url: u)
             r.timeoutInterval = 25
             r.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            #if canImport(UIKit)
+            try LumoAgentPolicy.requireNetwork()
+            #endif
             let (d, resp) = try await session.data(for: r)
             try checkHTTP(resp, d)
             guard let obj = try JSONSerialization.jsonObject(with: d) as? [String: Any]
@@ -943,6 +958,9 @@ actor LLMService {
             r.timeoutInterval = 25
             r.setValue(key, forHTTPHeaderField: "x-api-key")
             r.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            #if canImport(UIKit)
+            try LumoAgentPolicy.requireNetwork()
+            #endif
             let (d, resp) = try await session.data(for: r)
             try checkHTTP(resp, d)
             guard let obj = try JSONSerialization.jsonObject(with: d) as? [String: Any],
@@ -957,6 +975,9 @@ actor LLMService {
             }
             var r = URLRequest(url: u)
             r.timeoutInterval = 25
+            #if canImport(UIKit)
+            try LumoAgentPolicy.requireNetwork()
+            #endif
             let (d, resp) = try await session.data(for: r)
             try checkHTTP(resp, d)
             guard let obj = try JSONSerialization.jsonObject(with: d) as? [String: Any],

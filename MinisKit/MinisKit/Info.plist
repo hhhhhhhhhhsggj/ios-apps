@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>Lumo Demo</string>
+    <string>lumo-demo</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -19,7 +19,7 @@
     <key>CFBundleShortVersionString</key>
     <string>1.8.1</string>
     <key>CFBundleVersion</key>
-    <string>17</string>
+    <string>18</string>
     <key>CFBundleSupportedPlatforms</key>
     <array>
         <string>iPhoneOS</string>
@@ -68,6 +68,8 @@
     <string>读写提醒事项</string>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>在你调用定位工具或主动开启后台保护时使用定位。保护模式仅请求低精度更新，不记录轨迹。</string>
+    <key>NSCameraUsageDescription</key>
+    <string>仅在你点击拍照后使用相机，将照片加入聊天草稿；不会自动发送。</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>选择图片用于文字识别</string>
     <key>NSFaceIDUsageDescription</key>

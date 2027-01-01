@@ -8,7 +8,7 @@ code=[p for p in app.rglob('*') if not p.is_symlink() and ((p.is_dir() and p.suf
 for p in [*sorted(code,key=order),app]:
     if p.suffix in ('.appex','.app'):
         info=plistlib.loads((p/'Info.plist').read_bytes()); v=info['CFBundleShortVersionString'];b=info['CFBundleVersion']
-        if (v,b)!=('1.8.1','17'):raise ValueError((p.name,v,b))
+        if (v,b)!=('1.8.1','18'):raise ValueError((p.name,v,b))
         print('Version:',p.name,v,b)
     subprocess.run(['codesign','--force','--sign','-','--timestamp=none',str(p)],check=True)
     subprocess.run(['codesign','--verify','--strict',str(p)],check=True)

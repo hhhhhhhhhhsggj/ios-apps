@@ -27,10 +27,78 @@ final class BrowserBus: NSObject, ObservableObject {
     /// 页面正文只由用户明确点击“把这一页交给 AI”时生成，不作为自动状态推送。
     /// 最近操作记录（给用户看 AI 在干什么）
     @Published var actions: [String] = []
-    /// AI 正在操作：锁定界面，防止误触打断
-    @Published var isAIDriving = false
-
+    /// 单次工具忙碌与用户独占是两种状态。关闭、最小化、工具结束都不会交还控制权。
+    @Published private(set) var isAIDriving = false
+    @Published private(set) var isUserInControl = false
+    private var generation: UInt64 = 0
+    private var navigationID: UInt64 = 0
+    private var currentNavigation: WKNavigation?
+    private let retired = NSHashTable<WKNavigation>(options: [.weakMemory, .objectPointerPersonality])
     private let isolated: Bool
+
+    static let pausedReceipt = "error: 用户已接管内置浏览器，自动化已停止。请等待用户手动交还，不要重试。"
+    private var unavailable: String {
+        if isUserInControl { return Self.pausedReceipt }
+        return Task.isCancelled ? "error: 浏览器操作已取消" : "error: 浏览器正在执行其他操作"
+    }
+
+    func takeControl() {
+        guard !isolated, !isUserInControl else { return }
+        generation &+= 1
+        isUserInControl = true
+        isAIDriving = false
+        retireNavigation()
+        webView.stopLoading()
+        loading = false
+        urlText = webView.url?.absoluteString ?? urlText
+        note("已停止浏览器自动化")
+    }
+
+    func handBack() {
+        guard !isolated, isUserInControl else { return }
+        isUserInControl = false
+        note("已交还，等待新操作")
+    }
+
+    /// 仅可见浏览器串行执行工具。交还不复用旧代的结果或 defer。
+    private var canAutomate: Bool {
+        isolated || (!isUserInControl && !isAIDriving && !Task.isCancelled)
+    }
+
+    private func beginAutomation() -> UInt64? {
+        guard canAutomate else { return nil }
+        isAIDriving = true
+        return generation
+    }
+
+    private func isCurrent(_ ticket: UInt64) -> Bool {
+        isolated || (!isUserInControl && generation == ticket && !Task.isCancelled)
+    }
+
+    private func endAutomation(_ ticket: UInt64) {
+        if generation == ticket { isAIDriving = false }
+    }
+
+    /// 每次新导航也使旧回环地址解析失效；弱引用不会保留已淘汰的 WebKit 对象。
+    private func retireNavigation() {
+        guard !isolated else { return }
+        navigationID &+= 1
+        if let currentNavigation { retired.add(currentNavigation) }
+        currentNavigation = nil
+    }
+
+    private func track(_ navigation: WKNavigation?) {
+        guard !isolated, let navigation, !retired.contains(navigation), navigation !== currentNavigation else { return }
+        retireNavigation()
+        currentNavigation = navigation
+    }
+
+    private func accepts(_ navigation: WKNavigation?) -> Bool {
+        if isolated { return true }
+        guard let navigation else { return false }
+        return !retired.contains(navigation) && navigation === currentNavigation
+    }
+
     /// 用户浏览器的视口脚本（隔离实例不持有）。换视口时只精确移除这一条，不动其它用户脚本。
     private var viewportUserScript: WKUserScript?
     override convenience init() { self.init(isolated: false) }
@@ -93,7 +161,7 @@ final class BrowserBus: NSObject, ObservableObject {
     /// · 回环地址（DevHTTPServer 提供的 work/Sites）：走持久回环服务加载，**不**自动弹出浮窗；用户点浏览器入口才查看；
     /// · 其它网址：调用方（open_url 的 show:true 分支）已明确要求展示，因此这里展示浮窗。
     func open(_ raw: String, title: String? = nil) {
-        guard let u = Self.normalize(raw) else { return }
+        guard canAutomate, let u = Self.normalize(raw) else { return }
         if Self.isLoopbackOrigin(u) {
             openLocalSite(u, reveal: false)
             return
@@ -101,17 +169,47 @@ final class BrowserBus: NSObject, ObservableObject {
         siteError = nil
         urlText = u.absoluteString
         reveal()
-        webView.load(URLRequest(url: u))
+        track(webView.load(URLRequest(url: u)))
     }
 
     /// 打开工作区里的本地文件（html / svg / 图片）——这是本地预览本身，直接展示。
     func openFile(_ u: URL, reveal: Bool = true) {
+        guard canAutomate else { return }
         siteError = nil
         urlText = u.absoluteString
         let dir = u.deletingLastPathComponent()
         if reveal { self.reveal() }
-        webView.loadFileURL(u, allowingReadAccessTo: dir)
-        note("打开本地文件 \(u.lastPathComponent)")
+        track(webView.loadFileURL(u, allowingReadAccessTo: dir))
+        note("打开本地文件")
+    }
+
+    /// 仅原生地址栏调用。人工指令不进入模型工具，不拼接回执，也不会解除接管。
+    func browseByUser(_ raw: String) -> Bool {
+        guard !isolated, !isAIDriving, let u = Self.normalize(raw),
+              let scheme = u.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              u.host != nil, u.user == nil, u.password == nil else { return false }
+        siteError = nil
+        hasUnseenPage = false
+        urlText = u.absoluteString
+        if Self.isLoopbackOrigin(u) {
+            openLocalSite(u, reveal: false)
+            hasUnseenPage = false
+        } else {
+            track(webView.load(URLRequest(url: u)))
+        }
+        return true
+    }
+
+    func backByUser() {
+        guard !isolated, !isAIDriving, webView.canGoBack else { return }
+        siteError = nil
+        track(webView.goBack())
+    }
+
+    func forwardByUser() {
+        guard !isolated, !isAIDriving, webView.canGoForward else { return }
+        siteError = nil
+        track(webView.goForward())
     }
 
     /// 展示浮窗（用户点击浏览器入口 / 调用方明确要求展示）。
@@ -141,33 +239,36 @@ final class BrowserBus: NSObject, ObservableObject {
     /// 服务已在运行时复用当前端口；未运行则在默认端口启动并保持运行，直到用户在服务面板手动停止。
     /// 端口被占用等错误会写入 `siteError` 并显示错误页，明确告知用户，不伪装成已连接。
     private func openLocalSite(_ url: URL, reveal show: Bool) {
+        retireNavigation()
+        let request = navigationID
         let path = url.path.isEmpty ? "/" : url.path
         loading = true
         siteError = nil
         hasUnseenPage = !show
         Task { @MainActor [weak self] in
+            guard self?.navigationID == request else { return }
             do {
                 let target = try await Task.detached(priority: .userInitiated) {
                     try DevHTTPServer.shared.siteURL(relativePath: path)
                 }.value
-                guard let self else { return }
+                guard let self, self.navigationID == request else { return }
                 self.loading = false
                 self.siteError = nil
                 self.urlText = target.absoluteString
                 if show { self.reveal() }
-                self.webView.load(URLRequest(url: target))
-                self.note("打开本地站点 \(path)")
+                self.track(self.webView.load(URLRequest(url: target)))
+                self.note("打开本地站点")
             } catch {
-                guard let self else { return }
+                guard let self, self.navigationID == request else { return }
                 let text = error.localizedDescription
                 self.loading = false
                 self.siteError = text
                 self.pageTitle = "本机服务未就绪"
                 self.urlText = "about:blank"
-                self.note("本地站点未能打开：\(text)")
+                self.note("本地站点未能打开")
                 // 端口冲突必须让用户看到，所以这里主动展示错误页。
                 self.reveal()
-                self.webView.loadHTMLString(Self.siteErrorHTML(text), baseURL: nil)
+                self.track(self.webView.loadHTMLString(Self.siteErrorHTML(text), baseURL: nil))
             }
         }
     }
@@ -191,13 +292,26 @@ final class BrowserBus: NSObject, ObservableObject {
         if actions.count > 40 { actions.removeFirst(20) }
     }
 
-    /// 仅在用户明确点击按钮后读取并返回页面内容；不修改 ChatEngine.draft。
+    /// 单独的用户指令，不随交还触发；不附加地址、标题或输入内容。
     func handoffToAI(limit: Int = 3000) async -> String {
+        let ticket = generation
+        guard canAutomate else { return unavailable }
         let text = await readText(limit: limit)
-        let title = pageTitle
-        let url = urlText
-        closeByUser()
-        return "【当前页面】\(title)\n\(url)\n\n\(text)"
+        guard isCurrent(ticket) else { return Self.pausedReceipt }
+        guard !text.hasPrefix("error:") else { return text }
+        return "【当前页面】\n\n\(text)"
+    }
+
+    func prepareDraftByUser() {
+        guard !isolated, canAutomate else { return }
+        let ticket = generation
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrent(ticket) else { return }
+            let page = await self.handoffToAI()
+            guard self.isCurrent(ticket), page.hasPrefix("【当前页面】") else { return }
+            ChatEngine.shared.draft = page
+            self.closeByUser()
+        }
     }
 
     static func normalize(_ raw: String) -> URL? {
@@ -219,47 +333,50 @@ final class BrowserBus: NSObject, ObservableObject {
     /// AI 发起的导航：默认**不**弹出浮窗（`reveal` 默认 false），只把页面准备在后台，用户点击浏览器入口即可查看。
     /// 浮窗不会因为工具返回而关闭，也不会因为工具结束被系统 sheet 收起（见 `isOpen` 的写入规则）。
     func navigate(_ raw: String, reveal show: Bool = false) async -> String {
-        isAIDriving = true
-        defer { isAIDriving = false }
+        guard let ticket = beginAutomation() else { return unavailable }
+        defer { endAutomation(ticket) }
         guard let u = Self.normalize(raw) else { return "error: url 无效" }
-        if Self.isLoopbackOrigin(u) {
+        let local = Self.isLoopbackOrigin(u)
+        if local {
             openLocalSite(u, reveal: show)
-            for _ in 0..<12 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                if !loading { break }
-            }
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            if let error = siteError {
-                return "error: 本机站点未能打开：\(error)"
-            }
-            let siteTitle = webView.title ?? pageTitle
-            pageTitle = siteTitle
-            return "已在本机回环端口打开：\(urlText)（\(siteTitle)）"
+        } else {
+            siteError = nil
+            urlText = u.absoluteString
+            loading = true
+            hasUnseenPage = !show
+            track(webView.load(URLRequest(url: u)))
+            if show { reveal() }
         }
-        siteError = nil
-        urlText = u.absoluteString
-        loading = true
-        hasUnseenPage = !show
-        webView.load(URLRequest(url: u))
-        if show { reveal() }
-        // 等页面基本就绪
         for _ in 0..<12 {
             try? await Task.sleep(nanoseconds: 250_000_000)
+            guard isCurrent(ticket) else { return Self.pausedReceipt }
             if !loading { break }
         }
-        try? await Task.sleep(nanoseconds: 400_000_000)
-        let t = webView.title ?? "(无标题)"
+        try? await Task.sleep(nanoseconds: local ? 300_000_000 : 400_000_000)
+        guard isCurrent(ticket) else { return Self.pausedReceipt }
+        if local, let error = siteError {
+            return "error: 本机站点未能打开：\(error)"
+        }
+        let t = webView.title ?? (local ? pageTitle : "(无标题)")
         pageTitle = t
-        note("打开 \(u.host ?? "")")
-        // 导航只返回状态；正文必须由 browser_text/browser_* 明确请求，避免污染聊天框。
-        return "已打开网页：\(t)（正文未读取；需要内容时再调用 browser_text；界面未自动弹出，点浏览器按钮可查看）"
+        if local { return "已在本机回环端口打开" }
+        note("打开网页")
+        // 共享页的工具状态不包含可能由站点回显的标题。
+        let title = isolated ? "：\(t)" : ""
+        return "已打开网页\(title)（正文未读取；需要内容时再调用 browser_text；界面未自动弹出，点浏览器按钮可查看）"
     }
 
-    func evaluate(_ js: String) async -> String {
-        await withCheckedContinuation { c in
-            webView.evaluateJavaScript(js) { result, error in
+    /// 仅运行本类内的固定脚本。WebKit 已经收到的脚本无法撤回，先检查代际再解包结果。
+    private func evaluate(_ js: String, ticket: UInt64) async -> String {
+        guard isCurrent(ticket) else { return Self.pausedReceipt }
+        return await withCheckedContinuation { c in
+            webView.evaluateJavaScript(js) { [weak self] result, error in
+                guard let self, self.isCurrent(ticket) else {
+                    c.resume(returning: Self.pausedReceipt)
+                    return
+                }
                 if let e = error {
-                    c.resume(returning: "error: \(e.localizedDescription)")
+                    c.resume(returning: self.isolated ? "error: \(e.localizedDescription)" : "error: 页面操作失败")
                 } else if let r = result {
                     c.resume(returning: "\(r)")
                 } else {
@@ -269,9 +386,43 @@ final class BrowserBus: NSObject, ObservableObject {
         }
     }
 
-    /// 取正文（含可见链接）
+    /// 仅取可见正文和链接，先跳过表单、编辑器和消息日志，再访问文本节点。
+    private static func visibleTextScript(limit: Int) -> String {
+        """
+        (function(){
+          const root = document.body;
+          if (!root) return '';
+          const limit = \(min(max(limit, 1), 30000));
+          const skip = 'script,style,noscript,template,form,input,textarea,select,option,output,datalist,[contenteditable],[role=textbox],[role=searchbox],[role=combobox],[role=log],[aria-hidden=true],[hidden]';
+          const visible = el => !el.closest(skip) && el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+          const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          let text = '', node;
+          const links = new Map();
+          while (text.length < limit && (node = walk.nextNode())) {
+            const el = node.parentElement;
+            if (!el || !visible(el)) continue;
+            const line = node.data.trim();
+            if (!line) continue;
+            text += line.slice(0, limit - text.length) + '\\n';
+            const a = el.closest('a[href]');
+            if (a && links.size < 30 && !links.has(a)) {
+              try {
+                const url = new URL(a.href);
+                if (url.protocol === 'https:' || url.protocol === 'http:') {
+                  links.set(a, '- ' + line.slice(0, 40) + ' → ' + (url.origin + url.pathname).slice(0, 300));
+                }
+              } catch (_) {}
+            }
+          }
+          return text.slice(0, limit) + '\\n\\n[链接]\\n' + Array.from(links.values()).join('\\n');
+        })()
+        """
+    }
+
     func readText(limit: Int = 6000) async -> String {
-        let js = """
+        guard let ticket = beginAutomation() else { return unavailable }
+        defer { endAutomation(ticket) }
+        let js = isolated ? """
         (function(){
           var t = document.body ? document.body.innerText : '';
           var links = Array.from(document.querySelectorAll('a[href]'))
@@ -281,16 +432,17 @@ final class BrowserBus: NSObject, ObservableObject {
               .join('\\n');
           return (t || '').slice(0, \(limit)) + '\\n\\n[链接]\\n' + links;
         })()
-        """
-        isAIDriving = true
-        defer { isAIDriving = false }
-        let r = await evaluate(js)
+        """ : Self.visibleTextScript(limit: limit)
+        let r = await evaluate(js, ticket: ticket)
+        guard isCurrent(ticket) else { return Self.pausedReceipt }
         note("读取正文")
         return r
     }
 
     func click(_ selector: String) async -> String {
-        let js = """
+        guard let ticket = beginAutomation() else { return unavailable }
+        defer { endAutomation(ticket) }
+        let js = isolated ? """
         (function(){
           var sel = \(Self.jsString(selector));
           var el = document.querySelector(sel);
@@ -303,50 +455,74 @@ final class BrowserBus: NSObject, ObservableObject {
           el.click();
           return 'clicked: ' + ((el.innerText||el.value||el.tagName) + '').trim().slice(0,40);
         })()
+        """ : """
+        (function(){
+          const sel = \(Self.jsString(selector));
+          let el;
+          try { el = document.querySelector(sel); } catch (_) {}
+          if (!el && sel) {
+            el = Array.from(document.querySelectorAll('a,button,[role=button]')).find(e =>
+              !e.closest('[contenteditable],[role=textbox]') && !e.querySelector('input,textarea,select,[contenteditable]') && (e.innerText || '').trim().includes(sel));
+          }
+          if (!el) return 'not found';
+          el.scrollIntoView({block:'center'});
+          el.click();
+          return 'clicked';
+        })()
         """
-        isAIDriving = true
-        defer { isAIDriving = false }
-        let r = await evaluate(js)
+        let r = await evaluate(js, ticket: ticket)
+        guard isCurrent(ticket) else { return Self.pausedReceipt }
         try? await Task.sleep(nanoseconds: 700_000_000)
-        note("点击 \(selector)")
+        guard isCurrent(ticket) else { return Self.pausedReceipt }
+        note("点击")
         return r
     }
 
     func typeText(_ selector: String, _ value: String) async -> String {
+        guard let ticket = beginAutomation() else { return unavailable }
+        defer { endAutomation(ticket) }
         let js = """
         (function(){
           var sel = \(Self.jsString(selector));
           var val = \(Self.jsString(value));
           var el = document.querySelector(sel);
-          if (!el) return 'not found: ' + sel;
+          const isolated = \(isolated ? "true" : "false");
+          if (!el) return isolated ? 'not found: ' + sel : 'not found';
+          if (!isolated && el.matches('input[type=password],input[type=hidden],input[type=file],[autocomplete*=password],[autocomplete=one-time-code]')) return 'error: 此处需要手动输入';
           el.focus();
           el.value = val;
           el.dispatchEvent(new Event('input', {bubbles:true}));
           el.dispatchEvent(new Event('change', {bubbles:true}));
-          return 'typed into ' + sel;
+          return isolated ? 'typed into ' + sel : 'typed';
         })()
         """
-        isAIDriving = true
-        defer { isAIDriving = false }
-        let r = await evaluate(js)
-        note("输入 \(selector)")
+        let r = await evaluate(js, ticket: ticket)
+        guard isCurrent(ticket) else { return Self.pausedReceipt }
+        note("输入")
         return r
     }
 
     func scroll(_ dy: Int) async -> String {
-        isAIDriving = true
-        defer { isAIDriving = false }
-        let r = await evaluate("window.scrollBy(0, \(dy)); String(window.scrollY)")
+        guard let ticket = beginAutomation() else { return unavailable }
+        defer { endAutomation(ticket) }
+        let r = await evaluate("window.scrollBy(0, \(dy)); String(window.scrollY)", ticket: ticket)
+        guard isCurrent(ticket) else { return Self.pausedReceipt }
         note("滚动 \(dy)")
         return "scrollY = \(r)"
     }
 
     func goBack() async -> String {
-        if webView.canGoBack { webView.goBack(); return "已后退" }
+        guard canAutomate else { return unavailable }
+        if webView.canGoBack { track(webView.goBack()); return "已后退" }
         return "没有上一页"
     }
 
-    func reload() { webView.reload() }
+    /// 原生刷新按钮和浏览器偏好页的重载；不是模型工具。
+    func reload() {
+        guard !isAIDriving else { return }
+        siteError = nil
+        track(webView.reload())
+    }
 
     static func jsString(_ s: String) -> String {
         let d = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data()
@@ -373,32 +549,33 @@ extension BrowserBus: WKNavigationDelegate {
         decisionHandler(allowed ? .allow : .cancel)
     }
 
-    nonisolated func webView(_ webView: WKWebView,
-                             didStartProvisionalNavigation navigation: WKNavigation!) {
-        Task { @MainActor in
-            self.loading = true
-            self.urlText = webView.url?.absoluteString ?? self.urlText
-        }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        // 站内链接和手势也会产生新导航；只拒绝已经失效的导航对象。
+        track(navigation)
+        guard accepts(navigation) else { return }
+        loading = true
+        urlText = webView.url?.absoluteString ?? urlText
     }
 
-    nonisolated func webView(_ webView: WKWebView,
-                             didFinish navigation: WKNavigation!) {
-        Task { @MainActor in
-            self.loading = false
-            self.pageTitle = webView.title ?? "网页"
-            self.urlText = webView.url?.absoluteString ?? self.urlText
-        }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard accepts(navigation) else { return }
+        loading = false
+        pageTitle = webView.title ?? "网页"
+        urlText = webView.url?.absoluteString ?? urlText
+        retireNavigation()
     }
 
-    nonisolated func webView(_ webView: WKWebView,
-                             didFail navigation: WKNavigation!, withError error: Error) {
-        Task { @MainActor in self.loading = false }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard accepts(navigation) else { return }
+        loading = false
+        retireNavigation()
     }
 
-    nonisolated func webView(_ webView: WKWebView,
-                             didFailProvisionalNavigation navigation: WKNavigation!,
-                             withError error: Error) {
-        Task { @MainActor in self.loading = false }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        guard accepts(navigation) else { return }
+        loading = false
+        retireNavigation()
     }
 }
 
@@ -410,129 +587,125 @@ struct BrowserPanel: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
+/// 两个浏览器入口共享控制栏。交还需单独确认，避免连点把刚停止的自动化重新放行。
+@MainActor
+struct BrowserControlBar: View {
+    @ObservedObject private var bus = BrowserBus.shared
+    @State private var confirmReturn = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Label(bus.isUserInControl ? "你在控制" : (bus.isAIDriving ? "AI 正在操作" : "AI 待命"),
+                  systemImage: bus.isUserInControl ? "hand.raised.fill" : "sparkles")
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            if bus.isUserInControl {
+                Button("交还给 AI") { confirmReturn = true }
+                    .confirmationDialog("允许 AI 再次操作、读取这个页面？", isPresented: $confirmReturn, titleVisibility: .visible) {
+                        Button("交还给 AI") { bus.handBack() }
+                        Button("继续手动浏览", role: .cancel) {}
+                    } message: {
+                        Text("请先离开含私人消息的页面。交还不会发送页面，也不会重放已停止的操作。")
+                    }
+            } else {
+                Button(role: .destructive) { bus.takeControl() } label: {
+                    Label("停止并接管", systemImage: "stop.circle.fill")
+                }
+                .accessibilityHint("停止自动化，禁止 AI 操作和读取这个浏览器，直到手动交还")
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .buttonStyle(.bordered)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 44)
+        .background(Color(.secondarySystemBackground))
+    }
+}
+
+@MainActor
+struct BrowserHistoryControls: View {
+    @ObservedObject private var bus = BrowserBus.shared
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button { bus.backByUser() } label: {
+                Image(systemName: "chevron.backward").frame(width: 34, height: 40)
+            }
+            .disabled(!bus.webView.canGoBack)
+            .accessibilityLabel("后退")
+            Button { bus.forwardByUser() } label: {
+                Image(systemName: "chevron.forward").frame(width: 34, height: 40)
+            }
+            .disabled(!bus.webView.canGoForward)
+            .accessibilityLabel("前进")
+            Button { bus.reload() } label: {
+                Image(systemName: "arrow.clockwise").frame(width: 34, height: 40)
+            }
+            .accessibilityLabel("重新载入")
+        }
+        .disabled(bus.isAIDriving)
+    }
+}
+
 @MainActor
 struct WebSheet: View {
     @ObservedObject private var bus = BrowserBus.shared
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
+    @FocusState private var editing: Bool
+    @State private var invalidAddress = false
+    private let floating: Bool
 
-    // MARK: 状态栏
-
-    @ViewBuilder
-    private var statusBar: some View {
-        if bus.isAIDriving || !bus.actions.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                if bus.isAIDriving {
-                    HStack(spacing: 5) {
-                        Circle().fill(Color.green).frame(width: 5, height: 5)
-                        Text("AI 正在操作")
-                            .font(.system(size: 10, weight: .medium))
-                        Spacer()
-                        Text("界面已锁定")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                ForEach(Array(bus.actions.suffix(2)), id: \.self) { a in
-                    HStack(spacing: 5) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 8))
-                        Text(a).font(.system(size: 10)).lineLimit(1)
-                        Spacer()
-                    }
-                }
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(Color(.secondarySystemBackground).opacity(0.6))
-        }
+    init(floating: Bool = false) {
+        self.floating = floating
     }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // 地址栏
+                BrowserControlBar()
                 HStack(spacing: 6) {
-                    Button {
-                        Task { _ = await bus.goBack() }
-                    } label: {
-                        Image(systemName: "chevron.backward")
-                    }
-                    .disabled(!bus.webView.canGoBack)
-
-                    Button {
-                        bus.reload()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-
+                    BrowserHistoryControls()
                     TextField("网址", text: $address)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                         .font(.system(size: 13))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color(.secondarySystemBackground),
-                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .textFieldStyle(.roundedBorder)
+                        .focused($editing)
+                        .disabled(bus.isAIDriving)
                         .onSubmit {
-                            // 用户在界面上主动输入地址：属于用户操作，直接展示当前浮窗。
-                            bus.reveal()
-                            _ = Task { await bus.navigate(address, reveal: true) }
+                            invalidAddress = !bus.browseByUser(address)
+                            if !invalidAddress { editing = false }
                         }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-
-                statusBar
+                if invalidAddress {
+                    Text("请输入有效的 http 或 https 地址").font(.caption).foregroundStyle(.red)
+                } else if !bus.lastAction.isEmpty && !bus.isUserInControl && !floating {
+                    Text(bus.lastAction).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                }
 
                 ZStack(alignment: .top) {
                     BrowserPanel(webView: bus.webView)
-
-                    // AI 操控期间拦截点击，避免误触打断
-                    if bus.isAIDriving {
-                        Color.black.opacity(0.04)
-                            .contentShape(Rectangle())
-                            .onTapGesture { }
-                            .overlay(alignment: .bottom) {
-                                HStack(spacing: 6) {
-                                    ProgressView().scaleEffect(0.7)
-                                    Text("AI 正在操作，请勿打扰")
-                                        .font(.system(size: 11, weight: .medium))
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .padding(.bottom, 16)
-                            }
-                    }
-
+                        .allowsHitTesting(!bus.isAIDriving)
+                        .accessibilityHidden(bus.isAIDriving)
                     if bus.loading {
-                        ProgressView()
-                            .padding(16)
-                            .background(.ultraThinMaterial,
-                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .padding(.top, 40)
+                        ProgressView().padding(.top, 8).allowsHitTesting(false)
                     }
                 }
 
-                Button {
-                    Task {
-                        let page = await bus.handoffToAI()
-                        ChatEngine.shared.draft = page
+                if !bus.isUserInControl {
+                    Button { bus.prepareDraftByUser() } label: {
+                        Label("把这一页交给 AI", systemImage: "wand.and.stars")
+                            .font(.footnote.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial)
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "wand.and.stars")
-                        Text("把这一页交给 AI")
-                    }
-                    .font(.footnote.weight(.medium))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial)
+                    .buttonStyle(.plain)
+                    .disabled(bus.isAIDriving || bus.loading || bus.urlText.isEmpty)
                 }
-                .buttonStyle(.plain)
             }
             .navigationTitle(bus.pageTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -555,10 +728,11 @@ struct WebSheet: View {
                     }
                 }
             }
+            .toolbar(floating ? .hidden : .visible, for: .navigationBar)
             .interactiveDismissDisabled(false)
             .onAppear { address = bus.urlText }
             .onChange(of: bus.urlText) { _, v in
-                if !v.isEmpty { address = v }
+                if !editing && !v.isEmpty { address = v; invalidAddress = false }
             }
         }
     }
@@ -595,10 +769,22 @@ struct FloatingBrowser: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    Image(systemName: "safari.fill").font(.system(size: 12)).foregroundStyle(.tint)
-                    Text(bus.pageTitle).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    if bus.loading { ProgressView().scaleEffect(0.6) }
-                    Spacer()
+                    if minimized {
+                        Text(bus.isUserInControl ? "你在控制" : (bus.isAIDriving ? "AI 操作中" : "AI 待命"))
+                            .font(.caption.weight(.semibold)).lineLimit(1)
+                        if !bus.isUserInControl {
+                            Button(role: .destructive) { bus.takeControl() } label: {
+                                Image(systemName: "stop.circle.fill").frame(width: 28, height: 28)
+                            }
+                            .accessibilityLabel("停止并接管")
+                        }
+                    } else {
+                        Image(systemName: "safari.fill").font(.system(size: 12)).foregroundStyle(.tint)
+                        Text(bus.pageTitle).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                            .onTapGesture(count: 2) { minimized = true }
+                        if bus.loading { ProgressView().scaleEffect(0.6) }
+                    }
+                    Spacer(minLength: 0)
                     if !minimized {
                         Button { maximized.toggle() } label: {
                             Image(systemName:maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -624,7 +810,6 @@ struct FloatingBrowser: View {
                     let b = base ?? .zero
                     offset = CGSize(width:min(dx,max(-dx,b.width + v.translation.width)), height:min(dy,max(-dy,b.height + v.translation.height)))
                 }.onEnded { _ in base = nil })
-                .simultaneousGesture(TapGesture(count: 2).onEnded { minimized.toggle() })
 
                 if !minimized {
                     Divider()
@@ -633,12 +818,13 @@ struct FloatingBrowser: View {
                             .font(.system(size: 10.5))
                             .foregroundStyle(.red)
                             .multilineTextAlignment(.leading)
+                            .lineLimit(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(Color.red.opacity(0.08))
                     }
-                    WebSheet()
+                    WebSheet(floating: true)
                 }
             }
             .frame(width: w, height: h)

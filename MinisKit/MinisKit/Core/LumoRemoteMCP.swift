@@ -209,6 +209,7 @@ final class LumoRemoteMCPHTTP: NSObject, URLSessionDataDelegate, @unchecked Send
     }
 
     func send(_ request: URLRequest, timeout: TimeInterval) async -> Result<LumoRemoteMCPReply, LumoRemoteMCPError> {
+        guard !LumoAgentPolicy.localOnly else { return .failure(.transport("本机 Agent 模式已阻止远端 MCP 请求")) }
         // 独立会话：路由/代理来自 LumoNetworkPolicy 的 "mcp" 作用域；只改这份副本的超时与隐私选项。
         let base = LumoNetworkPolicy.session(scope: "mcp").configuration
         let config = (base.copy() as? URLSessionConfiguration) ?? base

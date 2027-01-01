@@ -155,20 +155,23 @@ test('入口接线：工作台与截图核对都能从设置和对话菜单到�
   // 设置页与对话菜单都先 NavigationStack 包裹，视图自身不建栈
   assert.doesNotMatch(codeOf(workView), /NavigationStack/)
   assert.doesNotMatch(codeOf(visualView), /NavigationStack/)
-  assert.equal(count(chat, /Button\("任务工作台",systemImage:"checklist"\)\{showWorkPlan=true\}/g), 1)
-  assert.equal(count(chat, /Button\("截图核对与设备体检",systemImage:"text\.viewfinder"\)\{showVisualCheck=true\}/g), 1)
-  assert.equal(count(chat, /@State private var showVisualCheck = false/g), 1)
-  assert.match(chat, /\.sheet\(isPresented:\$showWorkPlan\)\{LumoActionPanel \{LumoWorkPlanView\(\)\}\}/)
-  assert.match(chat, /\.sheet\(isPresented:\$showVisualCheck\)\{LumoActionPanel \{LumoVisualCheckView\(\)\}\}/)
-  assert.equal(count(chat, /LumoVisualCheckView\(\)/g), 1)
+  assert.equal(count(chat, /Button\("任务工作台",systemImage:"checklist"\)\{chatSheet = \.workPlan\}/g), 1)
+  assert.equal(count(chat, /Button\("截图核对与设备体检",systemImage:"text\.viewfinder"\)\{chatSheet = \.visualCheck\}/g), 1)
+  assert.equal(count(chat, /@State private var chatSheet: ChatSheet\?/g), 1)
+  assert.equal(count(chat, /\.sheet\(item: \$chatSheet\)/g), 1)
+  assert.match(chat, /case \.workPlan: return AnyView\(LumoActionPanel \{LumoWorkPlanView\(\)\}\)/)
+  assert.match(chat, /case \.visualCheck: return AnyView\(LumoActionPanel \{LumoVisualCheckView\(\)\}\)/)
+  for (const v of ['LumoWorkPlanView()', 'LumoVisualCheckView()']) assert.equal(chat.split(v).length, 2)
+  assert.doesNotMatch(chat, /\.publisher\(for: LumoWorkHandoff\.changed\)|\bshowWorkPlan\b|\bshowVisualCheck\b/)
   // 工作台里挂上协作区（一处）
-  assert.match(workView, /List \{\s*\n\s*if let incoming \{ shortcutSection\(incoming\) \}\s*\n\s*planSection\s*\n\s*artifactSection\s*\n\s*LumoAgentCollabSection\(\)\s*\n\s*\}/)
+  assert.match(workView, /List \{\s*\n\s*if let incoming \{ shortcutSection\(incoming\) \}\s*\n\s*LumoAgentWorkbenchLinks\(\)\s*\n\s*planSection\s*\n\s*artifactSection\s*\n\s*LumoAgentCollabSection\(\)\s*\n\s*\}/)
+  assert.equal(count(workView,/LumoAgentWorkbenchLinks\(\)/g),1)
   assert.equal(count(collabView, /@MainActor\s+struct LumoAgentCollabSection: View/g), 1)
   assert.doesNotMatch(codeOf(collabView), /@EnvironmentObject/)
 })
 
 // —— 5. 真实工程纳入新增文件 ——
-test('工程纳入：project.yml 以目录为源，新增的 Core/Views 文件自动进 target；版本统一为 1.8.1 (17)', () => {
+test('工程纳入：project.yml 以目录为源，新增的 Core/Views 文件自动进 target；版本统一为 1.8.1 (18)', () => {
   assert.match(project, /sources:\s*\n\s*- path: MinisKit\s*\n\s*excludes:\s*\n\s*- "Info\.plist"\s*\n\s*- "Resources"/)
   for (const f of ['MinisKit/Core/LumoAgentCollab.swift', 'MinisKit/Views/LumoAgentCollabView.swift',
     'MinisKit/Core/LumoWorkPlan.swift', 'MinisKit/Views/LumoWorkPlanView.swift',
@@ -177,7 +180,7 @@ test('工程纳入：project.yml 以目录为源，新增的 Core/Views 文件�
     assert.ok(exists(f), `缺少 ${f}`)
   }
   assert.match(project, /MARKETING_VERSION: "1\.8\.1"/)
-  assert.match(project, /CURRENT_PROJECT_VERSION: "17"/)
+  assert.match(project, /CURRENT_PROJECT_VERSION: "18"/)
   // 发布版本必须是同一组数字：主应用 / 两个扩展 / 两个工程文件 / 签名脚本的版本核对
   const versionOf = p => {
     const t = read(p)
@@ -187,17 +190,17 @@ test('工程纳入：project.yml 以目录为源，新增的 Core/Views 文件�
     return [marketing[1], build[1]]
   }
   for (const p of ['MinisKit/Info.plist', 'MinisKitWatch/Info.plist', 'MinisKitWidget/Info.plist']) {
-    assert.deepEqual(versionOf(p), ['1.8.1', '17'], `${p} 版本应为 1.8.1 (17)`)
+    assert.deepEqual(versionOf(p), ['1.8.1', '18'], `${p} 版本应为 1.8.1 (18)`)
   }
   for (const p of ['project.yml', 'project-guest.yml']) {
     const t = read(p)
     assert.equal(count(t, /MARKETING_VERSION: "1\.8\.1"/g), 3, `${p} 三个 target 的短版本号`)
-    assert.equal(count(t, /CURRENT_PROJECT_VERSION: "17"/g), 3, `${p} 三个 target 的构建号`)
-    assert.doesNotMatch(t, /MARKETING_VERSION: "1\.8\.0"|CURRENT_PROJECT_VERSION: "16"/, `${p} 仍有旧版本号`)
+    assert.equal(count(t, /CURRENT_PROJECT_VERSION: "18"/g), 3, `${p} 三个 target 的构建号`)
+    assert.doesNotMatch(t, /MARKETING_VERSION: "1\.8\.0"|CURRENT_PROJECT_VERSION: "1[67]"/, `${p} 仍有旧版本号`)
   }
   const signer = read('DeviceBuild/sign_bundle.py')
-  assert.match(signer, /\('1\.8\.1','17'\)/)
-  assert.doesNotMatch(signer, /'1\.8\.0'|,'16'/)
+  assert.match(signer, /\('1\.8\.1','18'\)/)
+  assert.doesNotMatch(signer, /'1\.8\.0'|,'1[67]'/)
 })
 
 // —— 6. 脱敏摘要镜像 ——

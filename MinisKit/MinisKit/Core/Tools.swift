@@ -259,7 +259,7 @@ actor ToolRunner {
         let level = ToolAccess.level
         let linked = GuestKitEngineInfo.availability == .engineLinked
         let disabled=LumoToolToggles.disabled
-        return specs.filter { !disabled.contains($0.name) && !manualOnly.contains($0.name) && ToolAccess.minimum($0.name) <= level && (linked || $0.name != "guestkit_exec") }
+        return specs.filter { LumoAgentPolicy.permit($0.name) && !disabled.contains($0.name) && !manualOnly.contains($0.name) && ToolAccess.minimum($0.name) <= level && (linked || $0.name != "guestkit_exec") }
     }
 
     // MARK: 带超时的执行
@@ -298,6 +298,7 @@ actor ToolRunner {
             let safe = filename.isEmpty || filename.contains("/") || [".", ".."].contains(filename) ? "download-\(UUID().uuidString)" : filename
             args["path"] = "work/" + safe
         }
+        guard LumoAgentPolicy.permit(name) else { return "error: 本机 Agent 仅允许离线只读工具；未执行。" }
         guard !LumoToolToggles.disabled.contains(name) else {return "error: 工具已在设置中停用"}
         if name.hasPrefix("memory_") {
             let allowed=await MainActor.run {LumoSessionRules.shared.memory(AppState.shared.currentID)}
@@ -318,13 +319,23 @@ actor ToolRunner {
         let run = RunScope.id
         let effect = ActionJournal.hash((try? JSONSerialization.data(withJSONObject: args,options: .sortedKeys)) ?? Data(arguments.utf8)) + name
         if let run, let target, journal.alreadyCommitted(run,effect,path:target) { return "内容与本任务上一次成功操作一致，未重复修改。" }
-        if let run, let question = ActionJournal.preview(name,args), !PermissionPromptPolicy.allowsWithoutPrompt(name) {
+        // Protect destructive and outbound actions even if the general preference suppresses prompts.
+        let risk = LumoAgentPolicy.risk(name, args)
+        let mandatory = risk != nil && LumoAgentPolicy.protectEffects
+        let details = (run != nil && !PermissionPromptPolicy.allowsWithoutPrompt(name)) ? ActionJournal.preview(name, args) : nil
+        let question = mandatory ? risk.map { LumoAgentPolicy.question($0, name, args) } : details
+        if let question {
+            let owner = await MainActor.run { AppState.shared.currentID }
             let initial = target.flatMap { ActionJournal.fileState($0) }
             let answer = await AskBus.shared.ask(AskBus.Question(prompt: question, options: ["确认执行", "取消"], allowOther:false))
             guard answer == "确认执行", !Task.isCancelled, ToolAccess.level >= needed else { return "error: 用户未批准，操作已取消" }
             if let target, ActionJournal.fileState(target) != initial { return "error: 等待确认时文件已改变，请重新核对。" }
-            _ = run
+            let current = await MainActor.run {
+                AppState.shared.currentID == owner && !LumoShield.shared.locked && !LumoShield.shared.masking && UIApplication.shared.applicationState == .active
+            }
+            guard current, !LumoToolToggles.disabled.contains(name), LumoAgentPolicy.permit(name) else { return "error: 已锁定、切换会话或权限变化，未执行。" }
         }
+        guard !Task.isCancelled, LumoAgentPolicy.permit(name) else { return "error: 已取消或权限变化" }
         if ToolAccess.mutations.contains(name) {
             do {
                 if let refusal = try prepareChange(name, args) { return refusal }
@@ -731,7 +742,7 @@ actor ToolRunner {
             return "error: 找不到文件 \(raw)（当前目录 work/）"
         }
 
-        if !PermissionPromptPolicy.allowsWithoutPrompt("install_app") {
+        if LumoAgentPolicy.protectEffects || !PermissionPromptPolicy.allowsWithoutPrompt("install_app") {
             let answer = await AskBus.shared.ask(AskBus.Question(
                 prompt: """
                 要安装「\(name)」吗？
@@ -741,7 +752,7 @@ actor ToolRunner {
                 options: ["允许", "取消"],
                 multiSelect: false,
                 allowOther: false))
-            guard answer == "允许" else { return "用户取消了安装" }
+            guard answer == "允许", !Task.isCancelled, !LumoAgentPolicy.localOnly, ToolAccess.level == 2 else { return "error: 安装已取消或权限发生变化" }
         }
         await MainActor.run { ShareBus.shared.share(url) }
         return "已把 \(name) 交给分享面板。请在弹出的菜单里选「万能签」完成签名。"
