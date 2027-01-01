@@ -741,59 +741,7 @@ struct ChatView: View {
                         )
                         .equatable()
                         .id(m.id)
-                            .contextMenu {
-                                if !m.text.isEmpty {
-                                    Button {
-                                        UIPasteboard.general.string = m.text
-                                    } label: {
-                                        Label("复制这条", systemImage: "doc.on.doc")
-                                    }
-                                }
-
-                                if !m.text.isEmpty && m.role != .tool && sessionRules.memory(st.currentID) {
-                                    Button {
-                                        memoryNotice = MemoryStore.shared.remember(m.text) ? "已写入今日日志，可在任务 → 记忆中隐藏。" : "写入失败，请检查记忆目录。"
-                                    } label: { Label("记住这条", systemImage: "brain") }
-                                }
-                                if !m.text.isEmpty {
-                                    Button("朗读",systemImage:"speaker.wave.2"){ Speech.shared.say(m.text) }
-                                    Button("停止朗读",systemImage:"speaker.slash"){ Speech.shared.stop() }
-                                    Button("收藏",systemImage:"bookmark"){ PersonalStore.shared.addBookmark(m.text,from:conversationTitle);notify("已添加收藏") }
-                                    ShareLink(item:m.text) { Label("分享消息",systemImage:"square.and.arrow.up") }
-                                }
-                                if m.role == .user && !st.isGroupConversation && !st.isRunningContext {
-                                    Button {
-                                        editingMsg = m
-                                        editText = m.text
-                                    } label: {
-                                        Label("编辑文本", systemImage: "pencil")
-                                    }
-                                }
-
-                                if !m.text.isEmpty {
-                                    Button {
-                                        quoted = m
-                                    } label: {
-                                        Label("引用回复", systemImage: "quote.bubble")
-                                    }
-                                }
-
-                                if m.role == .assistant && m.localOrigin == nil && !st.isGroupConversation && !st.isRunningContext && st.messages.last(where:{$0.role == .assistant && $0.localOrigin == nil})?.id == m.id {
-                                    Button {
-                                        engine.regenerate(st)
-                                    } label: {
-                                        Label("重新生成", systemImage: "arrow.clockwise")
-                                    }
-                                }
-
-                                Divider()
-
-                                Button {
-                                    if st.branchConversation() == nil { notify("当前任务结束后才能创建分支") }
-                                } label: {
-                                    Label("分支对话", systemImage: "arrow.triangle.branch")
-                                }
-                            }
+                            .contextMenu { messageActions(m) }
                         if group.toolCount > 0 {
                             let receipts=st.messages[(group.index+1)...group.end]
                             LumoReceiptGroup(messages:Array(receipts),expanded:Binding(get:{toolsOpen.contains(group.id)},set:{isOpen in
@@ -2322,5 +2270,30 @@ private extension ChatView {
         guard let row = rows.first(where: { $0.index <= target && $0.end >= target }),
               row.toolCount > 0 else { return }
         toolsOpen.insert(row.id)
+    }
+}
+private extension ChatView {
+    @ViewBuilder func messageActions(_ message:ChatMessage)->some View {
+        if !message.text.isEmpty {Button { UIPasteboard.general.string=message.text } label:{Label("复制这条",systemImage:"doc.on.doc")}}
+        if !message.text.isEmpty && message.role != .tool && sessionRules.memory(st.currentID) {
+            Button {memoryNotice=MemoryStore.shared.remember(message.text) ? "已写入今日日志，可在任务 → 记忆中隐藏。":"写入失败，请检查记忆目录。"} label:{Label("记住这条",systemImage:"brain")}
+        }
+        if !message.text.isEmpty {
+            Button("朗读",systemImage:"speaker.wave.2"){Speech.shared.say(message.text)}
+            Button("停止朗读",systemImage:"speaker.slash"){Speech.shared.stop()}
+            Button("收藏",systemImage:"bookmark"){PersonalStore.shared.addBookmark(message.text,from:conversationTitle);notify("已添加收藏")}
+            ShareLink(item:message.text){Label("分享消息",systemImage:"square.and.arrow.up")}
+        }
+        if message.role == .user && !st.isGroupConversation && !st.isRunningContext {
+            Button {editingMsg=message;editText=message.text} label:{Label("编辑文本",systemImage:"pencil")}
+        }
+        if !message.text.isEmpty {Button {quoted=message} label:{Label("引用回复",systemImage:"quote.bubble")}}
+        if shouldRegenerate(message) {Button {engine.regenerate(st)} label:{Label("重新生成",systemImage:"arrow.clockwise")}}
+        Divider()
+        Button {if st.branchConversation() == nil {notify("当前任务结束后才能创建分支")}} label:{Label("分支对话",systemImage:"arrow.triangle.branch")}
+    }
+    func shouldRegenerate(_ message:ChatMessage)->Bool {
+        guard message.role == .assistant,message.localOrigin == nil,!st.isGroupConversation,!st.isRunningContext else{return false}
+        return st.messages.last(where:{$0.role == .assistant && $0.localOrigin == nil})?.id == message.id
     }
 }
