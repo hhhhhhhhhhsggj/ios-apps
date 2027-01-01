@@ -817,17 +817,7 @@ struct ChatView: View {
             }
             .defaultScrollAnchor(.bottom)
             .onChange(of:searchTarget) { _, id in
-                guard let id else { return }
-                if let index=st.messages.firstIndex(where:{$0.id==id}) {
-                    let total=st.messages.count
-                    let needed=total-index+1
-                    recentLimit=max(recentLimit,needed)
-                    let candidates=LumoTranscriptGroup.rows(st.messages,limit:recentLimit)
-                    if let matched=candidates.first(where:{ group in group.index<=index && group.end>=index }) {
-                        if matched.toolCount>0 {toolsOpen.insert(matched.id)}
-                    }
-                }
-                Task { @MainActor in await Task.yield();proxy.scrollTo(id,anchor:.center);searchTarget=nil }
+                if let id { navigateToSearchResult(id, proxy: proxy) }
             }
             .onChange(of:st.currentID) { _, _ in
                 recentLimit=72;toolsOpen.removeAll();showJumpToBottom=false;attachmentBusy=false;attachmentTicket=UUID();pendingImage=nil;pendingFileText=nil;pendingFileName=nil;quoted=nil
@@ -2336,5 +2326,26 @@ private extension ChatView {
             return false
         }
         engine.draft="";return true
+    }
+}
+
+private extension ChatView {
+    func navigateToSearchResult(_ id: UUID, proxy: ScrollViewProxy) {
+        defer {
+            Task { @MainActor in
+                await Task.yield()
+                proxy.scrollTo(id, anchor: .center)
+                searchTarget = nil
+            }
+        }
+        guard let target = st.messages.firstIndex(where: { $0.id == id }) else { return }
+        let count = st.messages.count
+        let amount = count - target + 1
+        recentLimit = max(recentLimit, amount)
+        let snapshot = st.messages
+        let rows = LumoTranscriptGroup.rows(snapshot, limit: recentLimit)
+        guard let row = rows.first(where: { $0.index <= target && $0.end >= target }),
+              row.toolCount > 0 else { return }
+        toolsOpen.insert(row.id)
     }
 }
