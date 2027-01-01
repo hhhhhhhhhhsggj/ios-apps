@@ -802,8 +802,9 @@ struct ChatView: View {
                         }
                     }
                     GeometryReader { geo in
-                        Color.clear.preference(key: ChatBottomYKey.self,
-                                               value: geo.frame(in: .named("chat-scroll")).maxY)
+                        let position: CGRect = geo.frame(in: CoordinateSpace.named("chat-scroll"))
+                        let bottom: CGFloat = position.maxY
+                        Color.clear.preference(key: ChatBottomYKey.self, value: bottom)
                     }
                     .frame(height: 1)
                     .id("bottom")
