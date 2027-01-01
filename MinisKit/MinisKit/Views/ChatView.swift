@@ -855,33 +855,8 @@ struct ChatView: View {
                 }
             }
             .background {
-                if wallpaper.image == nil && wallpaper.style == "none" && (crisp || UserDefaults.standard.bool(forKey: "dev.noAnim")) {
-                    Color(uiColor: .systemBackground).ignoresSafeArea()
-                } else if !peekActive || scenePhase != .active || reduceChatMotion {
-                    if wallpaper.style != "none" { Color(white:0.10) } else { Color(uiColor:.systemBackground) }
-                } else if wallpaper.style == "custom", let u = wallpaper.customFile {
-                    MediaWallpaper(url: u, dim: wallpaper.dim)
-                } else if wallpaper.style != "none",
-                   let st0 = LiveStyle(rawValue: wallpaper.style) {
-                    LiveWallpaper(style: st0,
-                                  intensity: 1.0 - wallpaper.dim * 0.5,
-                                  tint: wallpaper.accent)
-                } else if let img = wallpaper.image {
-                    ZStack {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
-                            .scaleEffect(wallpaper.scale)
-                            .ignoresSafeArea()
-                        (wallpaper.isDark ? Color.black : Color.white)
-                            .opacity(wallpaper.dim)
-                            .ignoresSafeArea()
-                    }
-                } else if activeTheme == .standard {
-                    LumoAuraBackground(onDark: onDark).ignoresSafeArea()
-                } else {
-                    Color(.systemBackground).ignoresSafeArea()
-                }
+                ChatBackground(wallpaper:wallpaper,active:peekActive && scenePhase == .active,
+                               reducedMotion:reduceChatMotion,simple:crisp,onDark:onDark,theme:activeTheme)
             }
             .onTapGesture { focused = false }
             .onChange(of: st.messages.count) { _, _ in
