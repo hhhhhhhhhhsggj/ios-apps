@@ -83,7 +83,7 @@ struct SkillsView: View {
             }
 
             Button {
-                FilePick.pick([.md, .plainText, .item]) { u in
+                FilePick.pick([UTType(filenameExtension: "md") ?? .plainText, .plainText, .item]) { u in
                     guard let u else { return }
                     msg = store.importFile(u)
                 }
