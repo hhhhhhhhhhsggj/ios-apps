@@ -80,7 +80,7 @@ import UIKit
     }
     private var toolText:String {message.toolCalls.map{ToolGuide.title($0.name)}.joined(separator:"、")}
     private var systemBody:some View {
-        HStack {Spacer(minLength:0);Text(message.text).font(.caption2).foregroundStyle(plain ? subColor.opacity(0.8):.tertiary).multilineTextAlignment(.center).padding(.horizontal,11).padding(.vertical,5).background(surface,in:Capsule()).overlay{if plain {Capsule().strokeBorder(LumoTheme.violet.opacity(0.16),lineWidth:0.6)}};Spacer(minLength:0)}
+        HStack {Spacer(minLength:0);Text(message.text).font(.caption2).foregroundStyle(plain ? AnyShapeStyle(subColor.opacity(0.8)) : AnyShapeStyle(.tertiary)).multilineTextAlignment(.center).padding(.horizontal,11).padding(.vertical,5).background(surface,in:Capsule()).overlay{if plain {Capsule().strokeBorder(LumoTheme.violet.opacity(0.16),lineWidth:0.6)}};Spacer(minLength:0)}
     }
     private func localTitle(_ value:String)->String {switch value {case "manual":return "手动插入 · 仅本地";case "ai_say":return "AI 进度";case "partial":return "暂停时的回复";case "notice":return "提示";default:return "请求失败"}}
     @ViewBuilder private func textView(_ color:Color)->some View {
