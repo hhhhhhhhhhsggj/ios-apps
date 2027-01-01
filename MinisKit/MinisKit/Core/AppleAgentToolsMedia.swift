@@ -79,17 +79,11 @@ extension AppleAgentTools {
             sources.append(d)
             files.append(f)
         }
-        let out = PDFDocument()
-        for d in sources { out.insert(d, at: out.pageCount) }
-        guard out.pageCount == total else { throw Support.Fault("合并后页数不一致（\(out.pageCount) ≠ \(total)），已放弃") }
-        out.documentAttributes = [
-            PDFDocumentAttribute.creatorAttribute: "Lumo AppleAgentTools",
-            PDFDocumentAttribute.titleAttribute: "合并自 \(files.count) 个 PDF"
-        ]
-        // 源文档保留到导出完成：PDFKit 的页面引用需要源文档存活
-        guard let data = withExtendedLifetime(sources, { out.dataRepresentation() }) else {
-            throw Support.Fault("PDF 合并后无法导出")
+        let pages = sources.flatMap { doc in
+            (0..<doc.pageCount).compactMap { doc.page(at: $0) }
         }
+        guard pages.count == total else {throw Support.Fault("PDF 中存在缺失页面")}
+        let data = try Self.encodedPDF(pages)
         guard let verify = PDFDocument(data: data), verify.pageCount == total else {
             throw Support.Fault("合并结果校验失败，未写入文件")
         }
@@ -110,19 +104,9 @@ extension AppleAgentTools {
                                              pageCount: pageCount,
                                              fallback: 1...1,
                                              maxPages: 60)
-        // 先整本插入，再删掉不要的页：避免依赖 PDFPage 拷贝，页序和注释都保持原样
-        let out = PDFDocument()
-        out.insert(source, at: 0)
-        var index = out.pageCount - 1
-        while index >= 0 {
-            if !picked.contains(index) { out.removePage(at: index) }
-            index -= 1
-        }
-        guard out.pageCount == picked.count else { throw Support.Fault("拆分后页数不一致，已放弃") }
-        out.documentAttributes = [PDFDocumentAttribute.creatorAttribute: "Lumo AppleAgentTools"]
-        guard let data = withExtendedLifetime(source, { out.dataRepresentation() }) else {
-            throw Support.Fault("拆页结果无法导出")
-        }
+        let selectedPages = picked.compactMap { source.page(at: $0) }
+        guard selectedPages.count == picked.count else { throw Support.Fault("PDF 页面缺失，已放弃") }
+        let data = try Self.encodedPDF(selectedPages)
         guard let verify = PDFDocument(data: data), verify.pageCount == picked.count else {
             throw Support.Fault("拆页结果校验失败，未写入文件")
         }
@@ -130,7 +114,7 @@ extension AppleAgentTools {
         return try await Support.commitNewFile(data, to: target, title: "PDF 拆页", detail: detail)
     }
 
-    /// 用 CoreGraphics 把 PDF 单页渲染成图片（纯位图绘制，不依赖主线程 UIKit）。
+    /// 先将经过 60 页限制的页面绘制为 PDF，再在唯一输入页时使用 CGPDFDocument。
     static func pdfRender(_ args: Args) async throws -> String {
         let file = try Support.workFile(Support.string("path", args), maxBytes: Support.maxPDFBytes)
         guard file.ext == "pdf" else { throw Support.Fault("pdf_render 只处理 .pdf") }
@@ -140,7 +124,7 @@ extension AppleAgentTools {
         let pageCount = doc.numberOfPages
         guard pageCount > 0 else { throw Support.Fault("PDF 没有任何页面") }
         let requestedPage = min(max(1, Support.int("page", args) ?? 1), pageCount)
-        guard let page = doc.page(at: requestedPage) else { throw Support.Fault("读不到第 \(requestedPage) 页") }
+        guard let page=doc.page(at:requestedPage) else {throw Support.Fault("无法读取第 \(requestedPage) 页")}
         let box = page.getBoxRect(.mediaBox)
         guard box.width > 1, box.height > 1, box.width.isFinite, box.height.isFinite else {
             throw Support.Fault("第 \(requestedPage) 页尺寸异常，无法渲染")
@@ -495,5 +479,25 @@ extension AppleAgentTools {
         let detail = "\(pixel)×\(pixel) 像素 · 纠错 \(level) · \(moduleCount) 模块 + 4 模块静区 · 内容 \(bytes.count) 字节"
         let receipt = try await Support.commitNewFile(data, to: target, title: "生成二维码", detail: detail)
         return receipt + "\n\(pixel)×\(pixel) PNG · 纠错 \(level) · 编码 \(bytes.count) 字节"
+    }
+
+    static func encodedPDF(_ pages:[PDFPage]) throws -> Data {
+        guard !pages.isEmpty,pages.count <= Support.maxPDFPages else {throw Support.Fault("PDF 页数超限")}
+        let doc=PDFDocument()
+        for page in pages {doc.insert(page,at:doc.pageCount)}
+        guard doc.pageCount==pages.count,let data=doc.dataRepresentation(),!data.isEmpty else {
+            throw Support.Fault("PDF 数据创建失败")
+        }
+        return data
+    }
+
+    static func encodedPDF(_ document:PDFDocument,indexes:[Int]) throws -> Data {
+        let count=document.pageCount
+        guard !indexes.isEmpty,indexes.count<=Support.maxPDFPages,indexes.allSatisfy({$0>=0 && $0<count}) else {
+            throw Support.Fault("所选 PDF 页面超出原文范围")
+        }
+        let pages=indexes.compactMap{document.page(at:$0)}
+        guard pages.count==indexes.count else{throw Support.Fault("所选 PDF 页面无法读取")}
+        return try encodedPDF(pages)
     }
 }

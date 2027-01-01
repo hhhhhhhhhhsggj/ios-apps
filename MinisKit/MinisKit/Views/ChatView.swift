@@ -818,8 +818,13 @@ struct ChatView: View {
             .onChange(of:searchTarget) { _, id in
                 guard let id else { return }
                 if let index=st.messages.firstIndex(where:{$0.id==id}) {
-                    recentLimit=max(recentLimit,st.messages.count-index+1)
-                    if let group=LumoTranscriptGroup.rows(st.messages,limit:recentLimit).first(where:{$0.index<=index && $0.end>=index}),group.toolCount>0 { toolsOpen.insert(group.id) }
+                    let total=st.messages.count
+                    let needed=total-index+1
+                    recentLimit=max(recentLimit,needed)
+                    let candidates=LumoTranscriptGroup.rows(st.messages,limit:recentLimit)
+                    if let matched=candidates.first(where:{ group in group.index<=index && group.end>=index }) {
+                        if matched.toolCount>0 {toolsOpen.insert(matched.id)}
+                    }
                 }
                 Task { @MainActor in await Task.yield();proxy.scrollTo(id,anchor:.center);searchTarget=nil }
             }

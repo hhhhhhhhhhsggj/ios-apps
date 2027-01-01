@@ -99,7 +99,7 @@ Apple API 依据：[PDFKit](https://developer.apple.com/documentation/pdfkit)、
 - 作用：按页范围从本地 PDF 抽出若干页，另存为新 PDF（先整本插入再删掉不要的页，保留页序与注释）。
 - 权限：生成文件 → 主任务 + 标准及以上权限 + 弹窗确认。
 - 限制：仅 `.pdf`、≤ 40 MB、整本 ≤ 400 页；单次最多 60 页；`pages` 必填（如 `1-2,8`）；输出扩展名只能是 `.pdf`；不覆盖。
-- 实现：`AppleAgentToolsMedia.swift:101` [`pdfExtract`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
+- 实现：`AppleAgentToolsMedia.swift:95` [`pdfExtract`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
 - 亲测参数：
 
 ```json
@@ -113,7 +113,7 @@ Apple API 依据：[PDFKit](https://developer.apple.com/documentation/pdfkit)、
 - 作用：把 PDF 的某一页用 CoreGraphics 渲染成 PNG / JPEG（白底），可配合已有 `ocr` 读扫描件。
 - 权限：生成文件 → 主任务 + 标准及以上权限 + 弹窗确认。
 - 限制：仅 `.pdf`、≤ 40 MB；`page` 从 1 开始并自动夹在页数内；`width` 320–2048（默认 1200，高度按比例）；输出 ≤ 800 万像素、高 ≤ 4096；`output` 只能是 `.png` / `.jpg` / `.jpeg` 且不能已存在。
-- 实现：`AppleAgentToolsMedia.swift:134` [`pdfRender`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
+- 实现：`AppleAgentToolsMedia.swift:118` [`pdfRender`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
 - 亲测参数：
 
 ```json
@@ -127,7 +127,7 @@ Apple API 依据：[PDFKit](https://developer.apple.com/documentation/pdfkit)、
 - 作用：按 `width` / `height` 缩放，或只给 `output` 换格式（JPEG ↔ PNG）；JPEG 用白底避免透明变黑。
 - 权限：生成文件 → 主任务 + 标准及以上权限 + 弹窗确认。
 - 限制：输入图片 ≤ 40 MB、单边 ≤ 12000 px 且 ≤ 6000 万像素（JPEG / PNG / HEIC / GIF 等系统格式）；只给 `width` 或只给 `height` 时按比例；同时给两个值时按该尺寸拉伸；输出单边 ≤ 4096 px、≤ 1600 万像素；`quality` 0.2–1.0（默认 0.85，仅 JPEG）；`output` 只能是 `.png` / `.jpg` / `.jpeg`，不能已存在。
-- 实现：`AppleAgentToolsMedia.swift:179` [`imageResize`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
+- 实现：`AppleAgentToolsMedia.swift:163` [`imageResize`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
 - 亲测参数：
 
 ```json
@@ -141,7 +141,7 @@ Apple API 依据：[PDFKit](https://developer.apple.com/documentation/pdfkit)、
 - 作用：只读解析 EXIF / TIFF / GPS：相机、镜头、拍摄时间、曝光（快门 / 光圈 / ISO / 焦距 / 等效焦距 / 闪光灯）、方向、色彩模型与配置文件、DPI、软件、GPS 坐标。
 - 权限：只读。
 - 限制：仅 `work/` 内图片，≤ 40 MB；只读第 0 帧（GIF / Live Photo 只看首帧）；没有任何 EXIF 时给出说明而不是报错；GPS 只在本机回显，绝不上传。
-- 实现：`AppleAgentToolsMedia.swift:216` [`imageEXIF`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
+- 实现：`AppleAgentToolsMedia.swift:200` [`imageEXIF`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
 - 亲测参数：
 
 ```json
@@ -155,7 +155,7 @@ Apple API 依据：[PDFKit](https://developer.apple.com/documentation/pdfkit)、
 - 作用：把图片缩到 96 px 内采样，按 4 bit/通道分桶求平均色，去掉相近色后给出主色 HEX、RGB 和像素占比。
 - 权限：只读。
 - 限制：仅 `work/` 内图片，≤ 40 MB、6000 万像素；`count` 2–8（默认 5）；透明像素（alpha ≤ 24）跳过，全透明图片报错；采样步长固定，结果是「主色参考」而不是逐像素精确统计。
-- 实现：`AppleAgentToolsMedia.swift:303` [`imagePalette`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
+- 实现：`AppleAgentToolsMedia.swift:287` [`imagePalette`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
 - 亲测参数：
 
 ```json
@@ -169,7 +169,7 @@ Apple API 依据：[PDFKit](https://developer.apple.com/documentation/pdfkit)、
 - 作用：用 Vision 的 `VNGenerateImageFeaturePrintRequest` 给每张图算特征，再两两算距离，用于找重复图、挑近似素材。
 - 权限：只读。
 - 限制：`paths` 2–4 张图（每行一个），每张 ≤ 40 MB；内部按 1024 px 缩略图算特征；距离是特征空间数值（同一张图约 0，越小越相似），**不是百分比**，不同内容之间没有绝对阈值；不联网。
-- 实现：`AppleAgentToolsMedia.swift:379` [`imageSimilarity`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
+- 实现：`AppleAgentToolsMedia.swift:363` [`imageSimilarity`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
 - 亲测参数：
 
 ```json
@@ -183,7 +183,7 @@ Apple API 依据：[PDFKit](https://developer.apple.com/documentation/pdfkit)、
 - 作用：用 Vision `VNDetectBarcodesRequest` 识别图片里的二维码与一维码，给出类型、内容、归一化位置和置信度。
 - 权限：只读。
 - 限制：仅 `work/` 内图片，≤ 40 MB、6000 万像素；按 4096 px 缩略图识别；最多列 20 个码，内容截断到 600 字；支持 QR、EAN-8/13、UPC-E、Code 39/93/128、ITF、PDF417、Aztec、DataMatrix，太小 / 反光 / 模糊会识别失败。
-- 实现：`AppleAgentToolsMedia.swift:422` [`barcodeScan`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
+- 实现：`AppleAgentToolsMedia.swift:406` [`barcodeScan`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
 - 亲测参数：
 
 ```json
@@ -197,7 +197,7 @@ Apple API 依据：[PDFKit](https://developer.apple.com/documentation/pdfkit)、
 - 作用：用 CoreImage `CIQRCodeGenerator` 生成二维码，白底、4 模块静区、整数倍放大保证边缘锐利，输出 PNG。
 - 权限：生成文件 → 主任务 + 标准及以上权限 + 弹窗确认。
 - 限制：`text` 必填且 ≤ 1200 字节（超出滤波器的容量会报错）；`size` 128–1024（默认 360，实际像素是「模块数 + 8 静区」的整数倍，可能略小于 `size`）；`level` 为 `L` / `M` / `Q` / `H`（默认 `M`）；`output` 只能是 `.png` 且不能已存在；输出 ≤ 2048 px。
-- 实现：`AppleAgentToolsMedia.swift:454` [`qrCreate`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
+- 实现：`AppleAgentToolsMedia.swift:438` [`qrCreate`](minis://workspace/ios-apps/MinisKit/MinisKit/Core/AppleAgentToolsMedia.swift)
 - 亲测参数：
 
 ```json
