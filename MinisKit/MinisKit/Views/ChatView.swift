@@ -1848,194 +1848,43 @@ struct ChatView: View {
     }
 }
 
-// MARK: - 气泡
+// MARK: - 气泡：内容与上下文菜单分离，限制 SwiftUI 类型推断范围
 
-struct MessageRow: View, Equatable {
-    nonisolated static func ==(a:Self,b:Self) -> Bool {
-        a.msg==b.msg && a.isStreaming==b.isStreaming && a.rowTextColor==b.rowTextColor && a.rowSubColor==b.rowSubColor && a.onDark==b.onDark
+@MainActor struct MessageRow: View, Equatable {
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.msg == b.msg && a.isStreaming == b.isStreaming && a.rowTextColor == b.rowTextColor && a.rowSubColor == b.rowSubColor && a.onDark == b.onDark
     }
-    @AppStorage("pref.crisp") private var crisp = true
-    private var surface: AnyShapeStyle {
-        crisp ? AnyShapeStyle(onDark ? Color(white: 0.115) : Color(uiColor: .secondarySystemBackground)) : AnyShapeStyle(Material.ultraThinMaterial)
-    }
-    @AppStorage("pref.chatFont") private var font: Double = 16
-    @AppStorage("assistant.soul.name") private var assistantName="Lumo"
     let msg: ChatMessage
-    var isStreaming: Bool = false
+    var isStreaming = false
     var onRetry: ((ChatMessage) -> Void)? = nil
     var onQuote: ((ChatMessage) -> Void)? = nil
-    /// 外层根据壁纸决定的文字颜色
     var rowTextColor: Color = .primary
     var rowSubColor: Color = .secondary
-    var onDark: Bool = false
+    var onDark = false
     var onBookmark: ((ChatMessage) -> Void)? = nil
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.verticalSizeClass) private var verticalClass
-    private var activeTheme: AppTheme { verticalClass == .compact && themeStore.theme != .workbench ? themeStore.theme : .standard }
-    private var theme: ThemeStyle { activeTheme.style }
-    /// 创造模式覆盖了就用它
-    private var bubbleR: CGFloat {
-        creativeRadius < 0 ? theme.bubbleRadius : CGFloat(creativeRadius)
-    }
+    @AppStorage("pref.crisp") private var crisp = true
+    @AppStorage("pref.chatFont") private var font: Double = 16
+    @AppStorage("assistant.soul.name") private var assistantName = "Lumo"
     @AppStorage("creative.radius") private var creativeRadius = -1.0
-    @AppStorage("creative.fontSize") private var creativeFont = 16.0
     @AppStorage("lumo.simple") private var minimal = true
     @AppStorage("lumo.palette") private var bubblePalette = 0
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.verticalSizeClass) private var verticalClass
     @State private var expanded = false
-
-    /// 只有「iOS 默认」主题走新的蓝紫光感样式，其它主题保持原样
+    private var activeTheme: AppTheme { verticalClass == .compact && themeStore.theme != .workbench ? themeStore.theme : .standard }
+    private var theme: ThemeStyle { activeTheme.style }
+    private var surface: AnyShapeStyle { crisp ? AnyShapeStyle(onDark ? Color(white:0.115) : Color(uiColor:.secondarySystemBackground)) : AnyShapeStyle(Material.ultraThinMaterial) }
+    private var radius: CGFloat { creativeRadius < 0 ? theme.bubbleRadius : CGFloat(creativeRadius) }
     private var plain: Bool { activeTheme == .standard }
-
     var body: some View {
+        let kind: LumoBubbleContent.Kind
         switch msg.role {
-        case .user:
-            HStack {
-                Spacer(minLength: 24)
-                VStack(alignment: .trailing, spacing: 6) {
-                if let data = msg.imageData {
-                    LumoChatThumbnail(data:data,messageID:msg.id,pixels:900)
-                        .frame(maxHeight: 190)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                if let ft = msg.fileText {
-                    HStack(spacing: 5) {
-                        Image(systemName: "doc.text.fill").font(.system(size: 10))
-                        Text(msg.fileName ?? "文件").font(.system(size: 11)).lineLimit(2)
-                        Text("(\(ft.count) 字)").font(.system(size: 10)).opacity(0.7)
-                    }
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(.white.opacity(0.16), in: Capsule())
-                }
-                MarkdownView(text: msg.text,fontSize:font,textColor:plain && minimal ? .primary : .white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background {
-                        if plain && minimal {
-                            RoundedRectangle(cornerRadius:19,style:.continuous).fill(Color(uiColor:.secondarySystemBackground))
-                                .overlay(RoundedRectangle(cornerRadius:19).strokeBorder(Color.primary.opacity(0.08)))
-                        } else if plain {
-                            RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
-                                .fill(LumoPalette.gradient(bubblePalette, simple: minimal))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
-                                        .fill(LinearGradient(colors: [Color.white.opacity(0.20),
-                                                                      Color.white.opacity(0.0)],
-                                                             startPoint: .top, endPoint: .center))
-                                }
-                                .shadow(color: crisp ? Color.clear : LumoTheme.violet.opacity(0.26),
-                                        radius: 9, x: 0, y: 4)
-                        } else {
-                            RoundedRectangle(cornerRadius: bubbleR, style: .continuous)
-                                .fill(theme.userBG)
-                        }
-                    }
-                    .overlay {
-                        if theme.bevel {
-                            RoundedRectangle(cornerRadius: theme.bubbleRadius)
-                                .strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
-                        }
-                    }
-                    .textSelection(.enabled)
-                }
-            }
-
-        case .assistant:
-            HStack(alignment: .top, spacing: 9) {
-                VStack(alignment:.leading,spacing:8) {
-                if msg.localOrigin == nil && (!msg.text.isEmpty || msg.reasoning?.isEmpty == false) {
-                    HStack(spacing:7) {
-                        Image(systemName:msg.speaker == nil ? "sparkles" : "person.crop.circle.fill").foregroundStyle(rowSubColor)
-                        Text(msg.speaker ?? (assistantName.isEmpty ? "Lumo" : assistantName)).font(.subheadline.weight(.semibold)).foregroundStyle(rowTextColor)
-                        if let at = msg.at { Text(at,style:.time).font(.caption2).foregroundStyle(rowSubColor) }
-                    }
-                } else if msg.text.isEmpty && msg.toolCalls.isEmpty && isStreaming { HStack {ProgressView().controlSize(.small);Text("Lumo 正在思考…").foregroundStyle(rowSubColor)} }
-                if let origin = msg.localOrigin {
-                    Label(origin == "manual" ? "手动插入 · 仅本地" : (origin == "ai_say" ? "AI 进度" : (origin == "partial" ? "暂停时的回复" : (origin == "notice" ? "提示" : "请求失败"))),
-                          systemImage: origin == "manual" ? "pencil.line" : (origin == "ai_say" ? "waveform.path" : "exclamationmark.triangle"))
-                        .font(.caption.weight(.medium)).foregroundStyle(origin == "error" ? Color.orange : rowSubColor)
-                }
-                if let r = msg.reasoning, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ReasoningBubble(text: r,
-                                    textColor: rowSubColor,
-                                    onDark: onDark)
-                }
-                if !msg.text.isEmpty {
-                    let long = msg.text.utf8.count > 1500 && msg.text.prefix(1501).count > 1500
-                    let shown = (long && !expanded)
-                        ? String(msg.text.prefix(1500)) + "\n\n…"
-                        : msg.text
-
-                    if UserDefaults.standard.bool(forKey: "dev.noMarkdown") {
-                        Text(shown)
-                            .font(.system(size: font))
-                            .foregroundStyle(rowTextColor)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else if isStreaming {
-                        // 外部 SSE 每批仅追加增量。生成中按纯文本轻量绘制，
-                        // 完成后再进行一次 Markdown 结构解析，避免 O(n²) 全文重算拖住主线程。
-                        Text(shown)
-                            .font(.system(size: font))
-                            .foregroundStyle(rowTextColor)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        MarkdownView(text: shown, fontSize: font,
-                                     textColor: rowTextColor)
-                            .textSelection(.enabled)
-                    }
-
-                    if long {
-                        Button {
-                            expanded.toggle()
-                        } label: {
-                            HStack(spacing: 3) {
-                                Text(expanded ? "收起长回复" : isStreaming ? "展开正在生成的回复" : "展开全文（共 \(msg.text.count) 字）")
-                                    .font(.system(size: 12))
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9))
-                            }
-                            .foregroundStyle(.tint)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                if !msg.toolCalls.isEmpty && isStreaming {
-                    Label("正在调用 " + msg.toolCalls.map{ToolGuide.title($0.name)}.joined(separator:"、"),systemImage:"wrench").font(.caption).foregroundStyle(rowSubColor)
-                }
-                }
-            }
-            .frame(minWidth:0,maxWidth:.infinity,alignment:.leading)
-            .padding(.horizontal,4).padding(.vertical,3)
-            .background { if onDark { RoundedRectangle(cornerRadius:14).fill(Color.black.opacity(0.36)) } }
-
-        case .tool:
-            ToolReceipt(message: msg)
-
-        case .system:
-            if plain {
-                HStack {
-                    Spacer(minLength: 0)
-                    Text(msg.text)
-                        .font(.caption2)
-                        .foregroundStyle(rowSubColor.opacity(0.8))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(surface, in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(LumoTheme.violet.opacity(0.16),
-                                                   lineWidth: 0.6)
-                        }
-                    Spacer(minLength: 0)
-                }
-            } else {
-                Text(msg.text).font(.caption2).foregroundStyle(.tertiary)
-            }
+        case .user: kind = .user
+        case .assistant: kind = .assistant
+        case .tool, .system: kind = .system
         }
+        return LumoBubbleContent(message:msg,kind:kind,streaming:isStreaming,font:font,textColor:rowTextColor,subColor:rowSubColor,surface:surface,bubbleRadius:radius,theme:theme,plain:plain,minimal:minimal,crisp:crisp,palette:bubblePalette,expanded:expanded,setExpanded:{expanded=$0},artist:assistantName)
     }
-
 }
 
 /// 模型的思考内容，默认折叠，点开看全文
