@@ -9,7 +9,8 @@ final class AppState: ObservableObject {
     @Published var providers: [Provider] = []
     @Published var currentProviderID: UUID?
     @Published var messages: [ChatMessage] = []
-    @Published var conversations: [Conversation] = []
+    private(set) var listRevision:UInt64 = 0
+    @Published var conversations: [Conversation] = [] { didSet { listRevision &+= 1 } }
     @Published var currentID = UUID()
     /// 最近一次使用的编程会话（持久化，重进编程页时恢复）
     @Published var codeCurrentID: UUID? {
@@ -189,7 +190,10 @@ final class AppState: ObservableObject {
     }
 
     func apiKey(for p: Provider) -> String {
-        Keychain.get(p.keyRef) ?? ""
+        if let name=UserDefaults.standard.string(forKey:"lumo.binding."+p.id.uuidString),!name.isEmpty {
+            return LumoVariable.read(name) ?? ""
+        }
+        return Keychain.get(p.keyRef) ?? ""
     }
 
     func setAPIKey(_ key: String, for p: Provider) {

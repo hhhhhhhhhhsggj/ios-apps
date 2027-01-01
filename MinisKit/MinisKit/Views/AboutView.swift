@@ -7,7 +7,7 @@ struct AboutView: View {
     @AppStorage("dev.unlocked") private var devUnlocked = false
     private let qqURL = "https://qun.qq.com/universal-share/share?ac=1&authKey=GXOvd9WpMeyyfuyd7oqE78svfrPj%2BekZC1bR%2BKw%2BO5vY9bq9jZ5xSTHeVDkskL79&busi_data=eyJncm91cENvZGUiOiIxMTI0MjYwOTcxIiwidG9rZW4iOiJOdjN4WmZ6TkEreExhZzJjMVdpbFQ3MGpEZlJHb2s1aGRlanZqWUI1MXFRMDBjYmdFbEpjRkx4WFJHWWJaV2s4IiwidWluIjoiMzc5MjIzMjc5NiJ9&data=NV9ZdHsuIrVaOCttMNdzBpJW1XERBgOnZtKGNWx9eaVp6EpceCBp3s3PtdTzAemc0cc6Gc-xiQoiSDaN_75Pyw&svctype=4&tempid=h5_group_info"
 
-    private let repoURL = "https://github.com/111992939/ios-apps"
+    private let repoURL = "https://github.com/hhhhhhhhhhsggj/ios-apps"
 
     var body: some View {
         List {

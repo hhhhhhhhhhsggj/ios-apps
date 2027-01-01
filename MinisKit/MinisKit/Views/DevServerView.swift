@@ -214,6 +214,16 @@ struct DevServerView: View {
         Section {
             if let local = snapshot.localURL {
                 addressRow(title: "本机地址", value: local)
+                Button {
+                    let path = "http://127.0.0.1:\(snapshot.port)/"
+                    message = "正在打开首页…"
+                    Task { @MainActor in
+                        let result = await BrowserBus.shared.navigate(path, reveal: true)
+                        message = result.hasPrefix("error:") ? result : "已请求打开本站首页"
+                    }
+                } label: { Label("在 Lumo 打开首页",systemImage:"safari") }.buttonStyle(.borderless)
+                Text("未创建 work/Sites/index.html 时显示 Lumo 介绍页；创建后优先展示你的文件。内置页也可通过 /lumo-home 访问。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(snapshot.lanURLs, id: \.self) { url in
                 addressRow(title: "局域网地址（需令牌）", value: url)
@@ -304,7 +314,7 @@ struct DevServerView: View {
         Section {
             Text("静态站点只读来自「文件」里的 work/Sites/ 文件夹。把 index.html、CSS、JS、图片放进去；/ 返回 index.html，目录自动补斜杠但不列文件清单，不跟随符号链接。")
                 .font(.caption)
-            Text("GET    /api/health  真实运行状态（端口、绑定、连接数、流量）\nGET    /api/files   work/Sites 实时文件清单\nGET    /api/state   内存里的动态状态（仅内存，不落盘）\nPOST   /api/state   合并 JSON 对象里的键（PUT 全量替换 / PATCH 只改已存在键 / DELETE 清空）\nPOST   /api/echo    回显方法、请求头名与 ≤16KB 的 JSON 请求体（PUT / PATCH / DELETE 同理）\nOPTIONS *           预检：只对本机回环源回显 CORS，不用 *，不下发凭据\nGET    /            work/Sites/index.html\n静态站点只允许 GET / HEAD / OPTIONS；请求体上限 16KB，只收 application/json 对象")
+            Text("GET    /api/health  真实运行状态（端口、绑定、连接数、流量）\nGET    /api/files   work/Sites 实时文件清单\nGET    /api/state   内存里的动态状态（仅内存，不落盘）\nPOST   /api/state   合并 JSON 对象里的键（PUT 全量替换 / PATCH 只改已存在键 / DELETE 清空）\nPOST   /api/echo    回显方法、请求头名与 ≤16KB 的 JSON 请求体（PUT / PATCH / DELETE 同理）\nOPTIONS *           预检：只对本机回环源回显 CORS，不用 *，不下发凭据\nGET    /            work/Sites/index.html（未提供时显示 Lumo 介绍）\n静态站点只允许 GET / HEAD / OPTIONS；请求体上限 16KB，只收 application/json 对象")
                 .font(.system(size: 11.5, design: .monospaced))
                 .textSelection(.enabled)
             VStack(alignment: .leading, spacing: 4) {

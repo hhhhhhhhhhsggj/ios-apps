@@ -132,8 +132,7 @@ test -s "$APP/StudioResourceDir/clang/include/stddef.h"
 test -s "$APP/iphoneos-27.2.json"
 test -s "$APP/Notices/Appwright-LICENSE.txt"
 test ! -e "$APP/SDK/iphoneos"
-test -f "$APP/pets/lilac.png"
-for pet in azure lilac maple mist cobalt noir frost; do test -s "$APP/pets/$pet.png"; done
+test -f "$APP/EmilSkills.zip"
 mkdir -p out/Payload
 cp -R "$APP" out/Payload/
 python3 MinisKit/DeviceBuild/sign_bundle.py out/Payload/MinisKit.app

@@ -15,6 +15,9 @@ struct ReviewSettingsSheet: View {
         }
     }
 
+    private var selectedReviewerID: UUID? {
+        candidates.first { $0.id == config.reviewerProviderID }?.id ?? candidates.first?.id
+    }
     var body: some View {
         NavigationStack {
             Form {
@@ -25,10 +28,10 @@ struct ReviewSettingsSheet: View {
                 }
                 Section("审阅模型") {
                     if candidates.isEmpty {
-                        Text("需要至少另一个不同模型。当前作者：\(worker?.name ?? "未选择")")
+                        Text("请在设置 → 管理 AI 服务商另加一个模型配置。当前作者：\(worker?.name ?? "未选择")")
                             .foregroundStyle(.orange)
                     } else {
-                        Picker("审阅者", selection: Binding(get: { config.reviewerProviderID ?? candidates.first?.id ?? UUID() }, set: { config.reviewerProviderID = $0 })) {
+                        Picker("审阅者", selection: Binding(get: { selectedReviewerID ?? conversationID }, set: { config.reviewerProviderID = $0 })) {
                             ForEach(candidates) { p in Text("\(p.name) · \(p.model)").tag(p.id) }
                         }
                         Stepper("最多审阅轮数：\(config.rounds)", value: $config.maxRounds, in: 1...3)
@@ -45,7 +48,7 @@ struct ReviewSettingsSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        if config.reviewerProviderID == nil { config.reviewerProviderID = candidates.first?.id }
+                        config.reviewerProviderID = selectedReviewerID
                         ReviewStore.shared.set(config, for: conversationID)
                         dismiss()
                     }.disabled(config.enabled && candidates.isEmpty)
@@ -60,7 +63,7 @@ struct ReviewSettingsSheet: View {
 struct GroupChatSetupSheet: View {
     let conversationID: UUID
     let providers: [Provider]
-    let start: (String) -> Void
+    let start: (GroupConfig) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var config = GroupConfig(enabled: true)
     @State private var topic = ""
@@ -73,17 +76,21 @@ struct GroupChatSetupSheet: View {
         out.brief = topic
         var used = Set<String>()
         var list: [GroupMember] = []
-        for provider in providers where selected.contains(provider.id) {
+        for id in selected.prefix(GroupConfig.maxMembers) {
+            guard let provider = providers.first(where: { $0.id == id }) else { continue }
             var name = GroupMember.cleanLine(provider.name, limit: GroupMember.nameLimit)
             if name.isEmpty { name = String(provider.model.prefix(GroupMember.nameLimit)) }
-            var candidate = name
-            var n = 2
-            while used.contains(candidate.lowercased()) {
-                candidate = GroupMember.cleanLine(name + " \(n)", limit: GroupMember.nameLimit)
-                n += 1
+            if name.isEmpty {name="成员"}
+            // At most used.count collisions; always reserve space for the suffix before clipping.
+            let choices = (1...(used.count+1)).map { index -> String in
+                let suffix = index == 1 ? "" : " \(index)"
+                return String(name.prefix(GroupMember.nameLimit - suffix.count)) + suffix
             }
+            guard let candidate=choices.first(where:{!used.contains($0.lowercased())}) else {continue}
             used.insert(candidate.lowercased())
-            list.append(GroupMember(name: candidate, role: "成员", providerID: provider.id))
+            var member = config.members.first(where:{$0.providerID == id}) ?? GroupMember(name:candidate,role:"成员",providerID:id)
+            member.name = candidate
+            list.append(member)
             if list.count >= GroupConfig.maxMembers { break }
         }
         out.members = list
@@ -110,19 +117,20 @@ struct GroupChatSetupSheet: View {
                             }
                         }.disabled(!selected.contains(provider.id) && selected.count >= GroupConfig.maxMembers)
                     }
-                    Text("群聊成员只进行纯文本讨论，不执行工具；每次只让一个模型发言，最多 10 轮。")
+                    Text("已选 \(selected.count)/4 · 按勾选顺序发言。只发送纯文本，不执行工具。云端成员会收到话题与讨论记录，可能产生费用。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Button("保存群聊配置") {
                     GroupSessionStore.shared.save(composed(), for: conversationID)
                     dismiss()
                 }.disabled(selected.isEmpty)
+                if providers.isEmpty { Text("请先在设置中添加模型配置。").foregroundStyle(.secondary) }
+                else if selected.count < 2 { Text("至少选择两个模型。需要时先在「管理 AI 服务商」添加第二个配置。").foregroundStyle(.secondary) }
                 Button("新建群聊并开始") {
                     let ready = composed()
-                    GroupSessionStore.shared.save(ready, for: conversationID)
-                    start(ready.brief)
+                    start(ready)
                     dismiss()
-                }.buttonStyle(.borderedProminent).disabled(selected.isEmpty || topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }.buttonStyle(.borderedProminent).disabled(selected.count < 2 || topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .navigationTitle("多模型群聊")
             .navigationBarTitleDisplayMode(.inline)
@@ -130,7 +138,8 @@ struct GroupChatSetupSheet: View {
             .onAppear {
                 config = GroupSessionStore.shared.config(for: conversationID)
                 topic = config.brief
-                selected = config.members.compactMap(\.providerID)
+                let available = Set(providers.map(\.id))
+                selected = Array(config.members.compactMap(\.providerID).filter{available.contains($0)}.prefix(GroupConfig.maxMembers))
                 if selected.isEmpty, let first = providers.first(where: { $0.id == AppState.shared.currentProviderID }) ?? providers.first {
                     selected = [first.id]
                 }

@@ -31,6 +31,8 @@ final class BrowserBus: NSObject, ObservableObject {
     @Published var isAIDriving = false
 
     private let isolated: Bool
+    /// 用户浏览器的视口脚本（隔离实例不持有）。换视口时只精确移除这一条，不动其它用户脚本。
+    private var viewportUserScript: WKUserScript?
     override convenience init() { self.init(isolated: false) }
 
     /// 外部 Agent 不能读取 Lumo 内置浏览器的登录态、本地预览或历史记录。
@@ -44,6 +46,45 @@ final class BrowserBus: NSObject, ObservableObject {
         super.init()
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        // 重启后读回用户保存的 UA / 视口偏好。隔离实例（MCP 等外部 Agent）不读也不套用。
+        if !isolated { LumoBrowserPrefs.applyStored(to: self) }
+    }
+
+    // MARK: 用户浏览器外观（UA / 视口）
+    //
+    // 只作用于用户自己的浏览器页面（BrowserBus.shared）。`isolated` 实例（MCP 等外部 Agent）
+    // 保持系统默认 UA 与视口，也不共享这个数据仓，清 Cookie 不会波及它。
+
+    /// 套用 UA 与视口脚本：
+    /// · UA 写入 `WKWebView.customUserAgent`，由下一次请求带上；已加载的页面靠重载一次生效；
+    /// · 视口脚本登记为每次加载在文档结束时执行的用户脚本，并立即注入当前文档，所以当前页面马上按新视口排版；
+    /// · 传 nil / 空表示恢复系统默认 UA、去掉视口脚本，此时重载一次让页面自己的 viewport 复原。
+    func applyAppearance(userAgent: String?, viewportScript: String?, reload: Bool = true) {
+        guard !isolated else { return }
+        let trimmed = (userAgent ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextUA: String? = trimmed.isEmpty ? nil : trimmed
+        let uaChanged = webView.customUserAgent != nextUA
+        webView.customUserAgent = nextUA
+
+        let controller = webView.configuration.userContentController
+        let hadScript = viewportUserScript != nil
+        if let old = viewportUserScript {
+            let keep = controller.userScripts.filter { $0 !== old && $0.source != old.source }
+            controller.removeAllUserScripts()
+            for existing in keep { controller.addUserScript(existing) }
+            viewportUserScript = nil
+        }
+        let source = viewportScript ?? ""
+        if !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let script = WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+            controller.addUserScript(script)
+            viewportUserScript = script
+            // 已加载的文档不会重跑新的用户脚本，直接注入一次让改动立即可见。
+            if webView.url != nil { webView.evaluateJavaScript(source, completionHandler: nil) }
+        }
+        // UA 改变、或从自定义视口切回默认（要还原页面自己的 viewport）时重载当前页；AI 操作中不打断。
+        let needsReload = uaChanged || (hadScript && source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        if reload, needsReload, !isAIDriving, webView.url != nil { webView.reload() }
     }
 
     // MARK: 打开/关闭

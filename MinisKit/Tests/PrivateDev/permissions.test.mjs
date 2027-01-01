@@ -60,7 +60,10 @@ test('后台保护按任务工作，热与内存状态可见，位置只在任�
  assert.match(v,/内存状态/)
  assert.match(v,/guardState\.taskText/)
  assert.match(v,/guardState\.clearMemoryPressure\(\)/)
- assert.match(v,/guardState\.audio\(on\)/)
+ assert.match(v,/prefs\.keepAlive = on/)
+ assert.doesNotMatch(v,/guardState\.audio\(on\)/, '开关只写一次，避免重复 refresh')
+ assert.match(src('Core/Prefs.swift'), /BackgroundProtection\.shared\.audio\(keepAlive\)/)
+ assert.match(p,/guard audioEnabled != on else/)
 })
 test('后台音频能承受系统中断并按意愿恢复',()=>{
  const k=src('Core/KeepAlive.swift')

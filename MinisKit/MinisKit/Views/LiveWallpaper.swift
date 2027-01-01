@@ -32,19 +32,26 @@ enum LiveStyle: String, CaseIterable, Identifiable {
 }
 
 struct LiveWallpaper: View {
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var visible = false
     let style: LiveStyle
     let intensity: Double
     let tint: Color
 
     var body: some View {
         Group {
-            switch style {
-            case .aurora:  AuroraCanvas(tint: tint, intensity: intensity)
-            case .bubbles: BubblesCanvas(tint: tint, intensity: intensity)
-            case .stars:   StarsCanvas(intensity: intensity)
-            default:       Color.clear
+            if !visible || phase != .active || reduce || ProcessInfo.processInfo.isLowPowerModeEnabled {
+                Color(white:0.11)
+            } else {
+                switch style {
+                case .aurora: AuroraCanvas(tint:tint,intensity:intensity)
+                case .bubbles: BubblesCanvas(tint:tint,intensity:intensity)
+                case .stars: StarsCanvas(intensity:intensity)
+                default: Color.clear
+                }
             }
-        }
+        }.onAppear { visible=true }.onDisappear { visible=false }
     }
 }
 
@@ -55,7 +62,7 @@ private struct AuroraCanvas: View {
     let intensity: Double
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.06)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.10)) { ctx in
             Canvas { gc, size in
                 let t = ctx.date.timeIntervalSince1970
 
@@ -103,7 +110,7 @@ private struct BubblesCanvas: View {
     let intensity: Double
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.06)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.10)) { ctx in
             Canvas { gc, size in
                 let t = ctx.date.timeIntervalSince1970
                 gc.fill(Path(CGRect(origin: .zero, size: size)),
@@ -144,7 +151,7 @@ private struct StarsCanvas: View {
     let intensity: Double
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.08)) { ctx in
+        TimelineView(.animation(minimumInterval: 0.12)) { ctx in
             Canvas { gc, size in
                 let t = ctx.date.timeIntervalSince1970
                 gc.fill(Path(CGRect(origin: .zero, size: size)),

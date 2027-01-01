@@ -14,8 +14,12 @@ struct MarkdownView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(cachedBlocks.enumerated()), id: \.offset) { _, b in
-                block(b)
+            if cachedText != text {
+                // Cold cells have real text on the first pass, no empty-to-large relayout.
+                Text(verbatim:text).font(.system(size:fontSize)).foregroundStyle(textColor)
+                    .fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+            } else {
+                ForEach(cachedBlocks.indices,id:\.self) { i in block(cachedBlocks[i]) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -23,8 +27,10 @@ struct MarkdownView: View {
             guard cachedText != text else { return }
             let source = text
             // 流式增量小于此间隔只替换 pending task，不启动全文解析，避免解析任务堆积。
-            do { try await Task.sleep(nanoseconds: 240_000_000) }
-            catch { return }
+            if !cachedText.isEmpty {
+                do { try await Task.sleep(nanoseconds: 240_000_000) }
+                catch { return }
+            }
             guard !Task.isCancelled, source == text else { return }
             let parsed = await Task.detached(priority: .utility) { Self.parse(source) }.value
             guard !Task.isCancelled, source == text else { return }

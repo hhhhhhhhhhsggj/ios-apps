@@ -1765,6 +1765,15 @@ final class DevHTTPServer {
 
     // MARK: 路由：静态站点
 
+    static func isHomeFallback(_ target: DevRequestTarget) -> Bool {
+        !target.trailingSlash && (target.segments.isEmpty || target.segments == ["index.html"] || target.segments == ["lumo-home"])
+    }
+    private static let lumoHome: Data? = {
+        guard let url = Bundle.main.url(forResource:"LumoHome", withExtension:"html"),
+              let data = try? Data(contentsOf:url,options:.mappedIfSafe), !data.isEmpty,
+              data.count <= 512 * 1024 else { return nil }
+        return data
+    }()
     private func routeSiteOnQueue(_ rec: ConnRecord, request: DevHTTPRequest) {
         switch DevSiteResolver.resolve(target: request.target, siteRoot: siteRoot) {
         case .file(let url):
@@ -1772,6 +1781,16 @@ final class DevHTTPServer {
         case .redirect(let location):
             respondRedirectOnQueue(rec, status: 301, location: location, setCookie: nil, note: "目录补全斜杠")
         case .notFound(let reason):
+            // Only fill in an absent landing page. The normal route has already
+            // checked Host, exposure, method, origin and the LAN token. Never
+            // substitute a page for a forbidden target or a user file.
+            if Self.isHomeFallback(request.target),
+               DevSiteResolver.lstatKind(siteRoot.appendingPathComponent(request.target.segments.first ?? "index.html").path) == nil,
+               let html = Self.lumoHome {
+                let policy = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                respondDataOnQueue(rec, status:200, body:html, contentType:"text/html; charset=utf-8", extra:["Content-Security-Policy":policy], note:"Lumo 内置首页")
+                return
+            }
             respondErrorOnQueue(rec, status: 404, message: reason, extra: [:], note: "未找到")
         case .forbidden(let reason):
             respondErrorOnQueue(rec, status: 403, message: reason, extra: [:], note: "已拒绝")

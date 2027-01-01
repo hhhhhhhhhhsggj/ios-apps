@@ -131,7 +131,7 @@ final class GroupEngine: ObservableObject {
             }
             let existing = GroupSessionStore.shared.turns[id.uuidString] ?? []
             guard let member = GroupKit.nextSpeaker(turns: existing, members: members, config: config) else { return }
-            guard let base = state.providers.first(where: { $0.id == member.providerID }) ?? state.current else {
+            guard let base = member.providerID.flatMap({ id in state.providers.first(where:{ $0.id == id }) }) ?? (member.providerID == nil ? state.current : nil) else {
                 GroupSessionStore.shared.append(GroupTurn(round: existing.count, memberID: member.id,
                                                           memberName: member.name, text: "", failure: "模型不可用"), to: id)
                 state.append(.local("\(member.name) 暂不可用，群聊停止。", origin: "notice")); return

@@ -63,8 +63,16 @@ import UIKit
                 LabeledContent("当前任务",value:guardState.taskText)
                 Toggle("后台音频", isOn:Binding(get:{prefs.keepAlive},set:{ on in
                     prefs.keepAlive = on
-                    guardState.audio(on)
                 })).disabled(guardState.thermal == .critical)
+                if prefs.keepAlive {
+                    LabeledContent("静音播放器",value:guardState.audioDetail)
+                    if !guardState.audioRunning && guardState.mayPlayAudio {
+                        Button("重新尝试音频保护") { KeepAlive.shared.resumeExplicitly() }
+                            .disabled(!guardState.foregroundNow || VoiceInput.shared.recording)
+                    }
+                    Text("切后台后卡住时，请先关闭音频保护并保存对话，再只测试一次切换。关闭不会停止 Linux 或删除进度。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Toggle("低精度定位",isOn:Binding(get:{guardState.positionEnabled},set:{ on in
                     if on { confirm = true } else { guardState.locationMode(false) }
                 })).disabled(guardState.thermal == .critical)

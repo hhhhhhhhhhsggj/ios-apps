@@ -1,5 +1,6 @@
 import Foundation
 import Speech
+import UIKit
 import AVFoundation
 import Combine
 
@@ -19,6 +20,9 @@ final class VoiceInput: ObservableObject {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var lastText = ""
+    private var generation=UUID()
+    private var leased: UUID?
+    @Published private(set) var starting=false
 
     func toggle(onText: @escaping (String) -> Void) {
         self.onText = onText
@@ -26,13 +30,20 @@ final class VoiceInput: ObservableObject {
     }
 
     func start() {
+        guard !recording,!starting else {return}
+        let ticket=UUID();generation=ticket;starting=true
         Task {
-            guard await askPermission() else { return }
+            defer { if generation==ticket {starting=false} }
+            guard await askPermission(), generation==ticket,UIApplication.shared.applicationState == .active else {return}
+            KeepAlive.shared.beginVoice()
+            leased=ticket
             do {
-                try begin()
+                try await LumoAudioDevice.shared.acquireVoice(ticket)
+                guard generation==ticket else { LumoAudioDevice.shared.releaseVoice(ticket);return }
+                guard UIApplication.shared.applicationState == .active else {stop();return}
+                try begin(ticket)
             } catch {
-                self.error = error.localizedDescription
-                stop()
+                guard generation==ticket else {return}; self.error=error.localizedDescription;stop()
             }
         }
     }
@@ -59,18 +70,11 @@ final class VoiceInput: ObservableObject {
         return true
     }
 
-    private func begin() throws {
+    private func begin(_ ticket:UUID) throws {
         guard let rec = recognizer, rec.isAvailable else {
-            error = "中文语音识别暂不可用"
-            return
+            error = "中文语音识别暂不可用";stop();return
         }
-        stop()
         lastText = ""
-
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .measurement, options: .duckOthers)
-        try session.setActive(true, options: .notifyOthersOnDeactivation)
-
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         if rec.supportsOnDeviceRecognition {
@@ -81,7 +85,7 @@ final class VoiceInput: ObservableObject {
         let input = e.inputNode
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0 else {
-            error = "麦克风不可用"
+            error = "麦克风不可用";stop()
             return
         }
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { buf, _ in
@@ -95,16 +99,17 @@ final class VoiceInput: ObservableObject {
             if let r = result {
                 let s = r.bestTranscription.formattedString
                 Task { @MainActor in
-                    guard s != self.lastText else { return }
+                    guard self.generation==ticket,s != self.lastText else { return }
                     self.lastText = s
                     self.onText?(s)
                 }
                 if r.isFinal {
-                    Task { @MainActor in self.stop() }
+                    Task { @MainActor in if self.generation==ticket {self.stop()} }
                 }
             }
             if let err {
                 Task { @MainActor in
+                    guard self.generation==ticket else {return}
                     self.error = err.localizedDescription
                     self.stop()
                 }
@@ -118,6 +123,7 @@ final class VoiceInput: ObservableObject {
     }
 
     func stop() {
+        generation=UUID();starting=false
         if let e = engine {
             e.inputNode.removeTap(onBus: 0)
             e.stop()
@@ -128,7 +134,8 @@ final class VoiceInput: ObservableObject {
         request = nil
         task = nil
         if recording { recording = false }
-        try? AVAudioSession.sharedInstance()
-            .setActive(false, options: .notifyOthersOnDeactivation)
+        if let id=leased {
+            leased=nil;LumoAudioDevice.shared.releaseVoice(id);KeepAlive.shared.endVoice()
+        }
     }
 }

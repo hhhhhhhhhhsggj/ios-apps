@@ -8,7 +8,7 @@ enum ToolGuide {
         "web_search":"搜索网页", "web_read":"阅读网页", "web_to_markdown":"提取网页正文", "browser_navigate":"浏览网页", "http_request":"请求接口", "open_url":"打开链接", "download_file":"下载文件",
         "python_exec":"运行 Python", "js_eval":"执行 JavaScript", "script_run":"运行共享脚本", "linux_status":"Linux 引擎状态", "guestkit_exec":"运行 GuestKit 虚拟机命令", "linux_exec":"运行 Alpine Linux 命令", "console_exec":"执行命令", "spawn_subagent":"分派子任务", "subagent_wait":"等待子任务", "subagent_list":"查看子任务", "memory_get":"查找记忆", "memory_write":"记录记忆", "skill_read":"读取技能", "skill_list":"查看技能", "weather":"查询天气", "json_tool":"处理 JSON", "diff_text":"比较文本", "image_info":"查看图片信息", "csv_preview":"预览表格", "ocr":"识别文字"
     ]
-    static func title(_ name: String) -> String { titles[name] ?? name }
+    static func title(_ name: String) -> String { AppleAgentTools.titles[name] ?? titles[name] ?? name }
     static func example(_ name: String) -> [String:String] {
         switch name {
         case "ai_say": return ["text":"开始核对文件，稍后汇总结果。"]

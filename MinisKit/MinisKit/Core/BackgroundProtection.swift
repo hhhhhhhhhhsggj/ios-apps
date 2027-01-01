@@ -24,6 +24,14 @@ import Combine
     @Published private(set) var foregroundNow = true
     @Published private(set) var positionEnabled = false
     @Published private(set) var audioEnabled = UserDefaults.standard.bool(forKey: "pref.keepAlive")
+    @Published private(set) var audioDetail = "未请求静音音频"
+    var mayPlayAudio:Bool {
+        work && thermal != .critical && !memoryPressure && !lowPower && audioEnabled && UserDefaults.standard.bool(forKey:"pref.keepAlive")
+    }
+    func reportAudio(running:Bool,text:String){
+        if audioRunning != running {audioRunning=running}
+        if audioDetail != text {audioDetail=text}
+    }
     private override init() {
         super.init()
         location.delegate = self
@@ -51,15 +59,15 @@ import Combine
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.activate(false)
-                if self.work { KeepAlive.shared.extendOnBackground() }
             }.store(in:&watches)
-        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification).receive(on:RunLoop.main)
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).receive(on:RunLoop.main)
             .sink { [weak self] _ in self?.activate(true) }.store(in:&watches)
         refresh()
     }
     func audio(_ on:Bool) {
+        guard audioEnabled != on else {return}
         audioEnabled = on
-        UserDefaults.standard.set(on, forKey:"pref.keepAlive")
+        if UserDefaults.standard.bool(forKey:"pref.keepAlive") != on {UserDefaults.standard.set(on, forKey:"pref.keepAlive")}
         refresh()
     }
     func locationMode(_ on:Bool) {
@@ -68,10 +76,12 @@ import Combine
         refresh()
     }
     func activate(_ active:Bool) {
+        guard active != foreground else {return}
         foreground = active
         foregroundNow = active
-        if active { KeepAlive.shared.endBackgroundTask() }
-        else {
+        KeepAlive.shared.foregroundChanged(active)
+        if !active {
+            if work {KeepAlive.shared.extendOnBackground()}
             if !GGUFEngine.shared.busy { GGUFEngine.shared.unload() }
             PythonRunner.shared.releaseIfIdle()
         }
@@ -102,9 +112,10 @@ import Combine
     }
     func refresh() {
         // 保护只在有 Lumo 自己的任务在跑、且系统没有过热/内存告急时工作；任务结束立即停止。
-        let allowed = work && thermal != .critical && !memoryPressure
-        if allowed && audioEnabled { KeepAlive.shared.start() } else if KeepAlive.shared.running { KeepAlive.shared.stop() }
-        audioRunning = KeepAlive.shared.running
+        let allowed = work && thermal != .critical && !memoryPressure && !lowPower
+        if allowed && audioEnabled { KeepAlive.shared.start() }
+        else if KeepAlive.shared.wantsRunning || KeepAlive.shared.running { KeepAlive.shared.stop() }
+        if !work {KeepAlive.shared.endBackgroundTask()}
         let auth = location.authorizationStatus
         let canUse = auth == .authorizedWhenInUse || auth == .authorizedAlways
         if allowed && requested && canUse && (foreground || locationRunning) {
@@ -141,6 +152,7 @@ import Combine
     var state: String {
         if thermal == .critical { return "高温暂停" }
         if memoryPressure { return "内存告急 · 已降载" }
+        if lowPower {return "低电量模式 · 暂停保护"}
         if audioRunning && locationRunning { return "音频 + 定位" }
         if audioRunning { return "音频运行中" }
         if locationRunning { return "低精度定位中" }

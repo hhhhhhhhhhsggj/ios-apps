@@ -61,6 +61,7 @@ struct ToolCatalogView: View {
 
     private static func category(of name: String) -> String {
         let n = name.lowercased()
+        if AppleAgentTools.titles[n] != nil {return "文件与素材"}
         if n.hasPrefix("github_") { return "开源项目" }
         if n.hasPrefix("fs_") || ["diff_text", "csv_preview", "image_info"].contains(n) {
             return "文件与素材"

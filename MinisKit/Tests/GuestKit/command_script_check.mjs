@@ -176,10 +176,10 @@ function run(command, workingDirectory = '/root') {
   return { hit, stdout, stderr: done.stderr ?? '', status: done.status, script };
 }
 
-// /root 在容器里通常存在；不存在就退到 /tmp 做默认目录用例。
-const defaultDirectory = resolveDirectory('/root').value;
-const hasRoot = spawnSync('/bin/sh', ['-c', 'test -d /root']).status === 0;
-const base = hasRoot ? '/root' : '/tmp';
+// 宿主的 /root 可能存在但不允许普通 CI 用户进入。独立验证 guest 默认值，
+// 在测试进程自己的目录里执行所有真实 shell 用例，不要求提权。
+check(resolveDirectory('').value === '/root', '空工作目录默认映射到 guest /root');
+const base = scratch;
 
 let result = run('echo hello', base);
 check(result.hit?.kind === 'exitCode' && result.hit.code === 0, 'echo hello → exit_code=0', JSON.stringify(result.hit));

@@ -84,7 +84,9 @@ enum ToolBatch {
         let start = ProcessInfo.processInfo.systemUptime
         let out = await outcome(call, specs: specs)
         var message = ChatMessage(role: .tool, text: out.isEmpty ? "（无文本输出）" : out, toolName: call.name, toolCallID: call.id)
-        message.elapsedMS = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        let duration = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        message.elapsedMS = duration
+        await LumoAudit.shared.record(tool:call.name,ms:duration,ok:!ToolFailure.looksFailed(out))
         return message
     }
 
@@ -103,7 +105,7 @@ enum ToolBatch {
             return ToolFailure.decorate(err, kind: .arguments, tool: call.name, retries: 0, retrySafe: safe)
         }
 
-        let interactive = ["linux_exec", "guestkit_exec", "ios_project", "ask_user", "install_app", "subagent_wait", "spawn_subagent", "python_exec", "script_run"]
+        let interactive = ["linux_exec", "guestkit_exec", "ios_project", "remote_mcp_list", "remote_mcp_call", "qr_create", "pdf_merge", "pdf_extract", "pdf_render", "image_resize", "ask_user", "install_app", "subagent_wait", "spawn_subagent", "python_exec", "script_run"]
         var retries = 0
         var out = ""
         while true {

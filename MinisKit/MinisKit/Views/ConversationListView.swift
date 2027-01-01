@@ -14,6 +14,41 @@ struct ConversationListView: View {
     @State private var picked = Set<UUID>()
     @State private var toast = ""
     @State private var query = ""
+    @State private var searching = false
+    @State private var sections: [RecentSection] = []
+    @State private var indexing = true
+    @State private var shareFile:URL?
+    @State private var sharing = false
+    @State private var copying = false
+    private struct RecentSection: Identifiable {
+        var id: String
+        var chats: [Conversation]
+    }
+    private struct FilterKey:Equatable { var query:String; var revision:UInt64 }
+    private func rebuild() async {
+        indexing=true
+        let snapshot=st.conversations, key=query.trimmingCharacters(in:.whitespacesAndNewlines)
+        if !key.isEmpty { do { try await Task.sleep(for:.milliseconds(180)) } catch {return} }
+        let work=Task.detached(priority:.userInitiated) { () -> [RecentSection] in
+            let calendar=Calendar.current, now=Date()
+            let names=["置顶","今天","本周","本月","更早"]
+            var groups=Array(repeating:[Conversation](),count:names.count)
+            for c in snapshot where c.kind != "code" {
+                guard !Task.isCancelled else {return []}
+                if !key.isEmpty && !c.title.localizedCaseInsensitiveContains(key) && !c.messages.contains(where: { !Task.isCancelled && $0.text.localizedCaseInsensitiveContains(key) }) { continue }
+                let date=c.updatedAt
+                let pos=c.isPinned ? 0 : calendar.isDateInToday(date) ? 1 : calendar.isDate(date,equalTo:now,toGranularity:.weekOfYear) ? 2 : calendar.isDate(date,equalTo:now,toGranularity:.month) ? 3 : 4
+                groups[pos].append(c)
+            }
+            return names.indices.compactMap { i in
+                if groups[i].isEmpty { return nil }
+                return RecentSection(id:names[i],chats:groups[i].sorted{$0.updatedAt > $1.updatedAt})
+            }
+        }
+        let result=await withTaskCancellationHandler(operation:{await work.value},onCancel:{work.cancel()})
+        guard !Task.isCancelled else { return }
+        sections=result;indexing=false
+    }
 
     /// 选择模式下才启用多选，平时传 nil 让普通点击生效
     private var selectionBinding: Binding<Set<UUID>?> {
@@ -28,125 +63,76 @@ struct ConversationListView: View {
         st.conversations.filter { $0.kind != "code" }
     }
 
-    private var filtered: [Conversation] {
-        let k = query.trimmingCharacters(in: .whitespaces).lowercased()
-        var list = listed
-        if !k.isEmpty {
-            list = list.filter { c in
-                c.title.lowercased().contains(k)
-                || c.messages.contains { $0.text.lowercased().contains(k) }
-            }
-        }
-        // 置顶优先，其次按更新时间
-        return list.sorted { a, b in
-            if a.isPinned != b.isPinned { return a.isPinned }
-            return a.updatedAt > b.updatedAt
-        }
-    }
-
     var body: some View {
         NavigationStack {
             List(selection: selectionBinding) {
-                if !selecting {
+                if st.isRunningContext { Label("当前任务结束后才能切换或删除对话",systemImage:"clock").font(.footnote).foregroundStyle(.secondary) }
+                if !toast.isEmpty { Text(toast).font(.footnote).foregroundStyle(.secondary) }
+                ForEach(sections) { section in
                     Section {
-                        Button {
-                            st.newConversation()
-                            dismiss()
-                        } label: {
-                            Label("新建对话", systemImage: "square.and.pencil")
-                                .fontWeight(.medium)
-                        }
-                        Button {
-                            selecting = true
-                            picked.removeAll()
-                        } label: {
-                            Label("选择多个", systemImage: "checkmark.circle")
-                        }
-                    }
-                }
-
-                Section {
-                    ForEach(filtered) { c in
-                        if selecting {
-                            content(c).tag(c.id)
-                        } else {
-                            Button {
-                                st.switchTo(c.id)
-                                dismiss()
-                            } label: {
-                                content(c)
-                            }
-                            .contextMenu { menu(c) }
-                            .swipeActions {
-                                Button(role: .destructive) {
-                                    confirmDelete = c
-                                } label: {
-                                    Label("删除", systemImage: "trash")
+                        ForEach(section.chats) { c in
+                            Group {
+                                if selecting { content(c).tag(c.id) }
+                                else {
+                                    Button {
+                                        LumoMetrics.shared.tap()
+                                        if c.id == st.currentID || st.requestSwitch(c.id) { dismiss() }
+                                        else { toast="请先结束运行中的任务。" }
+                                    } label:{ content(c) }
+                                    .buttonStyle(.plain)
+                                    .contextMenu { menu(c) }
+                                    .swipeActions {
+                                        Button(role:.destructive) { confirmDelete=c } label:{Label("删除",systemImage:"trash")}.disabled(st.isRunningContext)
+                                    }
                                 }
-                            }
+                            }.listRowSeparator(.hidden)
                         }
-                    }
-                } header: {
-                    HStack {
-                        Text("\(listed.count) 个对话")
-                        if !toast.isEmpty {
-                            Spacer()
-                            Text(toast).foregroundStyle(.tint)
-                        }
-                    }
+                    } header:{ Text(section.id).font(.subheadline.weight(.semibold)).textCase(nil) }
                 }
             }
-            .environment(\.editMode,
-                         .constant(selecting ? EditMode.active : EditMode.inactive))
-            .searchable(text: $query, prompt: "搜对话内容")
-            .navigationTitle(selecting ? "已选 \(picked.count)" : "对话")
+            .listStyle(.plain)
+            .overlay { if indexing { ProgressView().padding(12).background(.regularMaterial,in:Capsule()) } else if sections.isEmpty { ContentUnavailableView(query.isEmpty ? "暂无会话" : "没有匹配的会话", systemImage:"bubble.left.and.text.bubble.right") } }
+            .environment(\.editMode,.constant(selecting ? EditMode.active : EditMode.inactive))
+            .task(id:FilterKey(query:query,revision:st.listRevision)) { await rebuild() }
+            .onAppear { LumoMetrics.shared.start("会话列表") }
+            .navigationTitle(selecting ? "已选 \(picked.count)" : "Lumo")
             .navigationBarTitleDisplayMode(.inline)
-            .scrollContentBackground(.hidden)
-            .background { LumoAuraBackground().ignoresSafeArea() }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if selecting {
-                        Button(picked.count == listed.count ? "取消全选" : "全选") {
-                            if picked.count == listed.count {
-                                picked.removeAll()
-                            } else {
-                                picked = Set(listed.map(\.id))
-                            }
-                        }
-                        .font(.footnote)
-                    }
+                ToolbarItem(placement:.topBarLeading) {
+                    if selecting { Button("全选本页") { picked=Set(sections.flatMap{$0.chats.map(\.id)}) } }
+                    else { NavigationLink {SettingsHubView()} label:{Image(systemName:"gearshape").foregroundStyle(.primary)}.accessibilityLabel("设置") }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if selecting {
-                        Button("完成") {
-                            selecting = false
-                            picked.removeAll()
-                        }
-                        .fontWeight(.medium)
-                    } else {
-                        Button("关闭") { dismiss() }
-                    }
+                ToolbarItem(placement:.topBarTrailing) {
+                    if selecting { Button("完成"){selecting=false;picked.removeAll()} }
+                    else { Menu {
+                        NavigationLink {AlpineTerminalView()} label:{Label("终端",systemImage:"terminal")}
+                        NavigationLink {GuestKitTerminal()} label:{Label("Rootfs 管理",systemImage:"externaldrive")}
+                        Divider()
+                        NavigationLink {BrowserView()} label:{Label("打开浏览器",systemImage:"globe")}
+                        NavigationLink {LumoBrowserSettings()} label:{Label("浏览器设置",systemImage:"gearshape.2")}
+                        Divider()
+                        Button("选择多个",systemImage:"checkmark.circle"){selecting=true;picked.removeAll()}.disabled(st.isRunningContext)
+                    } label:{ Image(systemName:"terminal").foregroundStyle(.primary) }.accessibilityLabel("终端和浏览器") }
                 }
-                if selecting {
-                    ToolbarItem(placement: .bottomBar) {
-                        HStack(spacing: 24) {
-                            Button {
-                                copyPicked()
-                            } label: {
-                                Label("复制", systemImage: "doc.on.doc")
-                            }
-                            .disabled(picked.isEmpty)
-
-                            Button(role: .destructive) {
-                                confirmBatch = true
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                            .disabled(picked.isEmpty)
-                        }
-                    }
-                }
+                ToolbarItem(placement:.cancellationAction) { if !selecting { Button("关闭") {dismiss()}.font(.callout) } }
             }
+            .safeAreaInset(edge:.bottom) {
+                HStack(spacing:14) {
+                    if selecting {
+                        Button("复制") {copyPicked()}.disabled(picked.isEmpty || copying)
+                        Spacer(); Button("删除",role:.destructive){confirmBatch=true}.disabled(st.isRunningContext || picked.isEmpty)
+                    } else if searching {
+                        Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                        TextField("搜对话内容",text:$query).submitLabel(.search)
+                        Button("取消"){query="";searching=false}
+                    } else {
+                        Button {searching=true} label:{Image(systemName:"magnifyingglass").frame(width:48,height:48).background(.regularMaterial,in:Circle())}.accessibilityLabel("搜索")
+                        Spacer()
+                        Button {st.newConversation();dismiss()} label:{Image(systemName:"square.and.pencil").frame(width:48,height:48).background(.regularMaterial,in:Circle())}.accessibilityLabel("新对话").disabled(st.isRunningContext)
+                    }
+                }.padding(.horizontal,20).padding(.vertical,10).background { if searching || selecting { Color(uiColor:.systemBackground) } }.font(.body).foregroundStyle(.primary)
+            }
+            .sheet(isPresented:$sharing) { if let shareFile { ShareSheet(url:shareFile) } }
             .alert("重命名", isPresented: Binding(
                 get: { renaming != nil },
                 set: { if !$0 { renaming = nil } }
@@ -191,53 +177,25 @@ struct ConversationListView: View {
 
     private func content(_ c: Conversation) -> some View {
         let current = c.id == st.currentID
-        return HStack(spacing: 11) {
-            LumoIconTile(symbol: c.isPinned ? "pin.fill" : "bubble.left.fill",
-                         gradient: current
-                            ? [LumoTheme.blue, LumoTheme.violet]
-                            : [Color(white: 0.66), Color(white: 0.50)],
-                         size: 30)
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    if c.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.orange)
-                    }
-                    if c.id == st.currentID {
-                        Circle()
-                            .fill(Color.accentColor)
-                            .frame(width: 6, height: 6)
-                    }
-                    Text(c.title)
-                        .font(.system(size: 14,
-                                      weight: c.id == st.currentID ? .semibold : .regular))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+        let tint:Color = c.isPinned ? .orange : c.kind == "group" ? .indigo : current ? .blue : .secondary
+        let glyph=c.isPinned ? "pin.fill" : c.kind=="group" ? "person.2.fill" : "bubble.left.fill"
+        return HStack(spacing:10) {
+            Image(systemName:glyph).font(.body).foregroundStyle(tint)
+                .frame(width:44,height:44).background(tint.opacity(0.13),in:Circle())
+                .overlay(alignment:.bottomTrailing) {
+                    if c.checkpoint?.isPaused == true { Image(systemName:"pause.circle.fill").foregroundStyle(.orange).background(.background,in:Circle()) }
                 }
-                Text(c.preview)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                Text(relative(c.updatedAt))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.quaternary)
-            }
-            Spacer(minLength: 0)
-
-            Text("\(c.messages.count)")
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(current ? LumoTheme.violet : Color.secondary.opacity(0.6))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background {
-                    Capsule().fill(current
-                                   ? AnyShapeStyle(LumoTheme.violet.opacity(0.13))
-                                   : AnyShapeStyle(Color.primary.opacity(0.05)))
-                }
-        }
-        .padding(.vertical, 4)
+            VStack(alignment:.leading,spacing:4) {
+                Text(c.title).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                Text(verbatim:preview(c)).font(.subheadline).lineLimit(1).foregroundStyle(.secondary)
+            }.frame(maxWidth:.infinity,alignment:.leading)
+            Text(relative(c.updatedAt)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .accessibilityLabel("\(c.messages.count) 条消息，\(relative(c.updatedAt))")
+        }.padding(.vertical,7).contentShape(Rectangle())
+    }
+    private func preview(_ c:Conversation) -> String {
+        let line=c.preview.replacingOccurrences(of:"<think>",with:"").replacingOccurrences(of:"</think>",with:"").replacingOccurrences(of:"\n",with:" ").trimmingCharacters(in:.whitespaces)
+        return line.isEmpty ? "尚无正文" : line
     }
 
     @ViewBuilder
@@ -254,8 +212,13 @@ struct ConversationListView: View {
             Label("复制为新对话", systemImage: "arrow.triangle.branch")
         }
         Button {
-            if let u = ChatArchiveStore.exportMarkdown(c) {
-                ShareBus.shared.share(u)
+            guard !copying else {return}; copying=true; toast="正在整理可分享的对话正文…"
+            Task {
+                defer {copying=false}
+                do {
+                    shareFile=try await Task.detached(priority:.userInitiated){try LumoTranscriptExport.write(c.messages,title:c.title)}.value
+                    sharing=true;toast=""
+                } catch {toast="导出失败：没有可导出的正文或空间不足。"}
             }
         } label: {
             Label("导出为 Markdown", systemImage: "doc.plaintext")
@@ -276,22 +239,21 @@ struct ConversationListView: View {
     // MARK: 批量复制
 
     private func copyPicked() {
-        let text = listed
-            .filter { picked.contains($0.id) }
-            .map { c in
-                "# \(c.title)\n" + c.messages.map { m in
-                    (m.role == .user ? "用户：" : "助手：") + m.text
-                }.joined(separator: "\n")
-            }
-            .joined(separator: "\n\n———\n\n")
-        UIPasteboard.general.string = text
-        toast = "已复制 \(picked.count) 个"
+        guard !copying else {return}; copying=true
+        let entries=listed.filter {picked.contains($0.id)}
+        Task {
+            let text=await Task.detached(priority:.userInitiated) {
+                entries.map { c in "# " + c.title + "\n" + c.messages.map { ($0.role == .user ? "用户：" : "助手：") + $0.text }.joined(separator:"\n") }.joined(separator:"\n\n———\n\n")
+            }.value
+            UIPasteboard.general.string=text;copying=false;toast="已复制 \(entries.count) 个对话"
+        }
     }
+    private static let relativeFormatter:RelativeDateTimeFormatter = {
+        let f=RelativeDateTimeFormatter();f.locale=Locale(identifier:"zh_CN");f.unitsStyle = .short;return f
+    }()
 
     private func relative(_ d: Date) -> String {
-        let f = RelativeDateTimeFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.unitsStyle = .short
+        let f=Self.relativeFormatter
         return f.localizedString(for: d, relativeTo: Date())
     }
 }

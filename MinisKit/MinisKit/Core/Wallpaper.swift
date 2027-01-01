@@ -80,19 +80,26 @@ final class Wallpaper: ObservableObject {
         if style == "custom" { style = "none" }
     }
 
+    private var pendingLoad: Task<Void,Never>?
     func load() {
-        enabled = UserDefaults.standard.bool(forKey: "pref.wallpaperOn")
+        pendingLoad?.cancel()
+        enabled = UserDefaults.standard.bool(forKey:"pref.wallpaperOn")
         guard enabled else { return }
-        guard let d = try? Data(contentsOf: fileURL),
-              let img = UIImage(data: d) else {
-            enabled = false
-            return
+        let file=fileURL
+        pendingLoad=Task { [weak self] in
+            let prepared=await Task.detached(priority:.utility) { () -> (UIImage,UIColor?)? in
+                guard let bytes=try? Data(contentsOf:file,options:.mappedIfSafe),let img=LumoChatMedia.thumbnail(bytes,pixels:2048) else {return nil}
+                return (img,Wallpaper.averageColor(img))
+            }.value
+            guard let self,!Task.isCancelled,self.enabled else { return }
+            guard let (img,average)=prepared else { self.enabled=false; return }
+            self.image=img
+            if let average { self.apply(color:average) }
         }
-        image = img
-        apply(from: img, persist: false)
     }
 
     func set(_ img: UIImage) {
+        pendingLoad?.cancel()
         // 压缩存储，避免占空间
         let small = Self.downscale(img, maxSide: 3000)
         if let d = small.jpegData(compressionQuality: 0.95) {
@@ -105,6 +112,7 @@ final class Wallpaper: ObservableObject {
     }
 
     func remove() {
+        pendingLoad?.cancel()
         image = nil
         enabled = false
         accent = .accentColor
@@ -117,6 +125,9 @@ final class Wallpaper: ObservableObject {
 
     private func apply(from img: UIImage, persist: Bool) {
         guard let c = Self.averageColor(img) else { return }
+        apply(color:c)
+    }
+    private func apply(color c:UIColor) {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         c.getRed(&r, green: &g, blue: &b, alpha: &a)
 
@@ -135,7 +146,7 @@ final class Wallpaper: ObservableObject {
         isDark = lum < 0.5
     }
 
-    static func averageColor(_ img: UIImage) -> UIColor? {
+    nonisolated static func averageColor(_ img: UIImage) -> UIColor? {
         guard let ci = CIImage(image: img) else { return nil }
         let e = ci.extent
         guard let f = CIFilter(name: "CIAreaAverage", parameters: [

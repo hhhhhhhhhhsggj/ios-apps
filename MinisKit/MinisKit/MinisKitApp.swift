@@ -3,6 +3,7 @@ import SwiftUI
 @main
 @MainActor
 struct MinisKitApp: App {
+    @StateObject private var shield = LumoShield.shared
     @StateObject private var ai = AppState.shared
     @StateObject private var sideload = SideloadStore.shared
     @Environment(\.scenePhase) private var phase
@@ -25,20 +26,23 @@ struct MinisKitApp: App {
                 .environmentObject(ThemeStore.shared)
                 .tint(.accentColor)
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                    LumoChatMedia.cache.removeAllObjects()
                     GuestKitSession.shared.reclaimMemoryForPressure()
                 }
                 .onReceive(MCPServer.shared.$pending) { item in
-                    MCPApprovalPanel.shared.update(item)
+                    MCPApprovalPanel.shared.update(shield.locked || shield.masking ? nil:item)
                 }
                 .onChange(of: phase, initial: true) { _, p in
-                    MCPApprovalPanel.shared.update(p == .active ? MCPServer.shared.pending : nil)
+                    shield.phase(p)
+                    MCPApprovalPanel.shared.update(p == .active && !shield.locked ? MCPServer.shared.pending : nil)
+                    LumoMetrics.shared.activate(p == .active)
                     let vm = GuestKitSession.shared
                     if p == .active {
                         vm.setPaused(false)
                         if vm.phase == .idle && UserDefaults.standard.bool(forKey: GuestKitConfiguration.autoStartKey) && ToolAccess.level == 2 { vm.start() }
                     } else if p == .background { vm.setPaused(true) }
                     if p == .active {
-                        BackgroundProtection.shared.activate(true)
+                        MCPServer.shared.foregroundChanged(true)
                         Task { await RenewalScheduler.checkOnForeground() }
                     } else if p == .background {
                         RenewalScheduler.scheduleNext()
@@ -46,11 +50,13 @@ struct MinisKitApp: App {
                         AppState.shared.saveConversations()
                         AppState.shared.saveMessages()
                         CodeSessionStore.shared.flush()
-                        BackgroundProtection.shared.activate(false)
-                        if BackgroundProtection.shared.work { KeepAlive.shared.extendOnBackground() }
+                        MCPServer.shared.foregroundChanged(false)
                     }
                 }
-                .onOpenURL { handleIncoming($0) }
+                .onChange(of:shield.locked) { _, value in
+                    if !value && phase == .active { MCPApprovalPanel.shared.update(MCPServer.shared.pending) }
+                }
+                .onOpenURL { if !shield.locked { handleIncoming($0) } }
         }
     }
 
@@ -182,35 +188,52 @@ struct RootTabView: View {
     @StateObject private var share = ShareBus.shared
     @StateObject private var wallpaper = Wallpaper.shared
     @StateObject private var theme = ThemeStore.shared
-    @StateObject private var petStore = DesktopPetStore.shared
+    /// 快捷指令交接：只有根视图开这一处 sheet，所以冷启动 / 任何 tab / 桌面主题都能把工作台打开。
+    @StateObject private var handoff = LumoWorkHandoffCenter.shared
+    @ObservedObject private var shield = LumoShield.shared
+    @ObservedObject private var mcpServer = MCPServer.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     enum ActiveSheet: Identifiable {
         case ask(AskBus.Question)
         case share(URL)
         case browser
+        case workbench
 
         var id: String {
             switch self {
             case .ask(let q):   return "ask-\(q.id.uuidString)"
             case .share(let u): return "share-\(u.lastPathComponent)"
             case .browser:      return "browser"
+            case .workbench:    return "workbench"
             }
         }
     }
 
-    /// 三个来源合并成一个 sheet，避免多个 .sheet 互相抢占
+    /// 交接是否已经可以打开：必须在前台、已解锁、并且没有待处理的审批（审批优先，绝不抢）。
+    private var handoffReady: Bool {
+        handoff.requested && scenePhase == .active && !shield.locked && mcpServer.pending == nil
+    }
+
+    /// 三个来源合并成一个 sheet，避免多个 .sheet 互相抢占；优先级 审批 > 分享 > 快捷指令工作台。
     private var activeSheet: Binding<ActiveSheet?> {
         Binding(
             get: {
                 if let q = ask.pending { return .ask(q) }
                 if let s = share.item { return .share(s.url) }
+                if handoffReady { return .workbench }
                 return nil
             },
             set: { v in
                 guard v == nil else { return }
+                // 审批优先：如果这是「工作台 → 审批」的切换，不能顺手把审批取消。
+                if ask.pending != nil && handoff.requested && scenePhase == .active && !shield.locked {
+                    return
+                }
                 if ask.pending != nil { ask.cancel() }
                 share.item = nil
                 browser.isOpen = false
+                LumoWorkHandoffCenter.shared.dismiss()
             }
         )
     }
@@ -237,14 +260,6 @@ struct RootTabView: View {
                     .transition(.opacity)
             }
         }
-        .overlay { DesktopPetView() }
-        .onChange(of: petStore.enabled) { _, enabled in
-            if !enabled { petStore.stopProactiveSpeech() }
-            else { petStore.startProactiveSpeech() }
-        }
-        .onChange(of: petStore.proactiveSpeechEnabled) { _, enabled in
-            if enabled { petStore.startProactiveSpeech() } else { petStore.stopProactiveSpeech() }
-        }
         // 桌面 ↔ 手机原生界面、主题之间的切换只做交叉淡化；减弱动态时更短
         .animation(DesktopMotion.fade(reduceMotion), value: showsDesktop)
         .animation(DesktopMotion.fade(reduceMotion), value: theme.theme)
@@ -252,7 +267,6 @@ struct RootTabView: View {
             guard !started else { return }
             started = true
             if st.isCodeConversation { tab = 4 }
-            Wallpaper.shared.load()
             PluginWatcher.shared.seedConfigIfNeeded()
             PluginWatcher.shared.start()
             CreativeSession.shared.autoBackup()
@@ -272,6 +286,8 @@ struct RootTabView: View {
                 ShareSheet(url: url)
             case .browser:
                 WebSheet()
+            case .workbench:
+                LumoActionPanel { LumoWorkPlanView() }
             }
         }
     }

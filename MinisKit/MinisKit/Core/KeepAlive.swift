@@ -3,7 +3,7 @@ import AVFoundation
 import UIKit
 
 /// 后台保活：播放静音音频，让 App 在后台不被立刻挂起。
-/// 与音乐播放器同一机制，代价是持续耗电（约 2-5%/小时）。
+/// 默认关闭；受 iOS 调度限制，不承诺后台持续可用。
 ///
 /// ## 音频会话激活失败的语义（非代码缺陷）
 /// Apple 文档（`AVAudioSession.setActive(_:options:)`）：
@@ -49,149 +49,146 @@ final class KeepAlive {
         static let mediaServicesFailed = 1836282486   // 'msrv' 0x6D737276
     }
 
-    private var player: AVAudioPlayer?
-    private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var observers: [NSObjectProtocol] = []
-    /// 用户/任务是否仍希望保活：被系统中断后只在仍然希望时恢复。
     private(set) var wantsRunning = false
     private(set) var running = false
-    /// 最近一次启动失败的原因；成功启动或 stop() 后清空。
-    /// 不伪造成功：`running == false` 且“仍在退避/已放弃自动重试”时这里一定有值。
     private(set) var failure: Failure?
-    /// 用户/界面可直接读的诚实状态（不写“运行中”除非真的在播）。
-    var statusText: String {
-        if running { return "音频保活运行中" }
-        if let failure { return "保活未生效：" + failure.text }
-        return wantsRunning ? "音频保活等待中" : "音频保活未启用"
-    }
-
-    /// 连续失败次数（成功即清零），用于指数退避与自动重试上限。
+    private var starting = false
+    private var interrupted = false
+    private var needsManualResume = false
+    private var audioEpoch = UUID()
+    private var attemptsSuppressed = false
+    private var foreground = true
+    private var recordingIntent = false
+    private var lastPreference = false
+    private var taskEpoch = UUID()
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var failures = 0
-    /// 下一次允许尝试的时间点；失败后随 refresh 反复调用 start() 也会被挡在这里。
     private var nextAttemptAt = Date.distantPast
     private var retryTask: Task<Void, Never>?
-    /// 同一个失败原因只提示一次（或在很久之后才再提示）。
     private var loggedFailure: Failure?
     private var loggedAt = Date.distantPast
-    /// 会话是否由我们自己激活过（只有激活过才去 deactivate，避免误关语音输入/播放器的会话）。
-    private var sessionActive = false
-    /// 上一次看到的“后台保活”开关值（用于识别用户显式重新开启）。
-    private var lastPreference = false
-
-    /// 自动重试上限；之后只在恢复事件（回前台、中断结束、媒体服务重置、用户重新开启）时再试。
     private static let maxAutomaticRetries = 4
     private static let maxBackoff: TimeInterval = 60
-    /// 同一失败原因的静默窗口：期间不重复刷屏。
     private static let logQuietInterval: TimeInterval = 300
-
+    private let device = LumoAudioDevice.shared
+    var statusText: String {
+        if running { return "音频保活运行中" }
+        if !wantsRunning { return "音频保活未启用" }
+        if recordingIntent {return "麦克风优先"}
+        if interrupted {return "系统中断中，未重新激活"}
+        if needsManualResume {return "已暂停，请手动恢复"}
+        if let failure { return "保活未生效：" + failure.text }
+        return starting ? "正在启动静音音频" : "音频保活等待中"
+    }
+    private func publish() {
+        BackgroundProtection.shared.reportAudio(running:running, text:statusText)
+    }
     private init() {
         lastPreference = UserDefaults.standard.bool(forKey: "pref.keepAlive")
-        let center = NotificationCenter.default
-        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
-            // 只把 UInt 原始值带进 MainActor，避免跨隔离传递 Notification。
-            let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            let rawOption = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
-            Task { @MainActor in self?.interruption(typeRaw: rawType, optionRaw: rawOption) }
+        let center=NotificationCenter.default
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object:nil,queue:nil) { [weak self] note in
+            let type=note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let option=note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor in self?.interruption(typeRaw:type,optionRaw:option) }
         })
-        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
-            // 媒体服务被重置 = 全新的音频环境，清空退避后重试一次。
-            Task { @MainActor in self?.recover() }
+        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,object:nil,queue:nil){ [weak self] _ in
+            Task { @MainActor in self?.mediaReset() }
         })
-        // 回到前台：系统音频优先级环境可能已经变化（通话/其它 App 结束），清空退避再试一次。
-        observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.recover() }
-        })
-        // 用户显式开关“后台保活”（Prefs.keepAlive 写 UserDefaults）：视为新的启用意图。
-        observers.append(center.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+        observers.append(center.addObserver(forName: UserDefaults.didChangeNotification,object:nil,queue:nil){ [weak self] _ in
             Task { @MainActor in self?.preferenceChanged() }
         })
     }
-
-    // MARK: 启停
-
+    private var eligible:Bool {
+        wantsRunning && foreground && !interrupted && !needsManualResume && !recordingIntent && BackgroundProtection.shared.mayPlayAudio
+    }
+    func foregroundChanged(_ active:Bool) {
+        guard active != foreground else {return}
+        foreground=active
+        if active {endBackgroundTask(); recover()}
+        else {
+            retryTask?.cancel();retryTask=nil
+            if starting {invalidatePlayer(release:true)}
+        }
+        publish()
+    }
+    func beginVoice() {
+        recordingIntent=true
+        invalidatePlayer(release:true)
+        publish()
+    }
+    func endVoice() {
+        guard recordingIntent else {return};recordingIntent=false
+        if eligible {recover()};publish()
+    }
+    func resumeExplicitly(){
+        guard wantsRunning, foreground, !recordingIntent else {return}
+        interrupted=false;needsManualResume=false;recover();publish()
+    }
     func start() {
+        guard BackgroundProtection.shared.mayPlayAudio else {stop();return}
         wantsRunning = true
-        guard !running else { return }
-        // 前台语音输入正在用麦克风：会话优先权归它，这里不改写类别、不抢激活，也不算失败。
-        guard !VoiceInput.shared.recording else {
-            scheduleRetryWhileVoiceActive(after: 2)
-            return
-        }
-        // 退避期内直接返回：refresh() 会被任务/热/内存/前后台状态频繁触发，不能每次都重试。
+        guard eligible,!running,!starting,!attemptsSuppressed else {return}
+        guard !VoiceInput.shared.recording else {return}
+        // refresh() 会被任务/热/内存/前后台状态频繁触发，只允许一条排队中的激活。
         guard Date() >= nextAttemptAt else { return }
-
-        let session = AVAudioSession.sharedInstance()
-        do {
-            // .playback + .mixWithOthers：静音保活不打断用户自己的音乐/播客。
-            try session.setCategory(.playback, mode: .default,
-                                    options: [.mixWithOthers])
-            try session.setActive(true)
-            sessionActive = true
-        } catch {
-            // 激活失败（常见：561017449 '!pri'）：如实记录一次原因并进入退避，running 保持 false。
-            fail(Self.classify(error), error: error)
-            return
-        }
-
-        guard let data = Self.silentWav() else {
-            fail(.player, error: nil)
-            return
-        }
-        do {
-            let p = try AVAudioPlayer(data: data)
-            p.numberOfLoops = -1          // 无限循环
-            p.volume = 0                  // 完全静音
-            p.prepareToPlay()
-            guard p.play() else {
-                deactivateSession()
-                fail(.player, error: nil)
-                return
+        let id=UUID();audioEpoch=id;starting=true;publish()
+        device.begin(id) { [weak self] result in
+            guard let self, self.audioEpoch==id else {return}
+            guard self.eligible else {self.invalidatePlayer(release:true);self.publish();return}
+            self.starting=false
+            switch result {
+            case .playing:
+                self.running = true
+                self.failure=nil;self.resetBackoff()
+                Console.shared.append(.output, "[保活] 已启用（静音音频）")
+            case let .failed(code, player):
+                let error=NSError(domain:NSOSStatusErrorDomain,code:code)
+                self.fail(player ? .player : Self.classify(error),error:error)
             }
-            player = p
-            running = true
-            failure = nil
-            resetBackoff()
-            Console.shared.append(.output, "[保活] 已启用（静音音频）")
-        } catch {
-            deactivateSession()
-            fail(.player, error: error)
+            self.publish()
         }
     }
-
+    private func invalidatePlayer(release:Bool) {
+        retryTask?.cancel();retryTask=nil
+        let id=audioEpoch
+        let hadPlayer=starting || running
+        audioEpoch=UUID();starting=false;running=false
+        if hadPlayer {device.end(id,release:release)}
+    }
     func stop() {
         wantsRunning = false
-        player?.stop()
-        player = nil
-        running = false
-        failure = nil
-        resetBackoff()
-        deactivateSession()
-        Console.shared.append(.output, "[保活] 已停止")
+        let wasActive=running || starting
+        invalidatePlayer(release:true)
+        failure=nil;resetBackoff();publish()
+        if wasActive {Console.shared.append(.output,"[保活] 已停止")}
     }
 
-    // MARK: 系统中断
-
-    private func interruption(typeRaw: UInt?, optionRaw: UInt?) {
-        guard let raw = typeRaw, let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+    private func interruption(typeRaw:UInt?,optionRaw:UInt?) {
+        guard let raw=typeRaw,let type=AVAudioSession.InterruptionType(rawValue:raw) else {return}
         switch type {
         case .began:
-            // 被电话/其它 App 打断：播放已被系统停下，但不改变用户意图，也不算“失败”。
-            player?.stop()
-            player = nil
-            running = false
-            sessionActive = false
-            Console.shared.append(.output, "[保活] 音频被系统中断")
+            guard !interrupted else {return}
+            interrupted=true
+            invalidatePlayer(release:false)
+            if recordingIntent {VoiceInput.shared.stop()}
+            if wantsRunning {Console.shared.append(.output,"[保活] 系统音频中断，取消重试")}
         case .ended:
-            guard wantsRunning else { return }
-            let options = optionRaw.map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
+            guard interrupted else {return};interrupted=false
+            guard wantsRunning else {publish();return}
+            let options=AVAudioSession.InterruptionOptions(rawValue:optionRaw ?? 0)
             if options.contains(.shouldResume) { recover() }
-        @unknown default:
-            break
+            else { needsManualResume=true }
+        @unknown default:break
         }
+        publish()
     }
-
-    // MARK: 失败 / 退避 / 恢复
-
+    private func mediaReset() {
+        invalidatePlayer(release:false)
+        if recordingIntent {VoiceInput.shared.stop()}
+        interrupted=false;needsManualResume=wantsRunning
+        publish()
+    }
     /// 把 AVAudioSession 的 OSStatus 归类成人话原因。
     private static func classify(_ error: Error) -> Failure {
         let code = (error as NSError).code
@@ -206,8 +203,6 @@ final class KeepAlive {
     /// 记录失败：不计成功、不改写 running、同因只提示一次，并安排有限次数的指数退避重试。
     private func fail(_ kind: Failure, error: Error?) {
         running = false
-        player?.stop()
-        player = nil
         failure = kind
         failures += 1
         let delay = min(Self.maxBackoff, pow(2, Double(min(failures, 6))))
@@ -227,88 +222,118 @@ final class KeepAlive {
         Console.shared.append(.error, "[保活] 音频会话未就绪：\(kind.text)（\(detail)）。保活未生效，\(Int(delay)) 秒后再试；同类原因不再重复提示。")
     }
 
-    /// 有限的自动重试；超过上限后静默等待恢复事件，不在后台无限自旋。
+
     private func scheduleRetry(after delay: TimeInterval) {
         retryTask?.cancel()
-        guard wantsRunning, failures <= Self.maxAutomaticRetries else { return }
+        guard wantsRunning, failures <= Self.maxAutomaticRetries else { attemptsSuppressed=true;return }
+        guard eligible else {return}
+        let revision=audioEpoch
         retryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
-            guard self.wantsRunning, !self.running else { return }
-            self.nextAttemptAt = .distantPast
-            self.start()
+            do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
+            guard let self, self.audioEpoch==revision, self.eligible,!self.running,!self.starting else { return }
+            self.nextAttemptAt = .distantPast;self.start()
         }
     }
-
-    /// 语音输入占用麦克风期间，不算失败地稍后再试；最多等 1 分钟，之后交给下一次 refresh/恢复事件。
-    private func scheduleRetryWhileVoiceActive(after delay: TimeInterval, attempts: Int = 0) {
-        retryTask?.cancel()
-        guard wantsRunning, attempts < 30 else { return }
-        retryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
-            guard self.wantsRunning, !self.running else { return }
-            if VoiceInput.shared.recording {
-                self.scheduleRetryWhileVoiceActive(after: delay, attempts: attempts + 1)
-            } else {
-                self.start()
+    private func recover() {
+        guard wantsRunning, !running else { return }
+        guard eligible,!starting else {return}
+        resetBackoff(); failure = nil; start()
+    }
+    private func resetBackoff() {
+        failures = 0;attemptsSuppressed=false
+        nextAttemptAt = .distantPast
+        retryTask?.cancel();retryTask=nil;loggedFailure = nil;loggedAt = .distantPast
+    }
+    private func preferenceChanged() {
+        let on=UserDefaults.standard.bool(forKey:"pref.keepAlive")
+        guard lastPreference != on else {return}
+        lastPreference=on
+        if !on {needsManualResume=false;stop()}
+        BackgroundProtection.shared.audio(on)
+    }
+    // The system grants a finite lease. Never renew twice for the same transition.
+    func extendOnBackground() {
+        guard bgTask == .invalid, !foreground, BackgroundProtection.shared.work else {return}
+        let ticket=UUID();taskEpoch=ticket
+        bgTask=UIApplication.shared.beginBackgroundTask(withName:"lumo.bg"){ [weak self] in
+            Task { @MainActor in
+                guard let self,self.taskEpoch==ticket else {return}
+                self.endBackgroundTask()
             }
         }
     }
-
-    /// 环境变了（回前台 / 中断结束 / 媒体服务重置 / 用户重新开启）：清空退避，给一次真实重试。
-    private func recover() {
-        guard wantsRunning, !running else { return }
-        resetBackoff()
-        failure = nil
-        start()
-    }
-
-    private func resetBackoff() {
-        failures = 0
-        nextAttemptAt = .distantPast
-        retryTask?.cancel()
-        retryTask = nil
-        loggedFailure = nil
-        loggedAt = .distantPast
-    }
-
-    /// 用户重新打开“后台保活”开关时立刻给一次机会；关掉时清干净状态，不留“假运行”。
-    private func preferenceChanged() {
-        let on = UserDefaults.standard.bool(forKey: "pref.keepAlive")
-        guard on != lastPreference else { return }
-        lastPreference = on
-        if on {
-            wantsRunning = true
-            recover()
-        } else {
-            wantsRunning = false
-            failure = nil
-            resetBackoff()
-        }
-    }
-
-    /// 只有会话确实由我们激活过才去激活；前台语音输入占着会话时绝不关（否则会掐断录音）。
-    private func deactivateSession() {
-        guard sessionActive else { return }
-        sessionActive = false
-        guard !VoiceInput.shared.recording else { return }
-        try? AVAudioSession.sharedInstance().setActive(false,
-                                                       options: .notifyOthersOnDeactivation)
-    }
-
-    /// 进入后台时申请额外时间（约 30 秒），给正在跑的请求收尾
-    func extendOnBackground() {
-        endBackgroundTask()
-        bgTask = UIApplication.shared.beginBackgroundTask(withName: "lumo.bg") { [weak self] in
-            self?.endBackgroundTask()
-        }
-    }
-
     func endBackgroundTask() {
-        guard bgTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(bgTask)
-        bgTask = .invalid
+        guard bgTask != .invalid else {return}
+        let old=bgTask;bgTask = .invalid;taskEpoch=UUID()
+        UIApplication.shared.endBackgroundTask(old)
+    }
+}
+
+/// The single audio-session control lane is independent of the UI. Never synchronously wait on it.
+final class LumoAudioDevice: @unchecked Sendable {
+    static let shared=LumoAudioDevice()
+    private let lane=DispatchQueue(label:"lumo.audio.session",qos:.userInitiated)
+    private var player:AVAudioPlayer?
+    private var owner:UUID?
+    private var microphone:UUID?
+    private var sessionActive=false
+    private init(){}
+    enum Outcome: Sendable {case playing,failed(Int,Bool)}
+    func begin(_ ticket:UUID, report:@escaping @MainActor @Sendable (Outcome)->Void){
+        lane.async { [self] in
+            let value=play(ticket)
+            Task { @MainActor in report(value) }
+        }
+    }
+    private func play(_ ticket:UUID)->Outcome {
+        guard microphone==nil else {return .failed(561017449,false)}
+        shutdown(release:true)
+        let session=AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default,
+                                    options: [.mixWithOthers])
+            try session.setActive(true)
+            sessionActive = true;owner=ticket
+        } catch {return .failed((error as NSError).code,false)}
+        guard let data = Self.silentWav() else {shutdown(release:true);return .failed(0,true)}
+        do {
+            let p=try AVAudioPlayer(data:data);p.numberOfLoops = -1;p.volume=0
+            guard p.prepareToPlay() else {shutdown(release:true);return .failed(0,true)}
+            guard p.play() else {shutdown(release:true);return .failed(0,true)}
+            player=p;return .playing
+        } catch {shutdown(release:true);return .failed((error as NSError).code,true)}
+    }
+    func end(_ ticket:UUID,release:Bool){
+        lane.async { [self] in guard owner==ticket else {return};shutdown(release:release) }
+    }
+    private func shutdown(release:Bool){
+        guard owner != nil else {return}
+        player?.stop();player=nil;owner=nil
+        guard sessionActive else {return};sessionActive=false
+        let session=AVAudioSession.sharedInstance()
+        if release && microphone==nil && session.category == .playback {
+            try? session.setActive(false,options:.notifyOthersOnDeactivation)
+        }
+    }
+    func acquireVoice(_ ticket:UUID) async throws {
+        try await withCheckedThrowingContinuation { (c:CheckedContinuation<Void,Error>) in
+            lane.async { [self] in
+                guard microphone==nil else {c.resume(throwing:NSError(domain:NSOSStatusErrorDomain,code:561017449));return}
+                shutdown(release:true)
+                do {
+                    let session=AVAudioSession.sharedInstance()
+                    try session.setCategory(.record,mode:.measurement,options:[.duckOthers])
+                    try session.setActive(true);microphone=ticket;c.resume()
+                } catch {c.resume(throwing:error)}
+            }
+        }
+    }
+    func releaseVoice(_ ticket:UUID){
+        lane.async { [self] in
+            guard microphone==ticket else {return};microphone=nil
+            let session=AVAudioSession.sharedInstance()
+            if session.category == .record {try? session.setActive(false,options:.notifyOthersOnDeactivation)}
+        }
     }
 
     // MARK: 静音 WAV

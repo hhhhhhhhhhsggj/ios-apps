@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import UIKit
+import ImageIO
 
 /// 用户自己导入的 GIF / 视频壁纸
 struct MediaWallpaper: UIViewRepresentable {
@@ -15,8 +16,9 @@ struct MediaWallpaper: UIViewRepresentable {
     }
 
     func updateUIView(_ v: MediaWallpaperView, context: Context) {
-        v.setDim(dim)
+        v.load(url); v.setDim(dim)
     }
+    static func dismantleUIView(_ v:MediaWallpaperView, coordinator:()) { v.stopMedia() }
 }
 
 final class MediaWallpaperView: UIView {
@@ -24,6 +26,16 @@ final class MediaWallpaperView: UIView {
     private var looper: AVPlayerLooper?
     private var playerLayer: AVPlayerLayer?
     private var frames: UIImageView?
+    private var current: URL?
+    private var decode:Task<Void,Never>?
+    override func didMoveToWindow() { super.didMoveToWindow(); if window == nil { pause() } else { resume() } }
+    func stopMedia() {
+        NotificationCenter.default.removeObserver(self)
+        decode?.cancel(); decode=nil; pause(); current=nil
+        looper?.disableLooping(); looper=nil; player?.removeAllItems(); player=nil
+        playerLayer?.removeFromSuperlayer(); playerLayer=nil
+        frames?.animationImages=nil; frames?.removeFromSuperview(); frames=nil
+    }
     private let dimView = UIView()
 
     override init(frame: CGRect) {
@@ -49,6 +61,10 @@ final class MediaWallpaperView: UIView {
     }
 
     func load(_ url: URL) {
+        guard current != url else { return }
+        stopMedia(); current=url
+        NotificationCenter.default.addObserver(self, selector:#selector(pause),name:UIApplication.willResignActiveNotification,object:nil)
+        NotificationCenter.default.addObserver(self, selector:#selector(resume),name:UIApplication.didBecomeActiveNotification,object:nil)
         let ext = url.pathExtension.lowercased()
         if ext == "gif" {
             loadGIF(url)
@@ -60,21 +76,17 @@ final class MediaWallpaperView: UIView {
     // MARK: GIF
 
     private func loadGIF(_ url: URL) {
-        guard let data = try? Data(contentsOf: url),
-              let img = UIImage(data: data),
-              let list = img.images, !list.isEmpty else {
-            return
+        decode = Task { [weak self] in
+            let list = await Task.detached(priority:.utility) { () -> [UIImage] in
+                guard let src=CGImageSourceCreateWithURL(url as CFURL,nil) else { return [] }
+                let n=CGImageSourceGetCount(src), strideBy=max(1,(n+23)/24)
+                return stride(from:0,to:n,by:strideBy).compactMap { LumoChatMedia.thumb(src,$0,pixels:480) }
+            }.value
+            guard !Task.isCancelled,let self,self.current==url,let image=list.first else { return }
+            let iv=UIImageView(frame:self.bounds); iv.contentMode = .scaleAspectFill; iv.clipsToBounds=true; iv.image=image
+            if list.count>1 { iv.animationImages=list; iv.animationDuration=max(0.6,Double(list.count)/10) }
+            self.insertSubview(iv,belowSubview:self.dimView); self.frames=iv; self.resume()
         }
-        let iv = UIImageView(frame: bounds)
-        iv.contentMode = .scaleAspectFill
-        iv.clipsToBounds = true
-        iv.image = list[0]
-        iv.animationImages = list
-        iv.animationDuration = max(0.6, Double(list.count) / 12.0)
-        iv.animationRepeatCount = 0
-        iv.startAnimating()
-        insertSubview(iv, belowSubview: dimView)
-        frames = iv
     }
 
     // MARK: 视频
@@ -88,23 +100,18 @@ final class MediaWallpaperView: UIView {
         let l = AVPlayerLayer(player: p)
         l.videoGravity = .resizeAspectFill
         l.frame = bounds
-        layer.addSublayer(l)
+        layer.insertSublayer(l,below:dimView.layer)
 
         looper = AVPlayerLooper(player: p, templateItem: item)
-        p.play()
 
         player = p
         playerLayer = l
 
-        // 切到后台就停，回来再放，省电
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(pause),
-            name: UIApplication.didEnterBackgroundNotification, object: nil)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(resume),
-            name: UIApplication.willEnterForegroundNotification, object: nil)
+        resume()
     }
-
-    @objc private func pause() { player?.pause() }
-    @objc private func resume() { player?.play() }
+    @objc private func pause() { player?.pause(); frames?.stopAnimating() }
+    @objc private func resume() {
+        guard window != nil, UIApplication.shared.applicationState == .active, !UIAccessibility.isReduceMotionEnabled else { return }
+        player?.play(); frames?.startAnimating()
+    }
 }

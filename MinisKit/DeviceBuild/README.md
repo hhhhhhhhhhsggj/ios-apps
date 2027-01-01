@@ -1,6 +1,6 @@
 # Lumo Studio 1.8.0 (16) · 可选真机编译版
 
-Studio 保留 Lumo 的 GuestKit、iSH、MCP、Ultra 探测、桌宠等功能，另在 **设置 → 私有运行区 → 本机打包台** 加入 iPhone Swift 编译与导出。它使用 `project-studio.yml`；普通 `project.yml`、`project-guest.yml` 不引入这些编译组件。这是实验性功能，不是完整 Xcode，也不在设备上重新构建 Lumo 自己。
+Studio 保留 Lumo 的 GuestKit、iSH、MCP、Ultra 探测等功能，另在 **设置 → 私有运行区 → 本机打包台** 加入 iPhone Swift 编译与导出。它使用 `project-studio.yml`；普通 `project.yml`、`project-guest.yml` 不引入这些编译组件。这是实验性功能，不是完整 Xcode，也不在设备上重新构建 Lumo 自己。
 
 ## 使用
 

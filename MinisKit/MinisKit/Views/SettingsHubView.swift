@@ -1,386 +1,174 @@
 import SwiftUI
 
-// MARK: - 设置总入口
-//
-// 由 MinisKitApp.swift 抽出到独立文件，方便单独迭代视觉。
-// 所有旧入口（模型与密钥、外观、存储、备份、Watch、控制台、编码工具箱、
-// 正则、响应式预览、Mock、工作区、API 调试、我的、本机引擎、Python 终端、
-// 用量、批量、技能、插件、任务、浏览器、关于）全部保留。
-// 新布局：顶部一张主卡（模型与密钥 + 工具箱 → ToolCatalogView()），
-// 一张常用页面快捷条（工作区 / 控制台 / 任务 / 工具箱），其余按组收进分组卡，
-// 每张卡里的行共用分隔线，避免重复卡片。
-
-@MainActor
-struct SettingsHubView: View {
-    @EnvironmentObject var ai: AppState
-    @EnvironmentObject var sideload: SideloadStore
-    @ObservedObject private var watch = PhoneWatchBridge.shared
-    @ObservedObject private var bash = BashKernel.shared
-    @ObservedObject private var dsh = DSHMarket.shared
-    @Environment(\.colorScheme) private var scheme
-
+/// Grouped iOS settings. Only the destination that is opened is constructed.
+@MainActor struct SettingsHubView: View {
+    @State private var search=""
+    @State private var market=false
+    @AppStorage("pref.crisp") var crisp=true
+    @AppStorage("chat.quickPhrases") var phrases=false
+    private func matches(_ value:String)->Bool {search.isEmpty || value.localizedCaseInsensitiveContains(search)}
+    @ViewBuilder private func line<D:View>(_ title:String,_ icon:String,_ color:Color,@ViewBuilder _ build:@escaping ()->D) -> some View {
+        if matches(title) {
+            NavigationLink {LazySettingsPage(build:build)} label:{ LumoSettingLabel(title:title,symbol:icon,color:color) }
+                .simultaneousGesture(TapGesture().onEnded { LumoMetrics.shared.tap() })
+        }
+    }
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                hero
-                // 保留原版卡片式私有引擎入口，下面仍使用渐变图标大卡片。
-                PrivateRuntimeLinks()
-                LumoCrispCard()
-                quickGrid
-
-                group("通用") {
-                    navRow("paintpalette.fill", [.pink, LumoTheme.violet],
-                           "外观与壁纸", nil) { PreferencesView() }
-                    rowDivider
-                    navRow("internaldrive.fill", [.gray, Color(white: 0.35)],
-                           "存储与清理", nil) { StorageView() }
-                    rowDivider
-                    navRow("externaldrive.badge.timemachine", [LumoTheme.cyan, LumoTheme.blue],
-                           "备份与恢复", nil) { BackupView() }
-                    rowDivider
-                    navRow("lock.shield.fill", [LumoTheme.indigo, LumoTheme.violet],
-                           "执行环境和隐私", privacySummary) { ExecutionEnvironmentView() }
-                    rowDivider
-                    navRow("applewatch", [.green, LumoTheme.cyan],
-                           "Apple Watch", watch.state) { WatchSettingsView() }
+        List {
+            if matches("管理 AI 服务商 模型分组 Token 用量 本地模型市场") {
+                Section {
+                    line("管理 AI 服务商","key.fill",.blue){SettingsView()}
+                    line("模型分组","gearshape.fill",.blue){LumoTeamView()}
+                    line("Token 用量","chart.xyaxis.line",.blue){UsageView()}
+                    if matches("本地模型市场") {Button {market=true} label:{LumoSettingLabel(title:"本地模型市场",symbol:"cpu",color:.blue)}}
+                } header:{Text("AI 服务商")} footer:{Text("管理服务商和模型，手动切换分组内的配置。")}
+            }
+            if matches("外观与壁纸 清晰流畅模式 显示快捷语") {
+                Section("外观") {
+                    line("外观与壁纸","paintbrush.fill",.indigo){PreferencesView()}
+                    if matches("清晰流畅模式"){Toggle(isOn:$crisp){LumoSettingLabel(title:"清晰流畅模式",symbol:"bolt.fill",color:.indigo)}}
+                    if matches("显示快捷语"){Toggle(isOn:$phrases){LumoSettingLabel(title:"显示快捷语",symbol:"text.quote",color:.indigo)}}
                 }
-
-                group("工具") {
-                    // ViewBuilder 单块上限 10 个，分两组写
-                    Group {
-                        navRow("terminal.fill", [Color(white: 0.22), Color(white: 0.08)],
-                               "控制台", bash.ready ? "bash 已就绪" : "启动中…") { ConsoleView() }
-                        rowDivider
-                        navRow("shippingbox.fill", [.orange, .pink],
-                               "编码工具箱", "Base64 / JWT / 哈希") { CodecToolView() }
-                        rowDivider
-                        navRow("textformat.abc", [LumoTheme.blue, LumoTheme.indigo],
-                               "正则测试", nil) { RegexToolView() }
-                        rowDivider
-                        navRow("rectangle.on.rectangle", [.teal, LumoTheme.cyan],
-                               "响应式预览", nil) { ResponsivePreviewView() }
-                    }
-                    Group {
-                        rowDivider
-                        navRow("network", [LumoTheme.indigo, LumoTheme.violet],
-                               "Mock 服务", nil) { MockServerView() }
-                        rowDivider
-                        navRow("doc.text.fill", [.brown, .orange],
-                               "工作区", "编辑 · 预览 · 运行") { EditorView() }
-                        rowDivider
-                        navRow("scroll.fill", [.green, LumoTheme.cyan],
-                               "脚本", "scripts/ · py / js / sh 运行 · html / css 预览") { ScriptsView() }
-                        rowDivider
-                        navRow("ladybug.fill", [.red, .pink], "API 调试", nil) { APIDebugView() }
-                    }
+            }
+            runtime
+            storage
+            network
+            privacy
+            developer
+            if matches("关于 Lumo 隐私政策 反馈问题 源码") {
+                Section("关于") {
+                    line("关于 Lumo","info.circle.fill",.indigo){AboutView()}
+                    line("隐私与数据说明","hand.raised.fill",.cyan){LumoPrivacySheet()}
+                    if matches("反馈问题") {Link(destination:URL(string:"https://github.com/hhhhhhhhhhsggj/ios-apps/issues/new")!){LumoSettingLabel(title:"反馈问题",symbol:"bubble.left.fill",color:.teal)}}
+                    if matches("源码"){Link(destination:URL(string:"https://github.com/hhhhhhhhhhsggj/ios-apps")!){LumoSettingLabel(title:"源码",symbol:"chevron.left.forwardslash.chevron.right",color:.gray)}}
                 }
-
-                group("扩展") {
-                    Group {
-                        navRow("person.crop.circle", [.orange, .pink],
-                               "我的", "收藏 / 常用语 / 日记 / 习惯") { PersonalView() }
-                        rowDivider
-                        navRow("cpu.fill", [.teal, LumoTheme.blue],
-                               "本机引擎", "bash · Node · Python") { EngineView() }
-                        rowDivider
-                        navRow("pawprint.fill", [LumoTheme.violet, LumoTheme.blue],
-                               "桌宠", "角色 · 语音 · 画中画") { DesktopPetSettingsView() }
-                        rowDivider
-                        navRow("chevron.left.forwardslash.chevron.right", [.green, LumoTheme.cyan],
-                               "Python 终端", "逐行交互") { PythonREPLView() }
-                        rowDivider
-                        navRow("chart.bar.fill", [.green, LumoTheme.cyan],
-                               "用量统计", nil) { UsageView() }
-                        rowDivider
-                        navRow("square.stack.3d.up.fill", [LumoTheme.indigo, LumoTheme.violet],
-                               "批量处理", nil) { BatchView() }
-                    }
-                    Group {
-                        rowDivider
-                        navRow("doc.badge.gearshape", [.mint, LumoTheme.cyan],
-                               "技能", nil) { SkillsView() }
-                        rowDivider
-                        navRow("puzzlepiece.extension.fill",
-                               [LumoTheme.violet, Color(red: 0.83, green: 0.36, blue: 0.93)],
-                               "插件", nil) { PluginHubView() }
-                        rowDivider
-                        navRow("list.bullet.rectangle", [LumoTheme.cyan, LumoTheme.blue],
-                               "任务与子 Agent", "子 Agent / 记忆 / 技能") { TasksView() }
-                        rowDivider
-                        navRow("globe", [LumoTheme.blue, LumoTheme.violet],
-                               "内置浏览器", nil) { BrowserView() }
-                    }
-                }
-
-                group("关于") {
-                    Group {
-                        navRow("info.circle.fill", [.gray, Color(white: 0.45)],
-                               "关于 Lumo", nil) { AboutView() }
-                        rowDivider
-                        infoRow("内置工具", "\(ToolRunner.specs.count) 个")
-                        rowDivider
-                        infoRow("控制台",
-                                Console.shared.history.isEmpty ? "内置解释器 · bash" : "内置解释器 · 已用")
-                    }
-                    Group {
-                        rowDivider
-                        infoRow("证书有效期", "7 天")
-                        rowDivider
-                        infoRow("版本", Bundle.main.infoDictionary?["CFBundleShortVersionString"]
-                            as? String ?? "1.0")
-                        rowDivider
-                        infoRow("依赖", "无第三方")
-                    }
-                }
-
-                footer
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 6)
-            .padding(.bottom, 34)
         }
-        .background {
-            LumoAuraBackground().ignoresSafeArea()
-        }
-        .navigationTitle("设置")
-        .navigationBarTitleDisplayMode(.inline)
+        .listStyle(.insetGrouped).environment(\.defaultMinListRowHeight,48)
+        .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
+        .searchable(text:$search,prompt:"搜索设置")
+        .sheet(isPresented:$market){LocalModelHub()}
+        .onAppear{LumoMetrics.shared.start("设置")}
     }
-
-    // MARK: 顶部主卡
-
-    /// 模型与密钥 + 工具箱：一张主卡两行，避免顶部堆两张几乎一样的卡片
-    private var hero: some View {
-        VStack(spacing: 0) {
-            NavigationLink {
-                SettingsView()
-            } label: {
-                HeroRow(symbol: "brain.head.profile",
-                        colors: [LumoTheme.blue, LumoTheme.violet],
-                        title: "模型与密钥",
-                        pill: "AI",
-                        pillIcon: "sparkles",
-                        detail: ai.current.map { "\($0.name) · \($0.model)" }
-                            ?? "未配置，点这里添加模型")
+    @ViewBuilder private var runtime:some View {
+        if matches("可用工具 子代理任务 技能 灵魂 记忆 MCP 集成 环境变量 插件 任务工作台 截图核对 设备体检") {
+            Section("Agent 运行时") {
+                line("可用工具","wrench.and.screwdriver.fill",.indigo){LumoToolSettings()}
+                line("子代理任务","person.2.fill",.purple){SubAgentList()}
+                line("技能","puzzlepiece.extension.fill",.blue){SkillsView()}
+                line("灵魂","sparkles",.pink){LumoSoulView()}
+                line("记忆","brain",.purple){MemoryPanel()}
+                line("MCP 集成","square.3.layers.3d",.teal){LumoIntegrations()}
+                line("环境变量","terminal.fill",.green){LumoVariableView()}
+                line("插件","puzzlepiece.fill",.indigo){PluginHubView()}
+                line("任务工作台","checklist",.indigo){LumoWorkPlanView()}
+                line("截图核对与设备体检","text.viewfinder",.indigo){LumoVisualCheckView()}
             }
-            .buttonStyle(LumoPressStyle(scale: 0.99))
-            .accessibilityLabel("模型与密钥")
-            .accessibilityHint("打开模型与密钥设置")
-
-            LumoRowDivider(leading: 72)
-
-            NavigationLink {
-                ToolCatalogView()
-            } label: {
-                HeroRow(symbol: "wrench.and.screwdriver.fill",
-                        colors: [LumoTheme.blue, LumoTheme.violet],
-                        title: "工具箱",
-                        pill: "工具目录",
-                        pillIcon: "square.grid.2x2.fill",
-                        detail: "\(ToolRunner.specs.count) 个内置工具 · 查看说明与参数",
-                        chevronTint: LumoTheme.violet)
+        }
+    }
+    @ViewBuilder private var storage:some View {
+        if matches("存储 共享文件夹 挂载外部文件夹 Minis 文件交换 iCloud 同步 备份与恢复 工作区") {
+            Section("存储") {
+                line("存储与清理","internaldrive.fill",.blue){StorageView()}
+                line("共享文件夹","folder.fill",.green){LumoFoldersView(mode:.shared)}
+                line("挂载外部文件夹","externaldrive.fill",.orange){LumoFoldersView(mode:.mounts)}
+                line("Minis 文件交换","arrow.left.arrow.right",.teal){MinisExchangeView()}
+                line("iCloud 同步","icloud.fill",.cyan){LumoFoldersView(mode:.cloud)}
+                line("备份与恢复","arrow.triangle.2.circlepath",.indigo){BackupView()}
+                line("工作区","folder",.blue){EditorView()}
             }
-            .buttonStyle(LumoPressStyle(scale: 0.99))
-            .accessibilityLabel("工具箱")
-            .accessibilityHint("打开工具目录")
         }
-        .lumoCard(radius: 24, tint: LumoTheme.violet)
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(LumoTheme.gradient, lineWidth: 1.0)
-                .opacity(scheme == .dark ? 0.62 : 0.42)
-        }
-        .lumoAppear()
     }
-
-    // MARK: 常用页面快捷条
-
-    private var quickGrid: some View {
-        HStack(spacing: 0) {
-            quickLink(symbol: "folder.fill",
-                      colors: [LumoTheme.blue, LumoTheme.violet],
-                      title: "工作区") { EditorView() }
-            quickLink(symbol: "terminal.fill",
-                      colors: [Color(white: 0.30), Color(white: 0.12)],
-                      title: "控制台") { ConsoleView() }
-            quickLink(symbol: "square.stack.3d.up.fill",
-                      colors: [LumoTheme.indigo, LumoTheme.violet],
-                      title: "任务") { TasksView() }
-            quickLink(symbol: "wrench.and.screwdriver.fill",
-                      colors: [LumoTheme.cyan, LumoTheme.blue],
-                      title: "工具箱") { ToolCatalogView() }
-        }
-        .padding(.vertical, 12)
-        .lumoCard(radius: 22)
-        .lumoAppear(delay: 0.03)
-    }
-
-    private func quickLink<D: View>(symbol: String, colors: [Color], title: String,
-                                    @ViewBuilder dest: @escaping () -> D) -> some View {
-        NavigationLink {
-            dest()
-        } label: {
-            VStack(spacing: 7) {
-                LumoIconTile(symbol: symbol, gradient: colors, size: 34)
-                Text(title)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+    @ViewBuilder private var network:some View {
+        if matches("网络路由 代理 Tailscale Shell 容器 DNS 本地发现 浏览器设置 内置浏览器") {
+            Section("网络") {
+                line("网络路由","globe",.cyan){LumoNetworkView(mode:.routing)}
+                line("代理","arrow.triangle.branch",.orange){LumoNetworkView(mode:.proxy)}
+                line("Tailscale","circle.grid.3x3.fill",.teal){LumoNetworkView(mode:.tailscale)}
+                line("Shell 容器 DNS","network",.teal){LumoNetworkView(mode:.dns)}
+                line("本地发现","antenna.radiowaves.left.and.right",.teal){LumoNetworkView(mode:.bonjour)}
+                line("浏览器设置","safari.fill",.blue){LumoBrowserSettings()}
+                line("内置浏览器","globe",.blue){BrowserView()}
             }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(LumoPressStyle(scale: 0.94))
-        .accessibilityLabel(title)
     }
-
-    private var footer: some View {
-        VStack(spacing: 4) {
-            Text("Lumo · 本机 AI 工作台")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-            Text("无第三方依赖 · 数据都在本机")
-                .font(.system(size: 10))
-                .foregroundStyle(.quaternary)
-        }
-        .padding(.top, 8)
-        .lumoAppear(delay: 0.12)
-    }
-
-    // MARK: 分组与行
-
-    private func group<Content: View>(_ title: String,
-                                      @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            LumoSectionTitle(title: title)
-            VStack(spacing: 0) {
-                content()
+    @ViewBuilder private var privacy:some View {
+        if matches("权限 Face ID 保护 后台保护") {
+            Section("权限") {
+                line("权限","lock.fill",.red){ExecutionEnvironmentView()}
+                line("Face ID 保护","faceid",.green){LumoLockSettings()}
+                line("后台保护","waveform.path.ecg",.orange){RuntimeProtectionView()}
             }
-            .lumoCard(radius: 22, elevated: true)
-            .lumoAppear(delay: 0.08)
+        }
+        if matches("日志 内存与性能 流畅度诊断") {
+            Section("日志") {
+                line("日志","doc.text.fill",.gray){LumoLogPage()}
+                line("内存与性能","memorychip",.gray){MemoryDiagnosticsView()}
+                line("流畅度诊断","speedometer",.blue){LumoMetricsView()}
+            }
         }
     }
-
-    private var rowDivider: some View {
-        LumoRowDivider(leading: 57)
-    }
-
-    /// 设置首页的副标题：按真实开关状态显示，不写死。
-    private var privacySummary: String {
-        let level = ToolAccess.labels.indices.contains(ToolAccess.level)
-            ? ToolAccess.labels[ToolAccess.level] : "标准"
-        let keep = UserDefaults.standard.bool(forKey: "pref.keepAlive")
-        return "\(level)权限 · 后台保活\(keep ? "已开" : "未开") · 权限状态"
-    }
-
-    private func navRow<D: View>(_ sys: String, _ colors: [Color], _ title: String,
-                                 _ sub: String? = nil,
-                                 @ViewBuilder dest: @escaping () -> D) -> some View {
-        NavigationLink {
-            dest()
-        } label: {
-            HubRowLabel(symbol: sys, colors: colors, title: title, sub: sub)
+    @ViewBuilder private var developer:some View {
+        if matches("终端 iSH GuestKit 虚拟机终端 Rootfs 管理 本机开发服务 本机打包台 本机引擎 Python 终端 控制台") {
+            Section("本机开发") {
+                line("iSH 终端","terminal",.green){AlpineTerminalView()}
+                line("GuestKit 虚拟机终端 · Rootfs 管理","cpu.fill",.indigo){GuestKitTerminal()}
+                line("本机开发服务","network",.blue){DevServerView()}
+                #if LUMO_DEVICE_BUILD
+                line("本机打包台","shippingbox.fill",.orange){StudioView()}
+                #endif
+                line("本机引擎","cpu",.teal){EngineView()}
+                line("Python 终端","chevron.left.forwardslash.chevron.right",.blue){PythonREPLView()}
+                line("控制台","terminal.fill",.gray){ConsoleView()}
+            }
         }
-        .buttonStyle(LumoPressStyle(scale: 0.99))
-    }
-
-    private func infoRow(_ k: String, _ v: String) -> some View {
-        HStack(spacing: 12) {
-            Text(k)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
-            Spacer(minLength: 8)
-            Text(v)
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
-                .lineLimit(2)
+        if matches("工具箱 编码 正则 脚本 API 调试 Mock 响应式预览 批量处理 我的 Apple Watch") {
+            Section("更多工具") {
+                line("工具箱","hammer.fill",.blue){ToolCatalogView()}
+                line("脚本","scroll.fill",.orange){ScriptsView()}
+                line("API 调试","ladybug.fill",.red){APIDebugView()}
+                line("编码工具箱","shippingbox",.orange){CodecToolView()}
+                line("正则测试","textformat.abc",.blue){RegexToolView()}
+                line("响应式预览","rectangle.on.rectangle",.teal){ResponsivePreviewView()}
+                line("Mock 服务","network",.teal){MockServerView()}
+                line("批量处理","square.stack.3d.up.fill",.indigo){BatchView()}
+                line("我的","person.fill",.orange){PersonalView()}
+                line("Apple Watch","applewatch",.green){WatchSettingsView()}
+            }
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 12)
     }
 }
 
-// MARK: - 顶部主卡行
-
-private struct HeroRow: View {
-    let symbol: String
-    let colors: [Color]
-    let title: String
-    let pill: String
-    let pillIcon: String
-    let detail: String
-    var chevronTint: Color? = nil
-
+private struct LazySettingsPage<Destination:View>:View { let build:()->Destination; var body: some View {build()} }
+private struct LumoSettingLabel:View {
+    let title:String
+    let symbol:String
+    let color:Color
+    @ScaledMetric(relativeTo:.body) private var side:CGFloat=24
     var body: some View {
-        HStack(spacing: 13) {
-            LumoIconTile(symbol: symbol, gradient: colors, size: 44)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    LumoPill(text: pill, icon: pillIcon)
-                }
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 0)
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(chevronTint ?? Color.secondary.opacity(0.7))
-        }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
+        HStack(spacing:14){
+            Image(systemName:symbol).font(.system(size:side*0.52,weight:.semibold)).foregroundStyle(.white).frame(width:side,height:side).background(color,in:Circle())
+            Text(title).font(.body).foregroundStyle(.primary).multilineTextAlignment(.leading)
+            Spacer(minLength:2)
+        }.contentShape(Rectangle())
     }
 }
 
-// MARK: - 分组行
-
-private struct HubRowLabel: View {
-    let symbol: String
-    let colors: [Color]
-    let title: String
-    let sub: String?
-
-    var body: some View {
-        HStack(spacing: 12) {
-            LumoIconTile(symbol: symbol, gradient: colors, size: 30)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                if let sub, !sub.isEmpty {
-                    Text(sub)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-            }
-
-            Spacer(minLength: 0)
-
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.tertiary)
-        }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 10)
-        .frame(minHeight: 52)
-        .contentShape(Rectangle())
+private struct LumoIntegrations:View {
+    var body:some View {
+        List {
+            Section("连接外部工具") {NavigationLink("MCP 客户端") {LumoRemoteMCPView()}}
+            Section("把 Lumo 提供给其它 Agent") {NavigationLink("MCP 服务端") {MCPServerView()}}
+        }.navigationTitle("MCP 集成")
+    }
+}
+private struct LumoPrivacySheet:View {
+    var body:some View {
+        List {
+            Section("模型与附件"){Text("使用云端服务商会向你选择的服务发送对话、所附文件和工具输出。敏感内容优先使用离线模型。")}
+            Section("本地和外部文件"){Text("文件夹必须由你选择。交换和 iCloud 云盘同步均由你手动发起。导出备份和分享内容前请检查文件。")}
+            Section("执行与连接"){Text("命令、插件及远端工具可能访问本机文件或网络。只对可信目标授权，不要向对话粘贴密钥。网络路由仅影响已接入的请求。")}
+            NavigationLink("权限与运行环境"){ExecutionEnvironmentView()}
+        }.navigationTitle("隐私与数据说明")
     }
 }

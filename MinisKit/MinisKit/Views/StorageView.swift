@@ -9,6 +9,11 @@ struct StorageView: View {
 
     @State private var sizes: [String: Int] = [:]
     @State private var confirmAll = false
+    @State private var measuring = false
+    @State private var measureTask: Task<Void,Never>?
+    @State private var cleaning = false
+    @State private var target: String?
+    @State private var confirmSingle = false
     @State private var toast: String?
 
     private var docs: URL {
@@ -34,9 +39,10 @@ struct StorageView: View {
 
     var body: some View {
         Form {
+            if ai.isRunningContext { Text("任务运行中，请先停止任务再清理。").foregroundStyle(.secondary) }
             Section {
                 Button(role: .destructive) {
-                    resetWorkspace()
+                    target="work";confirmSingle=true
                 } label: {
                     Label("重置工作区", systemImage: "arrow.counterclockwise.circle")
                 }
@@ -58,7 +64,7 @@ struct StorageView: View {
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
                         Button("清理") {
-                            clear(item.id, item.name)
+                            target=item.id;confirmSingle=true
                         }
                         .font(.footnote)
                         .buttonStyle(.bordered)
@@ -92,7 +98,14 @@ struct StorageView: View {
         }
         .navigationTitle("存储与清理")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear(perform: measure)
+        .onAppear { LumoMetrics.shared.start("存储"); measure() }
+        .onDisappear { measureTask?.cancel() }
+        .disabled(cleaning || ai.isRunningContext)
+        .overlay(alignment:.topTrailing) { if measuring || cleaning { ProgressView().padding(12) } }
+        .confirmationDialog("确认清理所选内容？",isPresented:$confirmSingle,titleVisibility:.visible) {
+            Button("清理（不能撤销）",role:.destructive) { if let target { performClear([target]) } }
+            Button("取消",role:.cancel) { target=nil }
+        } message: { Text("不会清理挂载的外部目录。正在运行的任务请先停止。") }
         .alert("确定全部清理？", isPresented: $confirmAll) {
             Button("全部清理", role: .destructive) { clearAll() }
             Button("取消", role: .cancel) {}
@@ -104,20 +117,27 @@ struct StorageView: View {
     // MARK: 统计
 
     private func measure() {
-        var out: [String: Int] = [:]
-        for item in items {
-            guard let url = item.path else { continue }
-            out[item.id] = folderSize(url)
+        measureTask?.cancel(); measuring=true
+        let paths=items.compactMap { i in i.path.map { (i.id,$0) } }
+        measureTask=Task {
+            let work=Task.detached(priority:.utility) { () -> [String:Int] in
+                var out=[String:Int]()
+                for (id,url) in paths where !Task.isCancelled { out[id]=Self.folderSize(url) }
+                return out
+            }
+            let result=await withTaskCancellationHandler(operation:{await work.value},onCancel:{work.cancel()})
+            guard !Task.isCancelled else { return }
+            sizes=result;measuring=false
         }
-        sizes = out
     }
 
-    private func folderSize(_ url: URL) -> Int {
+    private nonisolated static func folderSize(_ url: URL) -> Int {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { return 0 }
         var total = 0
         if let en = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) {
             for case let f as URL in en {
+                if Task.isCancelled { break }
                 total += (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
             }
         }
@@ -131,43 +151,28 @@ struct StorageView: View {
         return String(format: "%.1f MB", Double(bytes) / 1024 / 1024)
     }
 
-    private func resetWorkspace() {
-        let fm = FileManager.default
-        let work = docs.appendingPathComponent("work")
-        try? fm.removeItem(at: work)
-        try? fm.createDirectory(at: work, withIntermediateDirectories: true)
-        measure()
-        toast = "工作区已重置"
-    }
-
-    // MARK: 清理
-
-    private func clear(_ id: String, _ name: String) {
-        guard let item = items.first(where: { $0.id == id }),
-              let url = item.path else { return }
-        wipe(url)
-        afterClear(id)
-        measure()
-        toast = "已清理 \(name)"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { toast = nil }
-    }
-
-    private func clearAll() {
-        for item in items {
-            if let url = item.path { wipe(url) }
-            afterClear(item.id)
+    private func clearAll() { performClear(items.map(\.id)) }
+    private func performClear(_ ids:[String]) {
+        guard !cleaning,!ai.isRunningContext else { toast="任务进行中，不能清理"; return }
+        let jobs=items.filter{ids.contains($0.id)}.compactMap{item in item.path.map{ (item.id,$0) }}
+        cleaning=true;measureTask?.cancel();measuring=false
+        Task {
+            let result=await Task.detached(priority:.utility) { () -> ([String],[String]) in
+                var ok=[String](),errors=[String]()
+                for (id,url) in jobs {
+                    let fm=FileManager.default
+                    do {
+                        try fm.createDirectory(at:url,withIntermediateDirectories:true)
+                        guard try url.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink==false else { throw CocoaError(.fileWriteNoPermission) }
+                        for file in try fm.contentsOfDirectory(at:url,includingPropertiesForKeys:nil) { try fm.removeItem(at:file) }
+                        ok.append(id)
+                    } catch { errors.append(id+"："+error.localizedDescription) }
+                }
+                return (ok,errors)
+            }.value
+            result.0.forEach(afterClear);cleaning=false;measure()
+            toast=result.1.isEmpty ? "已清理所选目录" : "部分清理失败："+result.1.joined(separator:"；")
         }
-        measure()
-        toast = "已全部清理"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { toast = nil }
-    }
-
-    private func wipe(_ url: URL) {
-        let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: url,
-                                                      includingPropertiesForKeys: nil)
-        else { return }
-        for i in items { try? fm.removeItem(at: i) }
     }
 
     /// 清理后同步内存状态

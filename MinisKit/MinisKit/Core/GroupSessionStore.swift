@@ -53,8 +53,12 @@ final class GroupSessionStore: ObservableObject {
         return !GroupConfig.cleanMembers(c.members).isEmpty && !c.brief.isEmpty
     }
 
+    private let io = DispatchQueue(label:"lumo.group.archive",qos:.utility)
     private func persist() {
-        guard let data = try? JSONEncoder().encode(Archive(configs: configs, turns: turns)) else { return }
-        try? data.write(to: url, options: .atomic)
+        let value=Archive(configs:configs,turns:turns),dest=url
+        io.async {
+            guard let data=try? JSONEncoder().encode(value) else { return }
+            try? data.write(to:dest,options:.atomic)
+        }
     }
 }

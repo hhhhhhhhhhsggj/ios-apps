@@ -186,7 +186,7 @@ import SwiptermKit
         .font(.body)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color(red: 0.08, green: 0.09, blue: 0.11))
+        .background(Color(uiColor:.secondarySystemBackground))
     }
 
     private var indicatorColor: Color {

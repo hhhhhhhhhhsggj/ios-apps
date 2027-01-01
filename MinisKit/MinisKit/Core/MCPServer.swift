@@ -4,11 +4,18 @@ import Network
 import UIKit
 import WebKit
 
-/// The app never starts this server automatically. Each start binds exactly one
-/// local IPv4 address. Listener callbacks and authorization are serialized.
+/// Lumo 只在本机提供 MCP，且从不自动启动；每次启动只绑定一个本地 IPv4 地址。
+/// 线程模型：监听、收包、HTTP 分帧、JSON 解析与回包序列化都在 `MCPTransport` 的
+/// 私有串行队列上；主线程只处理「已经解析好的动作」，并在派发前复核 epoch 与连接身份。
+/// 运行槽位只有一个：连接关闭、看门狗超时、显式取消都会立刻回收；迟到的回调按 token
+/// 丢弃，所以同一次调用既不会被执行两次，也不会污染后来的调用。
 @MainActor final class MCPServer: ObservableObject {
     static let shared = MCPServer()
-    private init() {}
+    private init() {
+        transport.deliver = { [weak self] events in
+            Task { @MainActor in self?.handle(events) }
+        }
+    }
     struct Event: Identifiable {
         let id = UUID()
         let time = Date()
@@ -25,32 +32,48 @@ import WebKit
     @Published private(set) var starting = false
     @Published private(set) var endpoint: String?
     @Published private(set) var message = ""
+    /// 最近一次忙碌/失败提示，纯内存，只给界面看。
+    @Published private(set) var failure = ""
     @Published private(set) var events = [Event]()
     @Published private(set) var pending: Approval?
     @Published private(set) var activeTool: String?
     @Published private(set) var grants = Set<MCPGrant>()
     @Published private(set) var modelID = ""
     @Published private(set) var lan = false
+    private let transport = MCPTransport()
     private var secret = ""
     private var authority = ""
+    private var bindIP = ""
     private var listener: NWListener?
     private var epoch = UUID()
     private var browser: BrowserBus?
-    private var sockets = [UUID:NWConnection]()
+    /// 已接纳的连接：key → 对端地址。只在主线程读写。
+    private var sockets = [UUID:String]()
+    /// 已经发出（或正在发出）响应的连接：切后台时不要打断它们，避免客户端重放。
+    private var answered = Set<UUID>()
     private var jobs = [UUID:Task<Void,Never>]()
-    private var timers = [UUID:Task<Void,Never>]()
     private var approval: CheckedContinuation<Bool,Never>?
     private var approvalTimer: Task<Void,Never>?
     private var running: UUID?
     private var callID = ""
+    private var callReply: Any?
     private var origin = ""
+    /// 运行槽位的身份：每次占用/回收都换新值，迟到回调对不上就什么都不做。
+    private var runToken = UUID()
+    private var runTimer: Task<Void,Never>?
+    private var foreground = true
+    /// 模型是否可用的内存缓存；渲染路径只读它，不再查磁盘。
+    private var modelReady = false
+    private var modelProbe: Task<Void,Never>?
     var tools: [MCPTool] {
-        MCPTool.catalog(grants:grants, model: !modelID.isEmpty && LocalModelStore.shared.fileURL(for:modelID) != nil)
+        MCPTool.catalog(grants:grants, model: !modelID.isEmpty && modelReady)
     }
     var tokenForCopy: String? { endpoint == nil ? nil : secret }
     var active: Bool { listener != nil }
     func clearLog() { events.removeAll() }
     private func note(_ name: String, _ result: String) {
+        // 合并：短时间内同样的记录只留一条，避免刷屏和反复刷新界面。
+        if let first = events.first, first.tool == name, first.result == result, Date().timeIntervalSince(first.time) < 1 { return }
         events.insert(Event(tool:name, result:result), at:0)
         if events.count > 100 { events.removeLast() }
     }
@@ -63,8 +86,29 @@ import WebKit
         }
         guard ToolAccess.level >= grant.minimum else { return }
         grants.insert(grant)
+        if grant == .model { refreshModel() }
     }
-    func selectModel(_ id: String) { if !active { modelID = id } }
+    func selectModel(_ id: String) { if !active { modelID = id; refreshModel() } }
+
+    /// 模型文件的探测放到后台队列；只在选择模型、授予授权或界面出现时调用。
+    func refreshModel() {
+        modelProbe?.cancel()
+        let id = modelID
+        let store = LocalModelStore.shared
+        let directory = store.modelsDirectory
+        var name: String?
+        if let entry = store.entries.first(where: { $0.id == id }), case .installed = entry.status { name = entry.fileName }
+        guard !id.isEmpty, let file = name else { modelReady = false; return }
+        modelProbe = Task { @MainActor [weak self] in
+            let ready = await Task.detached(priority:.utility) { () -> Bool in
+                guard let url = LocalModelKit.safeChild(named: file, in: directory), LocalModelKit.isContained(url, in: directory) else { return false }
+                return FileManager.default.fileExists(atPath: url.path)
+            }.value
+            guard let self, !Task.isCancelled, self.modelID == id else { return }
+            if self.modelReady != ready { self.modelReady = ready }
+        }
+    }
+
     func start(port: UInt16, lanConfirmed: Bool = false) {
         guard !active, port == 0 || port >= 1024 else { return }
         let ip = lanConfirmed ? DevServerNetwork.privateIPv4Addresses().first : "127.0.0.1"
@@ -75,52 +119,34 @@ import WebKit
         let l: NWListener
         do { l = try NWListener(using:p) } catch { message = error.localizedDescription; return }
         let generation = UUID()
-        epoch = generation; listener = l; starting = true; lan = lanConfirmed; message = ""
+        epoch = generation; listener = l; starting = true; lan = lanConfirmed; message = ""; failure = ""
+        bindIP = ip
         secret = DevServerCrypto.randomHex(byteCount:32)
-        l.stateUpdateHandler = { [weak self] state in
-            Task { @MainActor in
-                guard let self, self.epoch == generation else { return }
-                switch state {
-                case .ready:
-                    guard let port = self.listener?.port?.rawValue else { self.stop(); self.message = "监听端口不可用"; return }
-                    self.authority = "\(ip):\(port)"
-                    self.endpoint = "http://\(self.authority)/mcp"
-                    self.starting = false
-                    self.note("MCP", self.lan ? "局域网已启动" : "本机已启动")
-                case .waiting(let e), .failed(let e): self.stop(); self.message = e.localizedDescription
-                case .cancelled: self.stop()
-                default: break
-                }
-            }
-        }
-        l.newConnectionHandler = { [weak self] connection in
-            Task { @MainActor in
-                guard let self, self.epoch == generation, self.endpoint != nil else { connection.cancel(); return }
-                self.accept(connection)
-            }
-        }
-        l.start(queue:.main)
+        transport.start(listener: l, epoch: generation, allowLAN: lanConfirmed)
+        refreshModel()
     }
     private func releaseBrowser() {
         browser?.webView.stopLoading(); browser?.webView.loadHTMLString("", baseURL:nil); browser = nil
     }
     func stop() {
         epoch = UUID(); listener?.cancel(); listener = nil
-        endpoint = nil; secret = ""; authority = ""; starting = false; lan = false
+        endpoint = nil; secret = ""; authority = ""; bindIP = ""
+        starting = false; lan = false; failure = ""
         if let pending { resolve(pending.id, allow:false) }
         for key in Array(sockets.keys) { close(key) }
-        releaseBrowser(); grants.removeAll(); modelID = ""
+        transport.stop()
+        releaseBrowser(); grants.removeAll(); modelID = ""; modelReady = false; modelProbe?.cancel()
         note("MCP", "已停止，旧令牌失效")
     }
     func resolve(_ id: UUID, allow: Bool) {
         guard let item = pending, item.id == id else { return }
-        let decision = allow && item.expires > Date() && UIApplication.shared.applicationState == .active
+        let decision = allow && item.expires > Date() && foreground && UIApplication.shared.applicationState == .active
         let continuation = approval; approval = nil; pending = nil
         approvalTimer?.cancel(); approvalTimer = nil
         continuation?.resume(returning:decision)
     }
     private func ask(_ item: Approval) async -> Bool {
-        guard !Task.isCancelled, pending == nil else { return false }
+        guard !Task.isCancelled, pending == nil, foreground else { return false }
         return await withCheckedContinuation { continuation in
             approval = continuation; pending = item
             approvalTimer = Task { @MainActor [weak self] in
@@ -130,60 +156,114 @@ import WebKit
         }
     }
 
-    private func accept(_ socket: NWConnection) {
-        guard sockets.count < 8, case .hostPort(let host,_) = socket.endpoint else { socket.cancel(); return }
-        let peer = String(describing:host).components(separatedBy:"%")[0]
-        guard DevServerNetwork.isLoopback(peer) || (lan && DevServerNetwork.isPrivateIPv4(peer)) else { socket.cancel(); return }
-        let key = UUID()
-        sockets[key] = socket
-        socket.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled: Task { @MainActor in self?.close(key) }
-            default: break
-            }
+    /// 由 MinisKitApp 在 scenePhase 变成 .background / .active 时调用（.inactive 不调用，
+    /// 所以短暂失活不会取消任何东西）。切后台只清理还没收完的连接和等待中的审批，
+    /// 不会自动开启服务，也不会停止监听或轮换令牌；回前台时过期的审批直接作废，不再弹出。
+    @MainActor func foregroundChanged(_ active: Bool) {
+        foreground = active
+        guard active else {
+            if let pending { resolve(pending.id, allow:false) }
+            // 只关「请求还没收完整」的连接；正在执行或已经答复的连接交给看门狗收尾。
+            for key in Array(sockets.keys) where key != running && !answered.contains(key) { close(key) }
+            return
         }
-        socket.start(queue:.main)
-        timeout(key, seconds:12)
-        receive(key, peer, Data())
+        if let pending, pending.expires <= Date() { resolve(pending.id, allow:false) }
     }
-    private func timeout(_ key: UUID, seconds: UInt64) {
-        timers[key]?.cancel()
-        timers[key] = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds:seconds * 1_000_000_000) } catch { return }
-            self?.close(key)
+
+    // MARK: 传输队列回调（已经切回 MainActor）
+
+    private func handle(_ batch: [MCPTransport.Event]) {
+        for item in batch {
+            switch item {
+            case .state(let generation, let state):
+                guard generation == epoch else { continue }
+                switch state {
+                case .ready:
+                    guard let port = listener?.port?.rawValue else { stop(); message = "监听端口不可用"; continue }
+                    authority = "\(bindIP):\(port)"
+                    endpoint = "http://\(authority)/mcp"
+                    starting = false
+                    transport.adopt(epoch: generation, authority: authority, secret: secret)
+                    note("MCP", lan ? "局域网已启动" : "本机已启动")
+                case .waiting(let e), .failed(let e): stop(); message = e.localizedDescription
+                case .cancelled: stop()
+                default: break
+                }
+            case .opened(let generation, let key, let peer):
+                guard generation == epoch, endpoint != nil else { transport.close(key); continue }
+                guard sockets.count < 8 else { note("HTTP", "连接过多"); transport.close(key); continue }
+                sockets[key] = peer
+            case .closed(_, let key):
+                close(key)
+            case .refused(let generation, let status):
+                guard generation == epoch else { continue }
+                note("HTTP", "拒绝 · \(status)")
+            case .action(let generation, let key, let peer, let action):
+                guard generation == epoch, sockets[key] == peer else { close(key); continue }
+                route(action, key, peer)
+            }
         }
     }
     private func close(_ key: UUID) {
-        if running == key, let pending { resolve(pending.id, allow:false) }
-        timers.removeValue(forKey:key)?.cancel()
+        if running == key { releaseSlot(runToken) }
         jobs.removeValue(forKey:key)?.cancel()
-        sockets.removeValue(forKey:key)?.cancel()
+        answered.remove(key)
+        sockets.removeValue(forKey:key)
+        transport.close(key)
     }
-    private func receive(_ key: UUID, _ peer: String, _ prefix: Data) {
-        sockets[key]?.receive(minimumIncompleteLength:1, maximumLength:32_768) { [weak self] part, _, end, error in
-            Task { @MainActor in
-                guard let self, self.sockets[key] != nil else { return }
-                guard error == nil, let part, !part.isEmpty else { self.close(key); return }
-                let input = prefix + part
-                switch MCPWire.frame(input, authority:self.authority, secret:self.secret) {
-                case .more:
-                    if end { self.send(.init(400), key) } else { self.receive(key, peer, input) }
-                case .reject(let status):
-                    if status == 401 || status == 403 { self.note("HTTP", "拒绝 · \(status)") }
-                    self.send(.init(status), key)
-                case .body(let body):
-                    self.timeout(key, seconds:420)
-                    self.route(MCPWire.parse(body), key, peer)
-                }
-            }
+
+    // MARK: 运行槽位
+
+    private func claim(_ key: UUID, _ peer: String, _ request: Any, _ name: String) -> UUID {
+        let token = UUID()
+        runToken = token; running = key; origin = peer
+        callID = requestKey(request); callReply = request; activeTool = name
+        return token
+    }
+    /// 唯一回收入口：token 对不上说明槽位已经换了主人，迟到回调一律无效。
+    private func releaseSlot(_ token: UUID) {
+        guard runToken == token else { return }
+        runToken = UUID(); runTimer?.cancel(); runTimer = nil
+        running = nil; origin = ""; callID = ""; callReply = nil; activeTool = nil
+        if let pending { resolve(pending.id, allow:false) }
+    }
+    private func armRunTimer(_ token: UUID, _ key: UUID, seconds: UInt64) {
+        runTimer?.cancel()
+        runTimer = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds:seconds * 1_000_000_000) } catch { return }
+            guard let self, self.runToken == token, self.running == key else { return }
+            self.reclaim(token, key, reply: "error: 执行超时，Lumo 已停止等待；操作可能仍在收尾，请确认后再重试", failure: "工具执行超时，已回收运行槽位")
         }
     }
+    /// 工具超时、客户端取消、界面取消共用：立刻放开槽位并给客户端一个明确答复；
+    /// 工具本身即使不响应取消，结果也会因为 token 对不上被丢弃，不会被重放或写第二次。
+    private func reclaim(_ token: UUID, _ key: UUID, reply text: String?, failure hint: String?) {
+        guard runToken == token, running == key else { return }
+        let id = callReply
+        if let hint { failure = hint }
+        releaseSlot(token)
+        jobs.removeValue(forKey:key)?.cancel()
+        if let id { send(.output(id, text ?? "error: 操作已取消"), key) } else { close(key) }
+    }
+    /// 界面「取消当前调用」：与超时、客户端取消走同一条回收路径。
+    func cancelActive() {
+        guard let key = running else { return }
+        let token = runToken
+        note("MCP", "已取消当前调用")
+        reclaim(token, key, reply: "error: 已在 Lumo 中取消", failure: "已取消当前调用")
+    }
+    /// 单次执行的看门狗秒数：声明了 timeout 的工具按 timeout + 60（审批 45 加收尾），其余沿用 420 秒上限。
+    private func budget(_ args: MCPWire.Object) -> UInt64 {
+        if let requested = args["timeout"] as? Int, requested >= 1 { return UInt64(min(300, requested) + 60) }
+        return 420
+    }
+
+    // MARK: 路由
+
     private func send(_ reply: MCPWire.Reply, _ key: UUID) {
-        guard let socket = sockets[key] else { return }
-        timeout(key, seconds:8)
-        socket.send(content:reply.data, completion:.contentProcessed { [weak self] _ in
-            Task { @MainActor in self?.close(key) }
-        })
+        guard sockets[key] != nil else { return }
+        answered.insert(key)
+        transport.send(reply, for: key)
     }
     private func requestKey(_ id: Any) -> String { id is String ? "s:\(id)" : "n:\(id)" }
     private func route(_ action: MCPWire.Action, _ key: UUID, _ peer: String) {
@@ -191,44 +271,57 @@ import WebKit
         case .reply(let reply): send(reply,key)
         case .list(let id): send(.result(id,["tools":tools.map(\.definition)]),key)
         case .cancel(let id):
-            if let running, origin == peer, callID == requestKey(id) { close(running) }
-            send(.init(202),key)
+            if running != nil, origin == peer, callID == requestKey(id) { cancelRunningFromClient() }
+            if sockets[key] != nil { send(.init(202),key) }
         case .call(let id, let name, let raw):
             guard let tool = tools.first(where:{ $0.name == name }) else {
                 note("tools/call", "未授权或未知工具")
                 send(.failure(id,-32602,"Unknown or disabled tool"),key); return
             }
-            guard running == nil else { send(.output(id,"error: Lumo 正在处理其他工具调用"),key); return }
+            guard running == nil else {
+                failure = "正在处理 \(activeTool ?? "其他调用")，新的请求已拒绝；可在本页取消当前调用"
+                note("tools/call", "忙碌 · 已有调用")
+                send(.output(id,"error: Lumo 正在处理其他工具调用"),key); return
+            }
             guard let args = tool.validate(raw), let data = try? JSONSerialization.data(withJSONObject:args, options:[.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]),
                   let text = String(data:data,encoding:.utf8) else {
                 note(name,"参数被拒")
                 send(.failure(id,-32602,"Invalid or out-of-scope arguments"),key)
                 return
             }
-            running = key; origin = peer; callID = requestKey(id); activeTool = name
+            let token = claim(key, peer, id, name)
             let generation = epoch
+            armRunTimer(token, key, seconds: budget(args))
             jobs[key] = Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer {
-                    if self.running == key { self.running = nil; self.origin = ""; self.callID = ""; self.activeTool = nil }
-                    self.jobs[key] = nil
+                    if self.runToken == token { self.releaseSlot(token) }
+                    if self.jobs[key] != nil { self.jobs[key] = nil }
                 }
                 guard self.sockets[key] != nil, !Task.isCancelled else { return }
-                let result = await self.invoke(tool, args, text, peer, key, generation)
-                guard self.epoch == generation, self.sockets[key] != nil, !Task.isCancelled else { return }
+                let result = await self.invoke(tool, args, text, peer, key, generation, token)
+                guard self.epoch == generation, self.runToken == token, self.sockets[key] != nil, !Task.isCancelled else { return }
                 self.note(name, result.hasPrefix("error:") ? "失败或拒绝" : "已返回")
+                if result.hasPrefix("error:") { self.failure = "\(name)：\(result.dropFirst(6).prefix(160))" }
                 self.send(.output(id,result),key)
             }
         }
     }
+    /// 客户端发来 notifications/cancelled：不阻塞、不回复 202 之外的任何东西。
+    private func cancelRunningFromClient() {
+        guard let key = running else { return }
+        let token = runToken
+        note("MCP", "客户端已取消")
+        reclaim(token, key, reply: nil, failure: nil)
+    }
 
-    private func invoke(_ tool: MCPTool, _ args: MCPWire.Object, _ text: String, _ peer: String, _ key: UUID, _ generation: UUID) async -> String {
+    private func invoke(_ tool: MCPTool, _ args: MCPWire.Object, _ text: String, _ peer: String, _ key: UUID, _ generation: UUID, _ token: UUID) async -> String {
         let name = tool.name
         let path = args["path"] as? String ?? ""
         var before: String?
         if tool.grant == .edit {
             before = await Task.detached(priority:.utility) { ActionJournal.fileState(path) }.value
-            guard before != nil, epoch == generation, sockets[key] != nil, !Task.isCancelled else { return "error: 无法确认原文件状态" }
+            guard before != nil, epoch == generation, runToken == token, sockets[key] != nil, !Task.isCancelled else { return "error: 无法确认原文件状态" }
         }
         var nodeFile: Data?
         if tool.needsApproval {
@@ -247,7 +340,9 @@ import WebKit
                 guard !changed else { return "error: 文件已改变" }
             }
         }
-        guard epoch == generation, sockets[key] != nil, !Task.isCancelled,
+        // 审批或取消之后必须重新核对：槽位没换人、连接还在、权限仍有效，才会真正执行，
+        // 因此超时/取消之后才回来的确认不会触发第二次副作用。
+        guard epoch == generation, runToken == token, sockets[key] != nil, !Task.isCancelled,
               tools.contains(where:{ $0.name == name }), tool.validate(args) != nil else { return "error: 权限已变化或调用已取消" }
         if tool.needsApproval && UIApplication.shared.applicationState != .active { return "error: 请保持 Lumo 前台" }
         note(name,"开始执行")

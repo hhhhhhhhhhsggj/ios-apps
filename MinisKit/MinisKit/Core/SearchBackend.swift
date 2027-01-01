@@ -429,7 +429,7 @@ enum SearchBackend {
         req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         req.setValue("application/json, application/rss+xml, application/xml, text/xml, */*", forHTTPHeaderField: "Accept")
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await LumoNetworkPolicy.session(scope:"web").data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(code) else {
                 throw FetchError(reason: "HTTP \(code)")

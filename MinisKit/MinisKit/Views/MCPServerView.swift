@@ -17,7 +17,21 @@ import UIKit
             Section {
                 Label(server.endpoint == nil ? (server.starting ? "正在启动" : "已关闭") : (server.lan ? "已连接局域网接口" : "仅本机监听"), systemImage:server.endpoint == nil ? "circle" : "checkmark.circle.fill")
                     .foregroundStyle(server.endpoint == nil ? Color.secondary : Color.green)
-                if let name = server.activeTool { LabeledContent("正在处理", value:name) }
+                if let name = server.activeTool {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在处理 \(name)").font(.callout)
+                        Spacer()
+                        Button("取消", role:.cancel) { server.cancelActive() }.buttonStyle(.bordered).controlSize(.small)
+                    }
+                    Text("一次只执行一个调用。取消后会立刻放行槽位并让客户端收到失败结果，迟到的输出会被丢弃。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if server.starting {
+                    HStack(spacing: 8) { ProgressView().controlSize(.small); Text("正在绑定端口…").font(.callout) }
+                } else if server.pending != nil {
+                    Label("等待你在 Lumo 确认本次调用", systemImage:"lock.shield").font(.callout).foregroundStyle(Color.orange)
+                }
+                if !server.failure.isEmpty { Text(server.failure).font(.footnote).foregroundStyle(Color.orange) }
                 if let url = server.endpoint {
                     Text(url).font(.system(.callout,design:.monospaced)).textSelection(.enabled)
                     Button("复制 MCP 地址") { copy(url, "地址") }
@@ -48,7 +62,7 @@ import UIKit
                 }
                 if !server.message.isEmpty { Text(server.message).foregroundStyle(.red).font(.footnote) }
             } header: { Text("连接") } footer: {
-                Text("默认只提供 linux_status。本机和局域网都需要独立令牌。敏感操作需切回 Lumo 在 45 秒内确认。iOS 可能挂起后台监听；停止服务不能撤销已执行的操作。")
+                Text("默认只提供 linux_status。本机和局域网都需要独立令牌。敏感操作需切回 Lumo 在 45 秒内确认。切到后台会清掉未收完的连接和待确认请求，令牌保持不变；停止服务不能撤销已执行的操作。")
             }
             Section {
                 ForEach(MCPGrant.allCases) { grant in
@@ -88,6 +102,8 @@ import UIKit
         }
         .navigationTitle("外部 Agent · MCP")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { server.refreshModel() }
+        .onChange(of: store.entries) { _, _ in server.refreshModel() }
         .alert("允许局域网连接？",isPresented:$confirmLAN) {
             Button("在可信网络上启动") { if let n = validPort { server.start(port:n,lanConfirmed:true) } }
             Button("取消",role:.cancel) { lan = false }
@@ -132,7 +148,7 @@ import UIKit
                 Text(verbatim:request.arguments).font(.system(.footnote,design:.monospaced))
                     .frame(maxWidth:.infinity,alignment:.leading).padding()
             }.background(Color(uiColor:.secondarySystemBackground),in:RoundedRectangle(cornerRadius:14))
-            HStack { Text("自动拒绝倒计时"); Text(request.expires,style:.timer) }.font(.caption).foregroundStyle(.secondary)
+            HStack { Text("自动拒绝倒计时"); Text(request.expires,style:.timer); Spacer(); Text("切后台即作废") }.font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("拒绝",role:.cancel) { MCPServer.shared.resolve(request.id,allow:false) }.buttonStyle(.bordered)
                 Spacer()

@@ -128,20 +128,19 @@ jobs:
           grep -q SwiptermKernel "$RUNNER_TEMP/names.txt"
           test -f "$APP/GuestKit/root/swipterm.json"
           test -f "$APP/GuestKit/root/root.ext4"
-          test -f "$APP/pets/lilac.png"
-          for pet in azure lilac maple mist cobalt noir frost; do test -s "$APP/pets/$pet.png"; done
+          test -f "$APP/EmilSkills.zip"
           mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           find out/Payload/MinisKit.app/Frameworks -maxdepth 1 -name '*.framework' -exec codesign --force --sign - --timestamp=none {} \; || true
           codesign --force --sign - --timestamp=none out/Payload/MinisKit.app || true
-          cd out && zip -qry Lumo-1.8.0-GuestKit.ipa Payload
-          shasum -a 256 Lumo-1.8.0-GuestKit.ipa
+          cd out && zip -qry Lumo-1.8.1-GuestKit.ipa Payload
+          shasum -a 256 Lumo-1.8.1-GuestKit.ipa
 
       - name: Upload IPA and logs as build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Lumo-1.8.0-GuestKit
+          name: Lumo-1.8.1-GuestKit
           path: |
-            out/Lumo-1.8.0-GuestKit.ipa
+            out/Lumo-1.8.1-GuestKit.ipa
             ${{ runner.temp }}/xcodebuild-guest.log
           retention-days: 30

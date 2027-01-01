@@ -43,12 +43,16 @@ enum LLMError: LocalizedError {
 actor LLMService {
     static let shared = LLMService()
 
+    #if canImport(UIKit)
+    var session:URLSession {LumoNetworkPolicy.session(scope:"models")}
+    #else
     let session: URLSession = {
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 180
         c.timeoutIntervalForResource = 1800
         return URLSession(configuration: c)
     }()
+    #endif
 
     // MARK: 入口
 
