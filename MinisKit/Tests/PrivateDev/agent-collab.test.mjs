@@ -103,7 +103,7 @@ test('AppIntent 前台接线：空文本也交接；根视图在前台+已解锁
   const handoff = sliceBetween(workCore, 'enum LumoWorkHandoff', '// MARK: - iOS 17+ 快捷指令入口')
   assert.match(handoff, /static let changed = Notification\.Name\("lumo\.workplan\.handoff"\)/)
   assert.match(handoff, /LumoWorkHandoffCenter\.shared\.request\(\)/)
-  assert.match(handoff, /NotificationCenter\.default\.post\(changed, object: nil\)/)
+  assert.match(handoff, /NotificationCenter\.default\.post\(name: changed, object: nil\)/)
   assert.doesNotMatch(handoff, /UserDefaults|FileManager|write\(|suiteName/)
 
   // 根视图：一个 sheet 合并三个来源，优先级 审批 > 分享 > 工作台

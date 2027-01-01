@@ -85,7 +85,13 @@ enum LumoRemoteMCPText {
                 break
             }
             if scalar == "\n" || scalar == "\r" || scalar == "\t" {
-                if singleLine { out.append(" ") } else { out.append(scalar == "\r" ? "\n" : scalar) }
+                if singleLine {
+                    out.append(" ")
+                } else if scalar == "\r" {
+                    out.unicodeScalars.append("\n")
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
             } else if scalar.value < 32 || scalar.value == 127 || (0x80...0x9F).contains(scalar.value)
                         || scalar.value == 0x200B || scalar.value == 0x2028 || scalar.value == 0x2029 || scalar.value == 0xFEFF
                         || (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value) {

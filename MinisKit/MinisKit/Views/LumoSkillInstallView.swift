@@ -200,7 +200,7 @@ struct LumoSkillInstallView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            for f in r.failures {
+            ForEach(r.failures) { f in
                 Text("失败 · \(f.dir)：\(f.reason)")
                     .font(.caption)
                     .foregroundStyle(.secondary)

@@ -195,7 +195,7 @@ enum LumoWorkHandoff {
     @MainActor static func offer(_ text: String) {
         pending = text
         LumoWorkHandoffCenter.shared.request()
-        NotificationCenter.default.post(changed, object: nil)
+        NotificationCenter.default.post(name: changed, object: nil)
     }
 
     @MainActor static func peek() -> String? { pending }
